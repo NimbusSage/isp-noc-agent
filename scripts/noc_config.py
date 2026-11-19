@@ -13,6 +13,8 @@ Env:
     NOC_PROFILE_FILE    override the profile path (default <repo>/site-pack/profile.json)
     NOC_STATE_DIR       state root (default: NOC_AGENT_LOG_DIR, else <repo>/logs)
     NOC_AGENT_LOG_DIR   legacy name for the same thing; the webhook server sets it
+    AGENT_NAME          human-facing name of this install's agent (tracker sheet, Chat cards, logs);
+                        default "NOC Agent"
 """
 
 from __future__ import annotations
@@ -110,6 +112,15 @@ def state_dir() -> Path:
         if v:
             return Path(v)
     return ROOT / "logs"
+
+
+def agent_name() -> str:
+    """The name this install's agent goes by where a person sees it (tracker sheet, Chat cards, logs).
+
+    env AGENT_NAME (real environment, then .env), else the product default - the default stays the
+    product name so a shared checkout never hard-codes one org's label.
+    """
+    return (envfile.get("AGENT_NAME") or "").strip() or "NOC Agent"
 
 
 def sonar_base_url(profile: Optional[dict] = None) -> str:

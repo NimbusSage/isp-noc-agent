@@ -83,6 +83,12 @@ const HEADER_SIGNATURE = {
 };
 
 const RESOLVED_STATUS = 'Resolved';
+
+// Human-facing name this install's agent goes by: col P (Tech Who Reached Out to
+// TH) by default. AGENT_NAME in .env; the product default otherwise.
+export function agentName(env = process.env) {
+  return String(env.AGENT_NAME || '').trim() || 'NOC Agent';
+}
 // A duplicate = same towers + issue with a non-resolved status (still live).
 function isLiveRow(status) {
   return String(status || '').trim() !== '' && String(status).trim() !== RESOLVED_STATUS;
@@ -192,7 +198,8 @@ export function validateTicket(data, dropdowns) {
   if (data.ticket && String(data.ticket).trim() && data.create_ticket !== false) {
     errors.push(`ticket (Ticket #) may only be set on alert-only rows (create_ticket:false); the automation owns F on the ticket path`);
   }
-  return { errors, priority, tech: String(data.tech || 'NOC Agent').trim() || 'NOC Agent' };
+  const tech = String(data.tech ?? '').trim() || agentName();
+  return { errors, priority, tech };
 }
 
 const bool = (v) => (String(v ?? '').toUpperCase() === 'TRUE' ? 'TRUE' : 'FALSE');
@@ -497,7 +504,7 @@ function parseArgs(argv) {
 }
 
 async function main() {
-  loadEnvPrefixes(['TRACKER_']);   // only the tracker settings; the rest of .env is not read into the environment
+  loadEnvPrefixes(['TRACKER_', 'AGENT_NAME']);   // only the tracker settings and the agent name; the rest of .env is not read into the environment
   const args = parseArgs(process.argv);
   const cfg = loadConfig();
   if (args.command === 'inspect') {

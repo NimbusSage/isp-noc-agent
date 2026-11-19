@@ -51,7 +51,7 @@ index-based):
 | M | `Last Time Called` | yes (`h:MM AM/PM`) |
 | N | `Texted TH` | yes (TRUE/FALSE) |
 | O | `On-Call Dispatched` | yes (TRUE/FALSE) |
-| P | `Tech Who Reached Out to TH` | yes (helper writes `NOC Agent` by default) |
+| P | `Tech Who Reached Out to TH` | yes (helper writes `AGENT_NAME`, default `NOC Agent`) |
 | Q | `Notes` | yes |
 | R | `Create Ticket` | yes — `TRUE` = ticket request for the sheet automation |
 | S | `Priority` | yes (must match your Priority dropdown exactly) |
