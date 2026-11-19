@@ -110,7 +110,7 @@ def send_chat(report: dict) -> None:
         return
     m = report["metrics"]
     lines = [
-        "*NOC Agent — Weekly Metrics*",
+        f"*{noc_config.agent_name()} — Weekly Metrics*",
         f"Window: {report['window']['since'][:10]} → {report['window']['until'][:10]}",
         "",
         f"• Processed: *{m['total_processed']}* "
@@ -132,7 +132,7 @@ def send_chat(report: dict) -> None:
             "cardId": "noc-weekly-metrics",
             "card": {
                 "header": {
-                    "title": "\u2705 NOC Agent \u2014 Weekly Metrics",
+                    "title": "\u2705 " + noc_config.agent_name() + " \u2014 Weekly Metrics",
                     "subtitle": f"{report['window']['since'][:10]} \u2014 {report['window']['until'][:10]}",
                     "imageUrl": "https://fonts.gstatic.com/s/i/materialicons/check_circle/v1/24px.svg",
                     "imageAltText": "Resolved",
