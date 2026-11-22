@@ -122,7 +122,9 @@ curl -s -k -b $JAR "${H[@]}" -X DELETE "$MYMATE_URL/api/notes/{noteId}" \
 ```
 
 Short-note format for outage tickets (see `tracker-sheet` §11):
-`{M/D/YYYY} {issue-short}, {contact-note}, ticket #{n}`. Check existing notes
+`{M/D/YYYY} {issue-short}, {contact-note}, ticket #{n}`. The leading date is
+TODAY in CT (`TZ=America/Chicago date +%m/%d/%Y`), the day the note is
+written — never the start date of a multi-day outage. Check existing notes
 first — one note per ticket per device, never duplicates.
 
 ### Sonar tickets (GeoMap Link Ticket — verified on v1.7.2)
