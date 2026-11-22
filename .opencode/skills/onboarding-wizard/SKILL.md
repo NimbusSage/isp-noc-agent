@@ -76,8 +76,14 @@ unless you opt in to the optional server in T2."
    and the default `NOC Agent` applies.
 2. **Prerequisites.** Run `python3 --version`, `node --version`, `git --version`.
    Needs python3 3.9+, node 20+ (18 still runs but is end-of-life), git. `sshpass` is
-   optional (only the reprogram and bring-up skills use it). Install the server's
-   dependencies once, because the demo check in step 6 needs them: `cd server && npm ci`.
+   optional (only the reprogram and bring-up skills use it). **Also install a headless
+   browser and ImageMagick** (`sudo apt install chromium imagemagick` on Debian/Ubuntu;
+   `brew install --cask chromium` + `brew install imagemagick` on macOS): the RSSI
+   evidence chart every misaligned-link ticket carries, and the Wave radio driver, are a
+   Chrome screenshot validated with ImageMagick, and without them the agent files link
+   tickets with no chart. Prove it with `python3 scripts/doctor.py --only render_deps`.
+   Install the server's dependencies once, because the demo check in step 6 needs them:
+   `cd server && npm ci`.
    Missing pieces: install hints in `references/phase0-environment.md`.
 3. **Register the harness.**
    ```bash

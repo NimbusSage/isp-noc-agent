@@ -9,6 +9,12 @@
 | git | any recent | `git --version` | needed for the secret-scan hooks |
 | sshpass | optional | `command -v sshpass` | only the reprogram and bring-up skills use it; install from your package manager if wanted |
 | curl | any | `curl --version` | the demo uses it |
+| chrome/chromium | any current | `command -v chromium \|\| command -v google-chrome` | renders the RSSI evidence chart (`scripts/rssi_drop_graph.py`) and drives Wave radios (`scripts/wave_gui.mjs`). Debian/Ubuntu: `sudo apt install chromium`; macOS: `brew install --cask chromium`. Without it, misaligned-link tickets are filed with no chart |
+| imagemagick | 6+ | `command -v convert \|\| command -v magick` | validates the chart PNG before it is uploaded (a wrong screenshot can never be embedded). Debian/Ubuntu: `sudo apt install imagemagick`; macOS: `brew install imagemagick` |
+
+Proof for both: `python3 scripts/doctor.py --only render_deps` (doctor row `[PASS]
+render_deps`) and the offline render suite `python3 scripts/rssi_drop_graph.py 0
+--selftest` (prints `selftest ok`).
 
 Windows: use WSL2 and run everything inside it. The repo can live in any folder;
 nothing assumes a fixed install path (systemd units are rendered from templates).
@@ -78,6 +84,8 @@ commit. They change local git config only; never advise `--no-verify`.
 |---|---|
 | `python3: command not found` or version below 3.9 | install python 3.9+; try `python3.11 scripts/...` if several are installed |
 | node below 18 | install node 20+ (nvm: `nvm install 20`) |
+| `[WARN] render_deps` | no browser or no ImageMagick | `sudo apt install chromium imagemagick` (or brew equivalents), then `python3 scripts/doctor.py --only render_deps` |
+| `headless Chrome not found` or `RuntimeError: ... marker pixel` | renderer missing or ImageMagick missing | install both as above; the chart script fails closed instead of embedding a broken PNG |
 | `harness_setup.py --check` shows `FAIL instructions` | wrong `--repo` or not in the repo root |
 | skills not visible after restart | run `--check --harness NAME`; for gemini and cursor read the SKILL.md by path |
 | `[FAIL] env_file  .env not found` | `cp -n .env.example .env && chmod 600 .env` (copying the example reveals nothing; the operator fills values later via `env_set.py`) |

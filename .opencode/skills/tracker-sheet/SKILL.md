@@ -276,7 +276,19 @@ Alert-only rows skip steps 1 and 3, including duplicate alert-only rows that car
 
 For every filed row whose Issue is Link Misaligned (turned), Chain Imbalance, Faulty Dish/Radio, Radio Separation or Link Downgrade, post a follow-up comment with AP-side RSSI evidence after `wait-for-ticket` returns the Ticket # (same phase as §12). Data source, renderer rule, script flags, upload/attach mechanics and render gotchas: `references/rssi-evidence-chart.md`. Must not be lost:
 
+- **The chart is mandatory: ALWAYS render it from the data and attach the PNG.** A
+  facts-only comment is a FAILED §13 step, never an acceptable fallback. Never file the
+  row, post the text, or say "the chart couldn't be generated" and move on: the renderer
+  (headless Chrome + ImageMagick) is an install task — install it (`sudo apt install
+  chromium imagemagick`, `brew install --cask chromium` + `brew install imagemagick`),
+  re-run `python3 scripts/doctor.py --only render_deps`, then render. If it still fails,
+  stop and tell the operator what is missing instead of substituting prose.
 - The NocAgent/UISP chart (`python3 scripts/rssi_drop_graph.py <uisp-device-id> ...`) is ALWAYS the deliverable, UISP first for Ubiquiti radios. The LibreNMS native render is only the automatic fallback (`--librenms-fallback`) when UISP has no usable data or the device is not in UISP.
+- **Window follows the claim:** render the span that contains the step you are citing,
+  or the chart does not show the event. Default `--window month` (rolling ~30d) for a
+  recent drop; add `--window year` when the claim is older or the history matters
+  ("turned back in June", "degraded for months") — the year series is coarse (~2-day
+  buckets) but it is the only view that contains a months-old step.
 - AP side, unless only the ST exists or has good data. Step-drop of 6 dB or more that stays down = turned; slow decline with recovery = foliage; unavailable history = `unknown history`.
 - Fail closed on an unvalidated PNG. Sonar strips inline `data:` images: upload with `POST /api/files` (multipart field `files[0]`), attach to the comment, embed `<img src="files/<id>">`.
 
