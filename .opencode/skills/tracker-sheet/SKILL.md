@@ -170,6 +170,7 @@ A `turned` claim needs a step-drop, not a drift:
 node scripts/tracker_sheet.mjs inspect
 node scripts/tracker_sheet.mjs plan-append --data '{...}'
 node scripts/tracker_sheet.mjs append --data '{...}' --confirm-write true
+node scripts/tracker_sheet.mjs resend --row <n> --data '{...}' --confirm-write true
 node scripts/tracker_sheet.mjs wait-for-ticket --row <n> [--interval-ms 60000] [--timeout-ms 600000]
 node scripts/tracker_sheet.mjs export-training [--out file]
 ```
@@ -215,8 +216,9 @@ with `#REF!` (done once live, cleaned up by hand). Sending runs
 through `Send Count` (col U), which N8N watches
 for changes: new tickets write `U=1`. The `Send to Auto Tracker` checkbox
 (col T) stays FALSE — that is the human path, not the API path.
-`send: false` stages the row (`U` blank) without sending. Resends/modifies
-increment the existing `U` value; that workflow is future work, not v1.
+`send: false` stages the row (`U` blank) without sending. Rewriting a row that
+already went out is `resend` — it increments the existing `U` value (never
+resets it to 1) so N8N sees a change.
 
 Gates (append needs ALL): `TRACKER_ACCESS=write` +
 `TRACKER_WRITE_ENABLED=true` + `--confirm-write true`. The helper checks the
@@ -232,11 +234,43 @@ Ticket is not TRUE, polls `F{row}` to success, and fails closed with an audit
 entry on timeout. Tests: `node --test
 scripts/tracker_sheet.test.mjs` (offline mocked tests — count grows with coverage, see suite).
 
+### Resend (existing row, same guards)
+
+`resend` is the ONLY way to send a row again: it rewrites that row in place
+(`A:C` + `E:U`, D untouched) and bumps `Send Count` from what the row carries
+(`1` → `2`), which is what N8N watches — the row itself is never duplicated and
+Processed Count is left alone. Use it when the operator says the ticket was
+deleted/wrong and the row needs correcting and resending, or asks to resend for
+any other reason. Then `wait-for-ticket --row <n>` for the new number, and if
+this replaces a deleted ticket, repoint §12 (the MyMate note and ticket link
+still name the dead number).
+
+Gates: `TRACKER_ACCESS=write` + `TRACKER_WRITE_ENABLED=true` + `--confirm-write
+true`, plus three refusals the append path does not need:
+
+1. **Row already produced a ticket** (`F{row}` filled) — a resend would make a
+   second one. Reuse that ticket; `--allow-ticket-exists true` only when the
+   operator says the automation lost it.
+2. **Another live sheet row** with the same `tower1`+`tower2`+issue (§11 rule 2).
+3. **An open Sonar ticket with the same towers + issue** — the human-error guard:
+   the sheet can be clean while someone filed the same thing by hand. The helper
+   reads every OPEN/PENDING_INTERNAL ticket subject (the automation names them
+   `<City>, <ST> - <tower or town_device>: <Issue>`), matches by token on the
+   issue plus either a full tower name or the row's town_device, and lists the
+   hits instead of writing.
+   `--allow-open-similar true` only after the operator confirms it is a
+   different event.
+
+If Sonar is unreachable or `SONAR_TOKEN` is missing the write still goes out
+(the sheet-side gate is exact and always runs) and the audit line records
+`sonar_check: unavailable|SONAR_TOKEN not set` — say so in the report, never
+silently.
+
 ## 11. Hard safety rules
 
 1. New tickets NEVER `Dispatched` (field-tech actually dispatched, set later by humans) and NEVER `Resolved`. The helper rejects both.
 2. **One row per ticket/alert + high-confidence-duplicate workflow (operator, No Power example):** a live duplicate (same `tower1` + `tower2` + exact issue, status ≠ Resolved) must NEVER become a second ticket.
-   - The helper's duplicate gate refuses the ticket path (`create_ticket` true/omitted) automatically — never bypass it. The refusal message points to this workflow.
+   - The helper's duplicate gate refuses the ticket path (`create_ticket` true/omitted) automatically — never bypass it. The refusal message points to this workflow. `resend` runs this same gate (skipping the row being resent) **plus** the Sonar open-ticket check in §10, so a corrected row cannot quietly become a second ticket for a similar open one.
    - When the operator confirms it is the same event: (a) **reuse the EXISTING ticket** — post ONE short comment on that Sonar ticket with the operator's notes for the new outage: the problem, the down-since time and the contact fact the operator gave (e.g. `No power observed to our devices, whole site offline since <time> CT. Left TH SMS.`), then append any further info there. The same rule applies when the existing ticket was closed and the operator reopens it for the recurrence — the short comment records the new outage on the reopened ticket, so it is never missing the tech's notes. Never reopen or close the ticket yourself; (b) file a NEW row as **alert-only** (`create_ticket: false`) AND pass `ticket: "<existing #>"` so the existing ticket number lands in the Ticket # column (F) — the Send Count alert still fires so the company sees the site/device state, but the row points at the active ticket; (c) **skip the §12 Sonar-link + MyMate-note steps** for this event — the existing ticket already carries its links/notes and re-adding them duplicates history (worked probe + abort). The comment in (a) is NOT a §12 step, so it is still posted.
    - A live row with a DIFFERENT issue or different towers is NOT a duplicate — the gate never catches it, and slightly-different issues are only called duplicates after operator verification (duplicates must be high confidence, never "a slightly different issue").
 3. Dropdowns come from the live Pick List only — never invent a Status/Issue.
