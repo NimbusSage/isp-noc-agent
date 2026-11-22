@@ -51,6 +51,7 @@ If you build something genuinely useful for NOC work with this: *the widely-usef
 ## Prerequisites
 
 - **Node.js 20+** (agent runtime + optional server), **Python 3** (ops scripts, stdlib only)
+- **Chromium/Chrome + ImageMagick** (evidence charts and the Wave radio driver render through a headless browser and validate the PNG with ImageMagick; without them link tickets are filed with no chart). `sudo apt install chromium imagemagick` or `brew install --cask chromium` + `brew install imagemagick`; check with `python3 scripts/doctor.py --only render_deps`
 - The default agent host is the OpenCode CLI (`OPENCODE_PATH` in `.env`) — but Mode B is harness-agnostic: set `AGENT_HARNESS=claude` (Claude Code) or `AGENT_HARNESS=command` with `AGENT_COMMAND_TEMPLATE='<cmd> {prompt}'` to drive any CLI agent harness (openclaw, hermes, …). See `docs/config.md`.
 - **A Sonar instance + Sonar API token** (ticket/billing system); Google Chat webhook; systemd for Mode B
 - Google user-OAuth only for the Google-linked skills (Sheets/Drive/Calendar) — the wizard mints it

@@ -28,6 +28,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -144,16 +145,58 @@ def fmt_date_full(ts_ms):
     return dt.datetime.fromtimestamp(ts_ms / 1000, CT).strftime("%-m/%-d/%Y %l:%M %p %Z").replace("  ", " ")
 
 
-def render_svg(title, subtitle, series, events, width=1080, height=400):
+SERIES_LABELS = (
+    ("remoteSignal60g", "60 GHz link \u2014 ST side (remote)"),
+    ("signal60g", "60 GHz link \u2014 AP side"),
+    ("remoteSignal", "5 GHz backup \u2014 ST side (remote)"),
+    ("signal", "5 GHz backup \u2014 AP side"),
+)
+
+
+def series_label(name):
+    """Readable legend text: `signal60g` is meaningless to a tech skimming a
+    ticket; "60 GHz link \u2014 AP side" is not."""
+    low = str(name).lower()
+    for key, label in SERIES_LABELS:
+        if low == key.lower():
+            return label
+    return str(name).replace("60g", "60 GHz")
+
+
+def _is_remote(name):
+    low = str(name).lower()
+    return "remote" in low or low.startswith("st")
+
+
+def _esc(text):
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def place_badges(xs, pad_l, width, pad_r, min_gap=132):
+    """Give each event marker a label row (0/1) so two events a day or two apart
+    never overprint each other (the ugly overlap seen on 6/18 + 6/20)."""
+    placed = []
+    for x in xs:
+        bx = min(max(x, pad_l + 12), width - pad_r - 12)
+        taken = {row for (px, row) in placed if abs(px - bx) < min_gap}
+        placed.append((bx, 0 if 0 not in taken else 1))
+    return placed
+
+
+def render_svg(title, subtitle, series, events, width=1080, height=None):
+    persistent = [ev for ev in events if not ev.get("recovered")]
+    pad_l, pad_r, pad_t = 70, 30, 96
+    pad_b = 58 + 20 * len(persistent) + (20 if len(persistent) < len(events) else 0)
+    height = height or (pad_t + 300 + pad_b)
     lo = min(min(v for _, v in pts) for _, pts in series.items())
     hi = max(max(v for _, v in pts) for _, pts in series.items())
     t0 = min(pts[0][0] for _, pts in series.items())
     t1 = max(pts[-1][0] for _, pts in series.items())
-    pad_l, pad_r, pad_t, pad_b = 70, 30, 46, 46
     cw, ch = width - pad_l - pad_r, height - pad_t - pad_b
     span = max(hi - lo, 1.0)
     lo -= span * 0.05
     hi += span * 0.05
+    plot_bottom = pad_t + ch
 
     def X(ts):
         return pad_l + (ts - t0) / max(t1 - t0, 1) * cw
@@ -162,62 +205,105 @@ def render_svg(title, subtitle, series, events, width=1080, height=400):
         return pad_t + (hi - v) / max(hi - lo, 1) * ch
 
     grid, ytick, xtick = [], [], []
-    step_y = 10
-    start = math.ceil(lo / step_y) * step_y
-    y = start
+    # adaptive dB step so a 435 dB span and a 12 dB span both get ~5 gridlines
+    step_y = next((s for s in (5, 10, 20, 25, 50) if 3 <= int((hi - lo) / s) + 1 <= 8), 10)
+    y = math.ceil(lo / step_y) * step_y
     while y <= hi:
-        grid.append('<line x1="%d" y1="%.0f" x2="%d" y2="%.0f" stroke="#e0e0e8" stroke-width="1"/>' % (
+        grid.append('<line x1="%d" y1="%.0f" x2="%d" y2="%.0f" stroke="#e3e6ec" stroke-width="1"/>' % (
             pad_l, Y(y), width - pad_r, Y(y)))
-        ytick.append('<text x="%d" y="%.0f" font-size="11" fill="#555" text-anchor="end">%d</text>' % (
-            pad_l - 6, Y(y) + 4, y))
+        grid.append('<line x1="%d" y1="%.0f" x2="%d" y2="%.0f" stroke="#c8cdd8" stroke-width="1"/>' % (
+            pad_l - 4, Y(y), pad_l, Y(y)))
+        ytick.append('<text x="%d" y="%.0f" font-size="12" fill="#3f4754" text-anchor="end">%d</text>' % (
+            pad_l - 8, Y(y) + 4, y))
         y += step_y
-    # ~6 date ticks, CT dates
+    # 5 CT date ticks
     for frac in (0, 0.25, 0.5, 0.75, 1.0):
         ts = t0 + (t1 - t0) * frac
         x = X(ts)
-        grid.append('<line x1="%.0f" y1="%d" x2="%.0f" y2="%d" stroke="#eef0f4" stroke-width="1"/>' % (
-            x, pad_t, x, height - pad_b))
-        xtick.append('<text x="%.0f" y="%d" font-size="11" fill="#555" text-anchor="middle">%s</text>' % (
-            x, height - pad_b + 18, ct_label(ts)))
+        grid.append('<line x1="%.0f" y1="%d" x2="%.0f" y2="%d" stroke="#f1f2f6" stroke-width="1"/>' % (
+            x, pad_t, x, plot_bottom))
+        xtick.append('<text x="%.0f" y="%d" font-size="11" fill="#5b6472" text-anchor="middle">%s</text>' % (
+            x, plot_bottom + 18, ct_label(ts)))
 
-    lines, names = [], []
+    lines, legend = [], []
+    # shade the stretch of the series after the first persistent step: "degraded
+    # since 6/18" reads at a glance, without tracing the line against the axis.
+    if persistent:
+        band_x = X(min(ev["ts_ms"] for ev in persistent))
+        lines.append('<rect x="%.0f" y="%d" width="%.0f" height="%.0f" fill="#f0a01e" fill-opacity="0.07"/>' % (
+            band_x, pad_t, (width - pad_r) - band_x, ch))
     palette = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd"]
-    for (name, pts), color in zip(series.items(), palette):
+    legend_x, legend_y = pad_l, plot_bottom + 42
+    for idx, ((name, pts), color) in enumerate(zip(series.items(), palette)):
         if not pts:
             continue
         d = " ".join("%d,%.1f" % (X(ts), Y(v)) for ts, v in pts)
-        dashed = ' stroke-dasharray="5,3"' if "rem" in name.lower() or "st" in name.lower() else ""
-        lines.append('<polyline fill="none" stroke="%s" stroke-width="2"%s points="%s"/>' % (color, dashed, d))
-        names.append('<rect x="%d" y="%d" width="18" height="4" fill="%s"/><text x="%d" y="%d" font-size="12" fill="#333">%s</text>' % (
-            pad_l, height - pad_b + 34, color, pad_l + 24, height - pad_b + 40,
-            name.replace("60g", "60G")))
+        dashed = _is_remote(name)
+        if idx == 0 and not dashed:
+            # soft area under the primary series: makes the level shift obvious
+            area = "%d,%d %s %d,%d" % (X(pts[0][0]), plot_bottom, d, X(pts[-1][0]), plot_bottom)
+            lines.append('<polygon points="%s" fill="%s" fill-opacity="0.08"/>' % (area, color))
+        lines.append('<polyline fill="none" stroke="%s" stroke-width="2"%s stroke-linejoin="round" points="%s"/>' % (
+            color, ' stroke-dasharray="6,3"' if dashed else "", d))
+        stroke = 'stroke-dasharray="4,2"' if dashed else ""
+        legend.append('<line x1="%.0f" y1="%d" x2="%.0f" y2="%d" stroke="%s" stroke-width="3" %s/>' % (
+            legend_x, legend_y - 4, legend_x + 20, legend_y - 4, color, stroke))
+        label = series_label(name)
+        legend.append('<text x="%.0f" y="%d" font-size="12" fill="#333">%s</text>' % (
+            legend_x + 27, legend_y, _esc(label)))
+        legend_x += 27 + 6.3 * len(label) + 30
 
     events_svg = []
+    rec_svg = []
     for ev in events:
-        x = X(ev["ts_ms"])
-        if ev["recovered"]:
-            # brief dip (recovered within ~48h): background tick only, no label
-            events_svg.append('<line x1="%.0f" y1="%d" x2="%.0f" y2="%d" stroke="%s" stroke-width="1" stroke-dasharray="2,4" opacity="0.45"/>' % (
-                x, pad_t, x, height - pad_b, "#ff7f0e"))
+        if not ev.get("recovered"):
             continue
-        events_svg.append('<line x1="%.0f" y1="%d" x2="%.0f" y2="%d" stroke="%s" stroke-width="1.5" stroke-dasharray="4,3"/>' % (
-            x, pad_t, x, height - pad_b, "#ff7f0e"))
-        events_svg.append(
-            '<text x="%.0f" y="%d" font-size="11" fill="#7a4800" text-anchor="middle">%s %.0f\u2192%.0f dBm</text>' % (
-                x, pad_t + 14, ct_label(ev["ts_ms"]), ev["before_dbm"], ev["after_dbm"]))
+        x = X(ev["ts_ms"])
+        rec_svg.append('<line x1="%.0f" y1="%d" x2="%.0f" y2="%d" stroke="#ff9f1c" '
+                      'stroke-width="1" stroke-dasharray="2,4" opacity="0.5"/>' % (
+                          x, pad_t, x, plot_bottom))
+
+    badges = place_badges([X(ev["ts_ms"]) for ev in persistent], pad_l, width, pad_r)
+    legend_row_y = plot_bottom + 42
+    if rec_svg:
+        legend_row_y += 20
+        badge_x = pad_l
+        events_svg.append('<line x1="%.0f" y1="%d" x2="%.0f" y2="%d" stroke="#ff9f1c" '
+                          'stroke-width="1" stroke-dasharray="2,4" opacity="0.5"/>' % (
+                              badge_x, legend_row_y - 4, badge_x + 20, legend_row_y - 4))
+        events_svg.append('<text x="%.0f" y="%d" font-size="11" fill="#8a6a3a">brief amber tick = a drop '
+                          'that recovered within 48 h (not a turn)</text>' % (badge_x + 27, legend_row_y))
+    for number, (ev, (bx, row)) in enumerate(zip(persistent, badges), 1):
+        by = 64 + 20 * row
+        line_top = by + 11
+        events_svg.append('<line x1="%.0f" y1="%d" x2="%.0f" y2="%d" stroke="#e08b00" '
+                          'stroke-width="1.4" stroke-dasharray="4,3"/>' % (
+                              X(ev["ts_ms"]), line_top, X(ev["ts_ms"]), plot_bottom))
+        events_svg.append('<circle cx="%.0f" cy="%d" r="10" fill="#f0a01e" stroke="#ffffff" stroke-width="2"/>' % (bx, by))
+        events_svg.append('<text x="%.0f" y="%d" font-size="12" font-weight="bold" fill="#ffffff" '
+                          'text-anchor="middle">%d</text>' % (bx, by + 4, number))
+        events_svg.append('<circle cx="%.0f" cy="%.0f" r="4" fill="#e08b00" stroke="#ffffff" stroke-width="1.5"/>' % (
+            X(ev["ts_ms"]), Y(ev["after_dbm"])))
+        when = dt.datetime.fromtimestamp(ev["ts_ms"] / 1000, CT).strftime("%-m/%-d/%Y")
+        tail = "stayed down \u2014 never recovered" if not ev.get("recovered") else "recovered within 48 h"
+        events_svg.append('<circle cx="%d" cy="%d" r="8" fill="#f0a01e"/>' % (pad_l + 8, legend_row_y + 20 * number - 4))
+        events_svg.append('<text x="%d" y="%d" font-size="12" font-weight="bold" fill="#ffffff" '
+                          'text-anchor="middle">%d</text>' % (pad_l + 8, legend_row_y + 20 * number, number))
+        events_svg.append('<text x="%d" y="%d" font-size="12" fill="#333">%s\u2003%.0f \u2192 %.0f dBm\u2003%s</text>' % (
+            pad_l + 24, legend_row_y + 20 * number, when, ev["before_dbm"], ev["after_dbm"], tail))
 
     return ('<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" '
             'viewBox="0 0 %d %d" style="background:#fff;font-family:Arial,Helvetica,sans-serif">'
-            '<rect width="%d" height="%d" fill="#fff"/>'
-            '<text x="%d" y="22" font-size="16" font-weight="bold" fill="#222">%s</text>'
-            '<text x="%d" y="40" font-size="12" fill="#666">%s</text>'
-            '<text transform="translate(16,%d) rotate(-90)" font-size="12" fill="#555">RSSI (dBm)</text>'
+            '<rect width="%d" height="%d" fill="#ffffff"/>'
+            '<text x="%d" y="26" font-size="17" font-weight="bold" fill="#1a1a1a">%s</text>'
+            '<text x="%d" y="45" font-size="12" fill="#6b7280">%s</text>'
+            '<text transform="translate(18,%d) rotate(-90)" font-size="12" fill="#5b6472">RSSI (dBm)</text>'
             '<rect x="0" y="0" width="6" height="6" fill="#ff0000"/>'                     # render marker
-            '%s%s%s%s%s%d</svg>' % (
+            '%s%s%s%s%s%s%s</svg>' % (
                 width, height, width, height, width, height,
-                pad_l, title, pad_l, subtitle, pad_t + ch // 2,
+                pad_l, _esc(title), pad_l, _esc(subtitle), pad_t + ch // 2,
                 "".join(grid), "".join(ytick), "".join(xtick),
-                "".join(lines), "".join(events_svg), 0))
+                "".join(lines), "".join(rec_svg), "".join(legend), "".join(events_svg)))
 
 
 def validate_png_pixels(png_path):
@@ -262,8 +348,11 @@ def svg_to_png(svg_str, out_path):
             break
     if not chrome:
         raise RuntimeError("headless Chrome not found")
+    # window must fit the SVG (it grows with the event legend rows)
+    m = re.search(r'width="(\d+)" height="(\d+)"', svg_str)
+    w, h = (int(m.group(1)), int(m.group(2))) if m else (1080, 420)
     subprocess.run([chrome, "--headless", "--disable-gpu", "--no-sandbox",
-                    "--screenshot=" + out_path, "--window-size=1100,420",
+                    "--screenshot=" + out_path, "--window-size=%d,%d" % (w + 40, h + 40),
                     "--hide-scrollbars", "file://" + html_tmp],
                    check=True, capture_output=True, timeout=90)
     os.remove(svg_path)
@@ -316,6 +405,11 @@ def selftest():
     for i in range(90):
         foliage.append((t0 + i * 2 * 24 * 3600 * 1000, -45.0 - 1.5 * i))
     assert detect_series_drops(foliage) == [], detect_series_drops(foliage)
+    # two events two days apart must get different badge rows (label overlap fix)
+    close = place_badges([300.0, 340.0], 70, 1080, 30)
+    assert close[0][1] == 0 and close[1][1] == 1, close
+    far = place_badges([300.0, 700.0], 70, 1080, 30)
+    assert far[0][1] == 0 and far[1][1] == 0, far
     # svg renders and png writes via chrome
     svg = render_svg("t", "s", {"sig": pts[:120]}, events)
     assert "<svg" in svg and "polyline" in svg
@@ -470,9 +564,8 @@ def main():
 
     name = args.device_name or args.device
     title = "RSSI evidence \u2014 %s" % name
-    subtitle = ("UISP %s statistics \u2022 last %s \u2014 dashed = remote/ST view \u2022 "
-                "orange = detected >=6 dB step (persistent = turn signature)" % (
-                    args.window, fmt_date_full(primary[-1][0])))
+    subtitle = ("UISP %s window \u2022 points through %s \u2022 dates/times CT" % (
+        args.window, fmt_date_full(primary[-1][0])))
     result = {
         "ok": True,
         "source": "uisp",
