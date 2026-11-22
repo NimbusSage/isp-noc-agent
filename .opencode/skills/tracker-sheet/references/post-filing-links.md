@@ -40,10 +40,18 @@ so the map shows what is broken and which ticket owns it.
      device (the direct problem device, or each down device for site-wide
      power).
    - Format (exact, operator-verified): `{M/D/YYYY} {issue-short},
-     {contact-note}, ticket #{n} -NOC_Agent` — date is the outage start in
-     CT, e.g. `MM/DD/YYYY no power, contact TH in AM, ticket #<ticket-id>
-     -NOC_Agent`. Contact-note follows the ticket facts (`contact TH in AM`
-     past 9pm, `SMS sent` / `TH contacted` / `Left VM` otherwise).
+     {contact-note}, ticket #{n} -NOC_Agent`, e.g. `MM/DD/YYYY no power,
+     contact TH in AM, ticket #<ticket-id> -NOC_Agent`. Contact-note follows
+     the ticket facts (`contact TH in AM` past 9pm, `SMS sent` /
+     `TH contacted` / `Left VM` otherwise).
+   - **The leading date is TODAY in CT** (`TZ=America/Chicago date
+     +%m/%d/%Y`) — the day the note is written, which is the day the operator
+     is looking at the map. NEVER back-date it to when a multi-day outage
+     began: a link that has been down since 11/17 and is filed on 11/22 gets
+     `11/22/2026`. If the outage start matters, put it in the prose, not in
+     the leading date. (Operator correction, worked mistake: a note on a
+     device down since 11/17 was written `11/17/2026 recover, ticket #…` on
+     11/22 and the operator had to correct it by hand.)
    - **Signature rule (operator, explicit):** EVERY MyMate device note
      written by the agent ends with ` -NOC_Agent` (space, dash, `NOC_Agent`)
      — directly after the ticket reference on ticket rows, or after the
@@ -125,7 +133,8 @@ ticket-note standard but with the ticket reference explicitly disclaimed
 Every alert-only note still ends with the standard ` -NOC_Agent` suffix
 (signature rule §12.2). Live example: `MM/DD/YYYY grid
 outage, alert only — no ticket, ticket # —` on each of the 4 down devices at
-the site. Down-date is the outage start in CT. Do NOT POST a sonar-tickets
+the site. Like §12.2, the leading date is TODAY in CT, not the grid
+outage's start. Do NOT POST a sonar-tickets
 link for alert-only rows.
 
 Non-grid alert-only rows (planned/prearranged power events, anything else the
