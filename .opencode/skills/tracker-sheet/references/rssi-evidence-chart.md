@@ -12,6 +12,27 @@ dispatch the *shape* of the event (persistent sharp steps = turned/moved; slow d
 seasonal recovery = foliage) without the operator hand-pulling screenshots, while keeping
 the LibreNMS live graph one click away.
 
+**Renderer prerequisite (mandatory, not optional):** the chart is a headless-browser
+screenshot of a generated SVG, validated with ImageMagick. Both must exist on the host
+before filing: `google-chrome`/`google-chrome-stable`/`chromium` (any of
+`CHROME_CANDIDATES` in the script) and `convert`/`magick`. Install with
+`sudo apt install chromium imagemagick` (Debian/Ubuntu) or `brew install --cask
+chromium` + `brew install imagemagick` (macOS), then prove it with
+`python3 scripts/doctor.py --only render_deps` and `python3 scripts/rssi_drop_graph.py 0
+--selftest`. Missing renderer is an install task, NOT a reason to post text-only
+evidence: a facts-only §13 comment is a failed step. (Failure seen 11/22/2026 on a
+fresh Debian host — no Chrome and no ImageMagick; the script raised `headless Chrome
+not found`, the ticket went out with facts and a graph URL instead of a chart, and the
+operator had to ask why. Onboarding must install both; see
+`onboarding-wizard/references/phase0-environment.md`.)
+
+**Pick the window that contains the event you cite.** `--window month` is the default
+(rolling ~30d, fine for a drop filed today). A claim older than that — "turned back in
+June", "degraded since spring" — must be rendered with `--window year`, or the chart
+shows only the last month and does not evidence the claim. Verified: the same AP gives
+`11/1 -61→-67, 11/4 -59→-67` on `month` and `6/18 -58→-68 (stayed down), 6/20
+-61→-68` on `year` — the June step is invisible on the month view.
+
 **Data source (verified on this install):**
 
 - **Primary numeric series: UISP device statistics** — `GET /nms/api/v2.1/devices/{id}/statistics?interval=<hour|fourhours|day|week|month|quarter|year>`
@@ -79,7 +100,8 @@ page — a "valid" 21 KB PNG that embeds as a broken picture on the ticket. The 
 stamps a 6×6 pure-red marker at the SVG's top-left corner and `validate_png_pixels()`
 crops that exact region via ImageMagick `convert` and asserts 255,0,0 — an error-page
 screenshot can never pass. If ImageMagick is missing on a host, FAIL CLOSED (do not embed
-an unvalidated PNG); report and let the operator eyeball the file first. The old bad file
+an unvalidated PNG) — then install it and re-render; do not ship the comment without
+the chart. The old bad file
 must be swapped: upload the corrected PNG, attach it (comment `files` input is ADDITIVE —
 the previous file stays listed), update the `<img src="files/<old>">` tag to the new id,
 then `deleteFile(<old>)` (detach happens automatically; verified).

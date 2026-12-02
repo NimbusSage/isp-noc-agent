@@ -11,11 +11,15 @@ import {
   buildRow,
   checkHeaderSignature,
   findDuplicate,
+  findOpenSimilarTickets,
   firstEmptyRow,
   isRowEmpty,
   parseRowArg,
   parseMsArg,
   planAppend,
+  resendRow,
+  similarOpenTickets,
+  subjectMatches,
   validateTicket,
   waitForTicket,
 } from './tracker_sheet.mjs';
@@ -162,6 +166,20 @@ test('firstEmptyRow scans top-down', () => {
   assert.equal(firstEmptyRow([FULL_ROW.slice(0, 6), BLANK]), 3);
   assert.equal(firstEmptyRow([BLANK]), 2);
   assert.equal(firstEmptyRow([FULL_ROW.slice(0, 6)]), -1);
+});
+
+test('tech follows this install AGENT_NAME, so two agents stay distinguishable', () => {
+  const saved = process.env.AGENT_NAME;
+  try {
+    process.env.AGENT_NAME = "Ethan's Agent";
+    assert.equal(validateTicket(TICKET, DD).tech, "Ethan's Agent");
+    assert.equal(validateTicket({ ...TICKET, tech: 'NOC Agent' }, DD).tech, 'NOC Agent');
+    process.env.AGENT_NAME = '  <b>Hub</b>   Agent ';
+    assert.equal(validateTicket(TICKET, DD).tech, 'b Hub /b Agent');
+  } finally {
+    if (saved === undefined) delete process.env.AGENT_NAME;
+    else process.env.AGENT_NAME = saved;
+  }
 });
 
 test('validate accepts a good ticket, defaults LOW + NOC Agent', () => {
@@ -386,4 +404,138 @@ test('waitForTicket times out, audits the miss, reports seconds', async () => {
   const lines = readFileSync(join(dir, 'audit.jsonl'), 'utf8').trim().split('\n');
   assert.equal(lines.length, 1);
   assert.deepEqual(JSON.parse(lines[0]), { ts: JSON.parse(lines[0]).ts, sheet_row: 5, waited_s: JSON.parse(lines[0]).waited_s, result: 'timeout' });
+});
+
+// --- resend path -------------------------------------------------------------
+// A resend rewrites ONE existing row and bumps Send Count (N8N watches it for a
+// change). Guards: the row's own Ticket #, a second live row with the same
+// towers+issue, and an open Sonar ticket whose subject carries this row's tower
+// and issue.
+
+const RESEND_ROW = ['Repair Needs Scheduled', 'TownA', 'TowerX', '5.4', 'TownA Tower 2', '', 'Link Misaligned',
+  'FALSE', '', '', '', 'FALSE', '', 'FALSE', 'FALSE', 'NOC Agent', 'old notes, 60G -58 dBm', 'TRUE', 'LOW', 'FALSE', '1'];
+const RESEND_DATA = {
+  status: 'Repair Needs Scheduled',
+  tower1: 'TownA',
+  tower2: 'TowerX',
+  town_device: 'TownA Tower 2',
+  issue: 'Link Misaligned',
+  notes: 'new notes, 60G -70 dBm',
+};
+
+function sonarFetchMock(entities) {
+  return async () => ({
+    ok: true,
+    json: async () => ({ data: { tickets: { entities, page_info: { total_count: entities.length } } } }),
+  });
+}
+
+test('resend rewrites the row and increments Send Count, keeping Ticket # blank', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tracker-resend-'));
+  process.env.TRACKER_AUDIT_FILE = join(dir, 'audit.jsonl');
+  const out = await resendRow(CFG, 7, RESEND_DATA, { confirmWrite: true, sonar: { token: '' } }, mockFetch({ grid: [BLANK], single: RESEND_ROW }));
+  delete process.env.TRACKER_AUDIT_FILE;
+  assert.equal(out.ok, true);
+  assert.equal(out.action, 'resend');
+  assert.equal(out.sheet_row, 7);
+  assert.equal(out.previous_send_count, 1);
+  assert.equal(out.send_count, '2');
+  assert.equal(out.ticket, '');
+  const entry = JSON.parse(readFileSync(join(dir, 'audit.jsonl'), 'utf8').trim());
+  assert.equal(entry.action, 'resend');
+  assert.equal(entry.previous_send_count, 1);
+  assert.equal(entry.send_count, '2');
+});
+
+test('resend enforces the same three gates as append', async () => {
+  const f = mockFetch({ grid: [BLANK], single: RESEND_ROW });
+  await assert.rejects(resendRow({ ...CFG, access: 'readonly' }, 7, RESEND_DATA, { confirmWrite: true }, f), /ACCESS/);
+  await assert.rejects(resendRow({ ...CFG, writeEnabled: false }, 7, RESEND_DATA, { confirmWrite: true }, f), /kill switch/);
+  await assert.rejects(resendRow(CFG, 7, RESEND_DATA, { confirmWrite: false }, f), /--confirm-write/);
+});
+
+test('resend refuses a never-used row (use append instead)', async () => {
+  await assert.rejects(
+    resendRow(CFG, 7, RESEND_DATA, { confirmWrite: true }, mockFetch({ grid: [BLANK], single: BLANK })),
+    /nothing to resend/,
+  );
+});
+
+test('resend accepts a cleared row that still carries Send Count history', async () => {
+  // The operator's own resend prep: content cleared, Send Count / Processed Count
+  // left in place so the backend still recognizes the row.
+  const cleared = [...BLANK];
+  cleared[21] = '1';
+  cleared[20] = '1';
+  const dir = mkdtempSync(join(tmpdir(), 'tracker-resend-cleared-'));
+  process.env.TRACKER_AUDIT_FILE = join(dir, 'audit.jsonl');
+  const out = await resendRow(CFG, 7, RESEND_DATA, { confirmWrite: true, sonar: { token: '' } }, mockFetch({ grid: [BLANK], single: cleared }));
+  delete process.env.TRACKER_AUDIT_FILE;
+  assert.equal(out.send_count, '2');
+  assert.equal(out.previous_send_count, 1);
+});
+
+test('resend refuses a row that already produced a ticket unless explicitly allowed', async () => {
+  const withTicket = [...RESEND_ROW];
+  withTicket[5] = '117154';
+  const f = mockFetch({ grid: [BLANK], single: withTicket });
+  await assert.rejects(
+    resendRow(CFG, 7, RESEND_DATA, { confirmWrite: true }, f),
+    /already produced ticket 117154/,
+  );
+});
+
+test('resend refuses when Sonar already has an open ticket for the same towers + issue', async () => {
+  const open = [{ id: 117154, subject: ' Wente,  MN - TownA to TowerX: Link Misaligned', status: 'OPEN' }];
+  const f = mockFetch({ grid: [BLANK], single: RESEND_ROW });
+  await assert.rejects(
+    resendRow(CFG, 7, RESEND_DATA, { confirmWrite: true, sonar: { token: 't', base: 'https://sonar.test', fetchImpl: sonarFetchMock(open) } }, f),
+    /Similar ticket already open in Sonar .*#117154/,
+  );
+});
+
+test('resend proceeds past an open similar ticket only with --allow-open-similar', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tracker-resend-ok-'));
+  process.env.TRACKER_AUDIT_FILE = join(dir, 'audit.jsonl');
+  const open = [{ id: 117154, subject: ' Wente,  MN - TownA to TowerX: Link Misaligned', status: 'OPEN' }];
+  const out = await resendRow(CFG, 7, RESEND_DATA, {
+    confirmWrite: true,
+    allowOpenSimilar: true,
+    sonar: { token: 't', base: 'https://sonar.test', fetchImpl: sonarFetchMock(open) },
+  }, mockFetch({ grid: [BLANK], single: RESEND_ROW }));
+  delete process.env.TRACKER_AUDIT_FILE;
+  assert.equal(out.ok, true);
+  assert.deepEqual(out.sonar_open_similar, ['117154']);
+});
+
+test('subjectMatches follows the real automation naming (town_device, not "Tower1 to Tower2")', () => {
+  const live = 'Teutopolis,  IL - T-Town 2 Wente: Link Misaligned';
+  assert.equal(subjectMatches(live, {
+    tower1: 'T-Town', tower2: 'Wente', town_device: 'T-Town 2 Wente AP WaveLR', issue: 'Link Misaligned',
+  }), true);
+  // town_device alone identifies the link even when the tower names differ
+  assert.equal(subjectMatches(live, {
+    tower1: 'Somewhere Else', town_device: 'T-Town 2 Wente AP WaveLR', issue: 'Link Misaligned',
+  }), true);
+  // same device, different issue is NOT a duplicate
+  assert.equal(subjectMatches(live, { tower1: 'T-Town', town_device: 'T-Town 2 Wente AP WaveLR', issue: 'No Power' }), false);
+  // same issue elsewhere is NOT a duplicate
+  assert.equal(subjectMatches(live, { tower1: 'Luethens', town_device: 'Luethens 2 OneNet AP', issue: 'Link Misaligned' }), false);
+});
+
+test('similarOpenTickets needs BOTH a tower and the issue in the subject', () => {
+  const tickets = [
+    { id: 1, subject: ' Wente,  MN - TownA to TowerX: Link Misaligned', status: 'OPEN' },
+    { id: 2, subject: ' Wente,  MN - TownA: No Power', status: 'OPEN' },
+    { id: 3, subject: 'Elsewhere,  MN - SiteD: Link Misaligned', status: 'OPEN' },
+    { id: 4, subject: 'towna LINK MISALIGNED', status: 'PENDING_INTERNAL' },
+  ];
+  assert.deepEqual(similarOpenTickets(tickets, RESEND_DATA).map((t) => t.id), [1, 4]);
+});
+
+test('findOpenSimilarTickets reports a skip instead of failing when Sonar is not configured', async () => {
+  const r = await findOpenSimilarTickets(RESEND_DATA, { token: '', base: '' });
+  assert.equal(r.checked, false);
+  assert.deepEqual(r.matches, []);
+  assert.match(r.reason, /SONAR_TOKEN/);
 });
