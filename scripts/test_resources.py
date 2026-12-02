@@ -85,6 +85,12 @@ class Resolution(Base):
         self.write_profile({"resources": {"tracker": {"id": "https://docs.google.com/spreadsheets/d/%s/edit#gid=0" % SHEET}}})
         self.assertEqual(resources.resolve("tracker").value, SHEET)
 
+    def test_a_catalog_entry_with_allow_query_keeps_the_map_id(self):
+        url = "https://www.google.com/maps/d/u/1/edit?mid=AbCdEfGhIjKlMnOpQrStUvWxYz12"
+        self.write_profile({"resources": {"network_map": {"url": url}}})
+        r = resources.resolve("network_map")
+        self.assertEqual((r.value, r.problems), (url, []))
+
     def test_credentials_report_presence_only(self):
         with mock.patch.dict(os.environ, {"LIBRENMS_TOKEN": "s3cret-value"}):  # secret-scan:allow(fake token value; the test proves it is never printed)
             r = resources.resolve("librenms")
@@ -133,6 +139,10 @@ class Commands(Base):
                     "ftp://host.corp-net.org", "https://user:pw@host.corp-net.org"):  # secret-scan:allow(fixture: a URL with credentials must be refused)
             code, _, err = self.run_cli("set", "uisp", bad)
             self.assertEqual(code, 2, bad)
+        self.assertFalse(self.profile.exists())
+
+    def test_set_refuses_a_query_for_a_resource_without_allow_query(self):
+        self.assertEqual(self.run_cli("set", "uisp", "https://uisp.corp-net.org/?x=1")[0], 2)
         self.assertFalse(self.profile.exists())
 
     def test_set_custom_name_needs_a_valid_name_and_stores_its_kind(self):

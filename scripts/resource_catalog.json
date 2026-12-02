@@ -42,6 +42,16 @@
       ],
       "credential_note": "apiToken in the MCP store (ubnt-uisp), or NOC_UBNT_UISP_API_TOKEN"
     },
+    "network_map": {
+      "kind": "url",
+      "purpose": "Google My Maps: the official network site map (site pins; a fiber cabinet is the yellow computer icon). The link carries ?mid=<map id>.",
+      "env": [
+        "NETWORK_MAP_URL"
+      ],
+      "legacy": [],
+      "allow_query": true,
+      "credential": []
+    },
     "librenms": {
       "kind": "url",
       "purpose": "LibreNMS: sysName, hardware and location corroboration (not site truth)",

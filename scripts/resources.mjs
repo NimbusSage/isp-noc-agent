@@ -16,7 +16,7 @@ export const notRegistered = (name) =>
   + `another system's device list or DNS. The operator registers it with: python3 scripts/resources.py set ${name} <value>`;
 
 /** Canonical form of a resource value (same rules as resources.py normalize); throws on invalid input. */
-export function normalizeResource(value, kind) {
+export function normalizeResource(value, kind, allowQuery = false) {
   let text = String(value ?? '').trim();
   if (!text) throw new Error('empty value');
   if (kind === 'sheet') {
@@ -29,8 +29,8 @@ export function normalizeResource(value, kind) {
   let u;
   try { u = new URL(text); } catch { throw new Error('not a http(s) URL or host name'); }
   if (!['http:', 'https:'].includes(u.protocol) || !u.hostname) throw new Error('not a http(s) URL or host name');
-  if (u.username || u.password || u.search || u.hash) throw new Error('a resource URL must not carry credentials, a query or a fragment');
-  return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, '')}`;
+  if (u.username || u.password || u.hash || (u.search && !allowQuery)) throw new Error('a resource URL must not carry credentials, a query or a fragment');
+  return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, '')}${allowQuery ? u.search : ''}`;
 }
 
 export function loadCatalog() {
@@ -75,7 +75,7 @@ export function resolveResource(name, opts = {}) {
   const res = { name, kind, value: '', source: '', others: [], problems: [] };
   const seen = [];
   for (const [src, v] of raw) {
-    try { seen.push([src, normalizeResource(v, kind)]); } catch (e) { res.problems.push(`${src}: ${e.message}`); }
+    try { seen.push([src, normalizeResource(v, kind, Boolean(entry.allow_query))]); } catch (e) { res.problems.push(`${src}: ${e.message}`); }
   }
   if (seen.length) {
     [res.source, res.value] = seen[0];

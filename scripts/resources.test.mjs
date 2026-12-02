@@ -50,6 +50,15 @@ test('normalizeResource rejects credentials, queries and non-http schemes', () =
   assert.equal(normalizeResource(`https://docs.google.com/spreadsheets/d/${SHEET}/edit`, 'sheet'), SHEET);
 });
 
+test('a catalog entry with allow_query keeps its ?mid= (Google My Maps)', () => {
+  const url = 'https://www.google.com/maps/d/u/1/edit?mid=AbCdEfGhIjKlMnOpQrStUvWxYz12';
+  const f = fixture({ resources: { network_map: { url } } });
+  try {
+    assert.equal(getResource('network_map', { env: f.env }), url);
+    assert.throws(() => normalizeResource(url, 'url'), /query/);
+  } finally { f.cleanup(); }
+});
+
 test('the Python and Node resolvers agree on every case', () => {
   const cases = [
     { profile: { resources: { uisp: { url: 'https://Uisp.Corp-Net.org:443/' } } } },
