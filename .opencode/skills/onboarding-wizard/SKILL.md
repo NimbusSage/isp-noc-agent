@@ -67,12 +67,23 @@ Say: "This checkout is not assumed to be a production box. It may be a laptop or
 VM. Phases 0 and T0 touch only this repo folder. Nothing is installed system-wide
 unless you opt in to the optional server in T2."
 
-1. **Harness.** Ask which coding agent is running you: `opencode`, `claude` (Claude
-   Code), `codex`, `gemini`, `cursor`, `vscode`, or `generic`. Not sure: `generic`.
+1. **Harness.** Ask which coding agent is running you:   `opencode`, `claude` (Claude Code), `codex`, `gemini`, `cursor`, `vscode`, or `generic`. Not sure: `generic`.
+   In the same breath, ask what this install's agent should be called: a company hub is
+   usually `NOC Agent`, a tech's own machine their own name ("Ethan's Agent"). The name
+   is what appears in the tech column of tracker rows and on the metrics card, so two
+   agents in one organization stay distinguishable. It is per install and not a secret:
+   `python3 scripts/env_set.py AGENT_NAME`. If they have no preference, leave it unset
+   and the default `NOC Agent` applies.
 2. **Prerequisites.** Run `python3 --version`, `node --version`, `git --version`.
    Needs python3 3.9+, node 20+ (18 still runs but is end-of-life), git. `sshpass` is
-   optional (only the reprogram and bring-up skills use it). Install the server's
-   dependencies once, because the demo check in step 6 needs them: `cd server && npm ci`.
+   optional (only the reprogram and bring-up skills use it). **Also install a headless
+   browser and ImageMagick** (`sudo apt install chromium imagemagick` on Debian/Ubuntu;
+   `brew install --cask chromium` + `brew install imagemagick` on macOS): the RSSI
+   evidence chart every misaligned-link ticket carries, and the Wave radio driver, are a
+   Chrome screenshot validated with ImageMagick, and without them the agent files link
+   tickets with no chart. Prove it with `python3 scripts/doctor.py --only render_deps`.
+   Install the server's dependencies once, because the demo check in step 6 needs them:
+   `cd server && npm ci`.
    Missing pieces: install hints in `references/phase0-environment.md`.
 3. **Register the harness.**
    ```bash
@@ -118,6 +129,14 @@ If yes, do Phase 0 and T0, then **TJ** below instead of building the org layer b
 the service addresses, Sonar IDs, topology, device table and roster arrive in the
 team's pack, so skip the registration in T1 step 3, the IDs in T2 step 2 and the
 site-pack phase. Your own tokens are still yours (TJ step 4).
+
+**Running the shared hub?** That machine also serves a web UI and a Google sign-in
+redirect, so it needs one trusted certificate. Do **not** forward 80 or 443 for it: the
+challenge goes through DNS-01 against the organization's own DNS server and the box
+stays unreachable from outside. Procedure: [docs/central-hub.md](../../../docs/central-hub.md)
+step 6b, commands and failure notes in `references/hub-tls.md`. You may run
+`python3 scripts/hub_tls.py --check` yourself; the operator runs `env_set.py` and
+anything with `sudo`.
 
 ---
 

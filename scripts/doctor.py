@@ -263,6 +263,54 @@ def check_demo(env):
         add("demo", "pass", "curl, server dependencies and scripts/demo.py present: python3 scripts/demo.py")
 
 
+CHROME_BINS = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+               "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+CONVERT_BINS = ("convert", "magick")
+
+
+def _first_path(candidates):
+    for cand in candidates:
+        found = shutil.which(cand)
+        if found:
+            return found
+        if os.path.isabs(cand) and os.path.exists(cand):
+            return cand
+    return None
+
+
+def _first_version_line(path):
+    try:
+        out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=15).stdout.strip()
+        return out.splitlines()[0] if out else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def check_render_deps(env):
+    """Headless browser + ImageMagick: the RSSI evidence chart of tracker-sheet §13 is a
+    Chrome screenshot of a generated SVG validated with ImageMagick, and wave_gui.mjs
+    drives the same browser. Without both, a filed link ticket has no chart — the
+    operator requires the chart on every sharp-signal link ticket."""
+    chrome = _first_path(CHROME_BINS)
+    conv = _first_path(CONVERT_BINS)
+    missing, fixes = [], []
+    if not chrome:
+        missing.append("headless Chrome/Chromium")
+        fixes.append("install a browser (Debian/Ubuntu: sudo apt install chromium; macOS: "
+                     "brew install --cask chromium) so scripts/rssi_drop_graph.py can render charts")
+    if not conv:
+        missing.append("ImageMagick (convert/magick)")
+        fixes.append("install ImageMagick (Debian/Ubuntu: sudo apt install imagemagick; macOS: "
+                     "brew install imagemagick) — the chart render fails closed without its PNG check")
+    if missing:
+        add("render_deps", "fail" if _in_ci() else "warn",
+            "missing " + " and ".join(missing) + ": RSSI evidence charts cannot be generated",
+            "; ".join(fixes))
+        return
+    add("render_deps", "pass",
+        f"{Path(chrome).name} + {Path(conv).name} ({_first_version_line(conv)}): RSSI evidence charts render")
+
+
 def check_git_hooks(env):
     if not _own_git_repo():
         add("git_hooks", "unconfigured", "not a git checkout, so there are no hooks to install")
@@ -1010,6 +1058,7 @@ CHECKS = [
     ("python", check_python, 0, True),
     ("node", check_node, 0, True),
     ("demo", check_demo, 0, True),
+    ("render_deps", check_render_deps, 1, False),
     ("git_hooks", check_git_hooks, 0, False),
     ("env_required", check_env_required, 1, True),
     ("secret_hygiene", check_secret_hygiene, 1, True),
