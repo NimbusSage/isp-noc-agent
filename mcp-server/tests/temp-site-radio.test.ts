@@ -1,5 +1,59 @@
-import { describe, it, expect } from 'vitest';
-import { planTempRadio, checkExecuteGates, opToEdits, readbackCommand, redactCfgValues } from '../src/temp-site/radio.js';
+import { describe, it, expect, vi } from 'vitest';
+import { planTempRadio, checkExecuteGates, opToEdits, readbackCommand, redactCfgValues, fetchOxidizedCfg, resolveStationPsk } from '../src/temp-site/radio.js';
+
+// Fixtures: TEST-NET-1 addresses and a labelled fake passphrase, never a real key.
+const ISLAND_AP = '192.0.2.10';
+const OXIDIZED = 'http://192.0.2.80:8888';
+const PSK_FIXTURE = 'fixture-pass-01';
+const CFG = `wireless.1.ssid=island-5e\nradio.1.mode=master\naaa.1.status=enabled\naaa.1.wpa.psk=${PSK_FIXTURE}\n`;
+
+describe('offline PSK source for an unreachable island AP', () => {
+  it('accepts an oxidized pskSource in the plan and names the backup as the source', () => {
+    const plan = planTempRadio({
+      op: 'set-mode', incidentId: 'INC-7', host: '192.0.2.11', deviceId: 'airos-ap-1',
+      mode: 'managed', ssid: 'island-5e', pskSource: { type: 'oxidized', apHost: ISLAND_AP },
+    });
+    expect(plan.valid).toBe(true);
+    expect(plan.applySteps?.join(' ')).toContain(`Oxidized backup ${ISLAND_AP}`);
+  });
+
+  it('reads the key from the Oxidized backup and labels the source, not the value', async () => {
+    const fetchMock = vi.fn(async () => new Response(CFG, { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const cfg = await fetchOxidizedCfg(`${OXIDIZED}/`, ISLAND_AP);
+      expect(fetchMock.mock.calls[0][0]).toBe(`${OXIDIZED}/node/fetch/${ISLAND_AP}`);
+      const res = await resolveStationPsk({
+        apHost: ISLAND_AP,
+        apReadLabel: `oxidized:${ISLAND_AP}`,
+        apRead: async () => cfg,
+      });
+      expect(res.psk).toBe(PSK_FIXTURE);
+      expect(res.source).toBe(`oxidized:${ISLAND_AP}`);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('refuses a body that is not an airOS config, a non-IPv4 host, and a non-http URL', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('<html>nope</html>', { status: 200 })));
+    try {
+      await expect(fetchOxidizedCfg(OXIDIZED, ISLAND_AP)).rejects.toThrow(/not an airOS system.cfg/);
+      await expect(fetchOxidizedCfg(OXIDIZED, 'island-5e')).rejects.toThrow(/IPv4/);
+      await expect(fetchOxidizedCfg('file:///etc/passwd', ISLAND_AP)).rejects.toThrow(/http\(s\) URL/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('still refuses an AP backup with no psk instead of guessing', async () => {
+    await expect(resolveStationPsk({
+      apHost: ISLAND_AP,
+      apReadLabel: `oxidized:${ISLAND_AP}`,
+      apRead: async () => 'wireless.1.ssid=x\nradio.1.mode=master\n',
+    })).rejects.toThrow(/has no aaa\.1\.wpa\.psk/);
+  });
+});
 
 describe('temp-site radio planner (dry-run only)', () => {
   it('plans a station flip with verify + rollback and a confirm deadline', () => {

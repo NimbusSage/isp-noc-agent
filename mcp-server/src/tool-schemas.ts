@@ -38,7 +38,9 @@ const CostSchema = z.number().int().refine((v) => v === 1000 || v === 10000, {
 });
 
 const PskSourceShape = z.object({
-  type: z.enum(['ap-config', 'env']),
+  // oxidized = the island AP's own config backup, the only readable source
+  // when that AP is unreachable over the path being restored.
+  type: z.enum(['ap-config', 'oxidized', 'env']),
   apHost: Ipv4Schema.optional(),
   apDeviceId: DeviceIdSchema.optional(),
   index: z.number().int().min(0).optional(),

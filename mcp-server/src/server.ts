@@ -34,7 +34,7 @@ import {
 } from './writes/snmp-config.js';
 import { RouterOsTempAccessSchema, planRouterOsTempAccess, executeRouterOsTempAccess, checkTempAccessGates, type RouterOsTempAccess } from './writes/routeros-temp-access.js';
 import { planTempOspf, planTempOspfRemove, TempOspfRemoveInputSchema } from './temp-site/ospf.js';
-import { planTempRadio, checkExecuteGates, checkTransportGates, opToEdits, resolveStationPsk, redactCfgValues, readbackCommand } from './temp-site/radio.js';
+import { planTempRadio, checkExecuteGates, checkTransportGates, opToEdits, resolveStationPsk, fetchOxidizedCfg, redactCfgValues, readbackCommand } from './temp-site/radio.js';
 import { TempOspfApplySchema, applyOspfAdjacency, rollbackOspfAdjacency, removeOspfByAddress, checkRouterGates, TempMtFlipSchema, applyMtFlip, rollbackMtFlip, checkMtGates, TempApWdsSchema, applyApWds, TempMtBounceSchema, applyMtBounce, TempMtAliasSchema, applyMtAlias, removeMtAlias } from './temp-site/mikrotik.js';
 import { MikroTikClient } from './devices/mikrotik.js';
 import { Ssh2Runner, applyCfgEdits, restoreSnapshot } from './temp-site/airos-ssh.js';
@@ -236,7 +236,7 @@ export class NocMcpServer {
       },
       {
         name: 'temp-radio-apply',
-        description: 'GATED temp radio executor (airOS SSH: anchored sed on allowlisted /tmp/system.cfg keys, re-read verify, operator-verified softrestart save, snapshot + rollback). Requires TEMP_SITE_WRITE_ENABLED=true, TEMP_SITE_AIROS_TRANSPORT=verified, host in TEMP_SITE_ALLOWED_HOSTS, explicit execute:true, and a bound exact-device credential.',
+        description: 'GATED temp radio executor (airOS SSH: allowlisted /tmp/system.cfg key edits — replaced, or appended when the AP config has no such line — re-read verify, operator-verified softrestart save, snapshot + rollback). Requires TEMP_SITE_WRITE_ENABLED=true, TEMP_SITE_AIROS_TRANSPORT=verified, host in TEMP_SITE_ALLOWED_HOSTS, explicit execute:true, and a bound exact-device credential.',
         inputSchema: {
           type: 'object' as const,
           properties: {
@@ -250,6 +250,17 @@ export class NocMcpServer {
             chanbw: { type: 'number', description: 'Channel width, for set-frequency' },
             previousFrequencyMhz: { type: 'number', description: 'Previous frequency, for set-frequency' },
             confirmWithinSeconds: { type: 'number', description: 'Safe-mode confirm deadline' },
+            pskSource: {
+              type: 'object',
+              description: 'WPA2 station key source for set-mode managed joins: {type:"ap-config",apHost,apDeviceId} live read of the AP being joined; {type:"oxidized",apHost} that AP config backup — the only option when the AP is the unreachable island; {type:"env",index} TEMP_SITE_WPA_KEYS. The key is never logged; only the source is audited.',
+              properties: {
+                type: { type: 'string', enum: ['ap-config', 'oxidized', 'env'] },
+                apHost: { type: 'string', description: 'AP being joined (IPv4)' },
+                apDeviceId: { type: 'string', description: 'Exact-device binding ID, for ap-config' },
+                index: { type: 'number', description: 'TEMP_SITE_WPA_KEYS index, for env' },
+              },
+              required: ['type'],
+            },
             execute: { type: 'boolean', description: 'Must be true; absence or false returns the dry-run plan only' },
           },
           required: ['op', 'incidentId', 'host', 'deviceId', 'execute'],
@@ -1374,6 +1385,19 @@ export class NocMcpServer {
             const res = await resolveStationPsk({
               apHost: src.apHost,
               apRead: () => runner.exec(src.apHost, apCred, `grep -E '^aaa.1.wpa.psk=' /tmp/system.cfg`, this.config.limits.commandTimeoutMs),
+            });
+            stationPsk = res.psk;
+            pskSource = res.source;
+          } else if (src.type === 'oxidized') {
+            // Island AP: unreachable by definition, so read its own config
+            // backup. Read-only, and the key is never logged — only the source.
+            const base = (process.env.OXIDIZED_BASE_URL || '').trim();
+            if (!base) throw new Error('OXIDIZED_BASE_URL is not set; cannot read the offline AP config');
+            const cfg = await fetchOxidizedCfg(base, src.apHost, this.config.limits.commandTimeoutMs);
+            const res = await resolveStationPsk({
+              apHost: src.apHost,
+              apReadLabel: `oxidized:${src.apHost}`,
+              apRead: async () => cfg,
             });
             stationPsk = res.psk;
             pskSource = res.source;
