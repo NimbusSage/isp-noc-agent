@@ -21,6 +21,15 @@ export const PskSourceSchema = z.union([
     apHost: HostV4,
     apDeviceId: DeviceId,
   }),
+  // Offline island AP: its own config backup from Oxidized. This is the only
+  // way to read an island AP's key — by definition it is unreachable over the
+  // network we are trying to restore (verified live: both island APs down,
+  // 2026-12-02).
+  z.object({
+    type: z.literal('oxidized'),
+    apHost: HostV4,
+    apDeviceId: DeviceId.optional(),
+  }),
   z.object({
     type: z.literal('env'),
     index: z.number().int().min(0).default(0),
@@ -88,7 +97,7 @@ export function planTempRadio(input: unknown): TempRadioPlan {
         `Set radio.1.mode=${op.mode}; station profile SSID=${op.ssid} (security unchanged, operator-held)`,
         ...(op.mode === 'managed'
           ? [op.pskSource
-            ? `Resolve station PSK at execute time (${op.pskSource.type === 'ap-config' ? `AP-config ${op.pskSource.apHost}` : `env index ${op.pskSource.index}`}); audit records source only`
+            ? `Resolve station PSK at execute time (${pskSourceLabel(op.pskSource)}); audit records source only`
             : `No pskSource: open-profile supplicant only — works for OPEN APs; verify target auth from scan-result flags (e.g. [WPA2-PSK-CCMP]) before executing`]
           : []),
         `Apply with /usr/etc/rc.d/rc.softrestart save (operator-verified airMAX apply; no full reboot needed)`,
@@ -230,17 +239,42 @@ export interface PskResolution {
   source: string;
 }
 
+/** Human/audit label for a configured PSK source (never the value). */
+export function pskSourceLabel(src: { type: 'ap-config' | 'oxidized' | 'env'; apHost?: string; index?: number }): string {
+  if (src.type === 'ap-config') return `AP-config ${src.apHost}`;
+  if (src.type === 'oxidized') return `Oxidized backup ${src.apHost}`;
+  return `env index ${src.index ?? 0}`;
+}
+
+/** Read an airOS /tmp/system.cfg from Oxidized's backup API.
+ *
+ * Read-only, and the only way to see an unreachable island radio's config.
+ * Used to resolve the station PSK for a WPA2 island AP: with the site down
+ * there is no management path to the AP itself, so ap-config cannot work.
+ * Never logs or returns anything but the parsed key source to the caller. */
+export async function fetchOxidizedCfg(baseUrl: string, host: string, timeoutMs = 15000): Promise<string> {
+  if (!/^https?:\/\/[^\s]+$/.test(baseUrl)) throw new Error('OXIDIZED_BASE_URL must be an http(s) URL');
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) throw new Error('Oxidized lookup needs an IPv4 host');
+  const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/node/fetch/${host}`, { signal: AbortSignal.timeout(timeoutMs) });
+  if (!res.ok) throw new Error(`Oxidized has no config for ${host}: HTTP ${res.status}`);
+  const text = await res.text();
+  if (!text.includes('wireless.1.ssid=')) throw new Error(`Oxidized backup for ${host} is not an airOS system.cfg`);
+  return text;
+}
+
 export async function resolveStationPsk(
-  opts: { apRead?: () => Promise<string>; apHost?: string; envIndex?: number },
+  opts: { apRead?: () => Promise<string>; apHost?: string; envIndex?: number; apReadLabel?: string },
 ): Promise<PskResolution> {
-  // 1. AP-config primary: exact key from the AP we are joining.
+  // 1. AP-config primary: exact key from the AP we are joining (live config,
+  //    or its Oxidized backup when the AP is the unreachable island side).
   if (opts.apRead) {
+    const label = opts.apReadLabel ?? 'ap-config';
     const out = await opts.apRead();
     const m = out.match(/^aaa\.1\.wpa\.psk=(.*)$/m);
     if (m && m[1]) {
-      return { psk: validatePsk(m[1].trim(), 'ap-config'), source: 'ap-config' };
+      return { psk: validatePsk(m[1].trim(), label), source: label };
     }
-    throw new Error(`AP ${opts.apHost ?? 'unknown'} has no aaa.1.wpa.psk (open AP? wrong host?); refusing to guess — supply env fallback or confirm open auth`);
+    throw new Error(`${label} for ${opts.apHost ?? 'unknown'} has no aaa.1.wpa.psk (open AP? wrong host?); refusing to guess — supply env fallback or confirm open auth`);
   }
   // 2. Env fallback list.
   const keys = parseEnvWpaKeys(process.env.TEMP_SITE_WPA_KEYS);

@@ -26,19 +26,23 @@ afterAll(() => {
 });
 
 const CRED = { name: 't', username: 'ubnt', password: 'x', priority: 0, tags: [] } as DeviceTypeCredential;
+// Labelled fake passphrase fixture — never a real key.
+const PSK_FIXTURE = 'fixture-pass-01';
 
 function fakeRunner(state: { cfg: string; failVerify?: boolean; bootId?: string; commands: string[] }): SshRunner {
   const runOne = async (command: string): Promise<string> => {
     state.commands.push(command);
     if (command === 'cat /tmp/system.cfg') return state.cfg;
     if (command === 'cat /proc/sys/kernel/random/boot_id') return state.bootId || '11111111-2222-3333-4444-555555555555';
-      if (command.startsWith('sed -i')) {
-        const keyMatch = command.match(/\^([A-Za-z0-9._]+)=\.\*\//);
-        if (!keyMatch || !command.endsWith(`/' /tmp/system.cfg`)) throw new Error('bad sed in test double');
-        const rest = command.slice(command.indexOf(keyMatch[0]) + keyMatch[0].length, -`/' /tmp/system.cfg`.length);
-        const valMatch = rest.match(new RegExp('^' + keyMatch[1].replaceAll('.', '\\.') + '=(.*)$'));
-        if (!valMatch) throw new Error('bad sed value in test double');
-        const lines = state.cfg.split('\n').map((l) => (l.startsWith(keyMatch[1] + '=') ? `${keyMatch[1]}=${valMatch[1].replaceAll('\\/', '/')}` : l));
+      if (command.startsWith('if grep -q')) {
+        // Replace-or-append: takes the printf literal (raw value) as the truth.
+        const key = command.match(/\^([A-Za-z0-9._-]+)=/)?.[1];
+        const literal = command.match(/printf '%s\\n' '([^']*)' >> \/tmp\/system\.cfg; fi$/)?.[1];
+        if (!key || literal === undefined) throw new Error('bad append-or-replace command in test double');
+        const lines = state.cfg.split('\n');
+        const at = lines.findIndex((l) => l.startsWith(key + '='));
+        if (at >= 0) lines[at] = literal;
+        else lines.push(literal);
         state.cfg = lines.join('\n');
         return '';
       }
@@ -67,13 +71,48 @@ function fakeRunner(state: { cfg: string; failVerify?: boolean; bootId?: string;
 }
 
 describe('airos-ssh transport', () => {
-  it('builds anchored sed for allowlisted keys and rejects the rest', () => {
+  it('builds replace-or-append for allowlisted keys and rejects the rest', () => {
     expect(buildSetCommand({ key: 'radio.1.mode', value: 'managed' }))
-      .toBe(`sed -i 's/^radio.1.mode=.*/radio.1.mode=managed/' /tmp/system.cfg`);
+      .toBe(`if grep -q '^radio.1.mode=' /tmp/system.cfg; then sed -i 's/^radio.1.mode=.*/radio.1.mode=managed/' /tmp/system.cfg; else printf '%s\\n' 'radio.1.mode=managed' >> /tmp/system.cfg; fi`);
     expect(() => buildSetCommand({ key: 'users.1.password' as never, value: 'x' })).toThrow(/non-allowlisted/);
     expect(() => escapeSedValue('a;b')).toThrow(/metacharacters/);
     expect(buildVerifyCommand(['radio.1.mode', 'radio.1.freq']))
       .toBe(`grep -E '^(radio.1.mode|radio.1.freq)=' /tmp/system.cfg`);
+  });
+
+  it('appends a key the radio config does not have (WPA2 station onto a pure AP)', async () => {
+    // Live case 2026-12-02: a pure AP has no wpasupplicant...psk line, so a
+    // replace-only command no-opped, the readback failed and the flip rolled
+    // back. The append branch has to land the key for a WPA2 join to work.
+    const state = {
+      cfg: 'wireless.1.ssid=island-5e\nradio.1.mode=master\nwpasupplicant.profile.1.network.1.key_mgmt.1.name=NONE\n',
+      commands: [] as string[],
+    };
+    const r = await applyCfgEdits(fakeRunner(state), '10.0.0.1', CRED,
+      [
+        { key: 'radio.1.mode', value: 'managed' },
+        { key: 'wpasupplicant.profile.1.network.1.key_mgmt.1.name', value: 'WPA-PSK' },
+        { key: 'wpasupplicant.profile.1.network.1.psk', value: PSK_FIXTURE },
+      ],
+      async () => ({ ok: true, detail: 'associated' }));
+    expect(r.applied).toBe(true);
+    expect(r.rolledBack).toBe(false);
+    expect(state.cfg).toContain('wpasupplicant.profile.1.network.1.psk=' + PSK_FIXTURE);
+    expect(state.cfg).toContain('wpasupplicant.profile.1.network.1.key_mgmt.1.name=WPA-PSK');
+    // The replaced key must not be duplicated by the append branch.
+    expect(state.cfg.split('\n').filter((l) => l.startsWith('radio.1.mode='))).toHaveLength(1);
+    expect(state.commands).toContain(SAVE_COMMAND);
+  });
+
+  it('keeps both branches behind the value guards', () => {
+    expect(() => buildSetCommand({ key: 'wpasupplicant.profile.1.network.1.psk', value: 'a"b$c' })).toThrow(/metacharacters/);
+    expect(() => buildSetCommand({ key: 'radio.1.mode', value: 'managed\nreboot' })).toThrow(/single line/);
+    // A slash is legal in a WPA2 passphrase: sed branch escapes it, the
+    // append branch writes it literally.
+    const withSlash = 'ab/cd12X';
+    const cmd = buildSetCommand({ key: 'wpasupplicant.profile.1.network.1.psk', value: withSlash });
+    expect(cmd).toContain('ab\\/cd12X');
+    expect(cmd).toContain(`'wpasupplicant.profile.1.network.1.psk=${withSlash}'`);
   });
 
   it('applies, verifies, saves, and confirms without rollback', async () => {
@@ -169,7 +208,7 @@ describe('airos-ssh transport', () => {
       await assert.rejects(applyCfgEdits(fakeRunner(state), '10.0.0.1', CRED,
         [{ key: 'radio.1.mode', value: 'managed' }],
         async () => ({ ok: true, detail: 'x' })), /rebooted since last operation/);
-      assert.equal(state.commands.filter((c) => c.startsWith('sed -i')).length, 0);
+      assert.equal(state.commands.filter((c) => c.startsWith('if grep -q')).length, 0);
     } finally {
       if (prior === undefined) delete process.env.TEMP_SITE_SNAPSHOT_DIR;
       else process.env.TEMP_SITE_SNAPSHOT_DIR = prior;

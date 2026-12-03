@@ -59,16 +59,31 @@ export interface CfgEdit {
   value: string;
 }
 
-export function escapeSedValue(value: string): string {
+export function assertShellSafeValue(value: string): string {
   if (/["'`$\\!;|&<>]/.test(value)) throw new Error('Edit value contains shell metacharacters');
-  return value.replaceAll('/', '\\/').replaceAll('\n', '');
+  if (/[\r\n]/.test(value)) throw new Error('Edit value must be a single line');
+  return value;
 }
 
+export function escapeSedValue(value: string): string {
+  return assertShellSafeValue(value).replaceAll('/', '\\/');
+}
+
+/** Replace an allowlisted key, or APPEND it when the config has no such line.
+ *
+ * sed alone can only rewrite a line that already exists: a pure AP has no
+ * `wpasupplicant.profile.1.network.1.psk=` line, so the replace-only command
+ * silently no-opped, the re-read verify failed and every WPA2 station flip
+ * rolled back (verified live on a LiteAP GPS used as donor AP, 2026-12-02).
+ * The append branch sits inside the same guards — allowlisted key, value
+ * validated for shell/sed safety before either branch is built. */
 export function buildSetCommand(edit: CfgEdit): string {
   if (!(ALLOWLISTED_KEYS as readonly string[]).includes(edit.key)) {
     throw new Error(`Refusing to edit non-allowlisted key: ${edit.key}`);
   }
-  return `sed -i 's/^${edit.key}=.*/${edit.key}=${escapeSedValue(edit.value)}/' /tmp/system.cfg`;
+  const literal = `${edit.key}=${assertShellSafeValue(edit.value)}`;
+  const sedLiteral = `${edit.key}=${escapeSedValue(edit.value)}`;
+  return `if grep -q '^${edit.key}=' /tmp/system.cfg; then sed -i 's/^${edit.key}=.*/${sedLiteral}/' /tmp/system.cfg; else printf '%s\\n' '${literal}' >> /tmp/system.cfg; fi`;
 }
 
 export function buildVerifyCommand(keys: AllowlistedKey[]): string {
