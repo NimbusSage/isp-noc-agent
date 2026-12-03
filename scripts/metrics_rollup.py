@@ -49,7 +49,6 @@ import decision_log  # noqa: E402
 import envfile  # noqa: E402
 import gql_client  # noqa: E402
 import noc_config  # noqa: E402
-import noc_config  # noqa: E402
 import statefile  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent

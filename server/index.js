@@ -625,6 +625,12 @@ function loadEnvFiles(opts = {}) {
   dotenv.config({ path: path.join(REPO_ROOT, '.env'), quiet: true });
 }
 
+// Human-facing name this install's agent goes by (tracker sheet, Chat cards, logs).
+// Read lazily: .env has not been loaded when this module is first evaluated.
+function agentName() {
+  return String(process.env.AGENT_NAME || '').trim() || 'NOC Agent';
+}
+
 // ---------------------------------------------------------------------------
 // Runtime state (assigned in startServer; helpers tolerate CFG === null for unit tests)
 // ---------------------------------------------------------------------------
@@ -2785,7 +2791,7 @@ function startServer() {
   const app = createApp();
   httpServer = app.listen(CFG.port, CFG.bind, () => {
     const addr = httpServer.address();
-    log(`NOC Agent webhook server started on port ${addr.port}`, { host: addr.address, port: addr.port, harness: CFG.harness, node_env: process.env.NODE_ENV });
+    log(`${agentName()} webhook server started on port ${addr.port}`, { host: addr.address, port: addr.port, harness: CFG.harness, node_env: process.env.NODE_ENV });
     console.log(JSON.stringify({ event: 'listening', host: addr.address, port: addr.port }));
     console.log(`Health check: http://${addr.address}:${addr.port}/health`);
     console.log(`Webhook endpoint: http://${addr.address}:${addr.port}/webhook/:source`);
