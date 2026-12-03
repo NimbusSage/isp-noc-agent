@@ -1,0 +1,39 @@
+[Unit]
+Description=NOC Agent Credential Broker (team MCP tools over a Unix socket and TLS)
+After=network-online.target
+Wants=network-online.target
+# Crash-loop guard: a misconfigured token file or certificate should not spin for ever.
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+# Same reasoning as noc-agent.service: the broker reads root-owned .env, credentials.enc and the
+# roster, so the shipped default stays root. Run it as another user only after moving that state.
+User=root
+WorkingDirectory={{INSTALL_DIR}}/mcp-server
+ExecStart={{NODE_BIN}} dist/http.js
+Restart=always
+RestartSec=5
+# Exit status 2 = refused to start (bad TLS pair, nothing to listen on, unreadable state).
+RestartPreventExitStatus=2
+StandardOutput=journal
+StandardError=journal
+EnvironmentFile={{INSTALL_DIR}}/.env
+Environment=NODE_ENV=production
+
+# --- The same safe hardening as the webhook service ---
+# Deliberately NOT set: PrivateTmp (scripts it runs use /tmp), ProtectHome (opencode/SSH state
+# under $HOME), ProtectSystem=strict (it writes logs and the socket under the checkout).
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -30,6 +30,26 @@ class RenderedUnits(unittest.TestCase):
         self.assertIn("SuccessExitStatus=1", r.stdout)
         self.assertNotIn("10-protect-tree.conf", r.stdout)
 
+    def test_the_broker_unit_is_installed_but_only_started_on_request(self):
+        r = dry_run()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        unit = r.stdout.split("----- noc-broker.service -----", 1)[1].split("----- ", 1)[0]
+        self.assertIn("WorkingDirectory=%s/mcp-server\n" % REPO, unit)
+        exec_line = [ln for ln in unit.splitlines() if ln.startswith("ExecStart=")][0]
+        self.assertTrue(exec_line.endswith(" dist/http.js"), exec_line)
+        self.assertIn("EnvironmentFile=%s/.env\n" % REPO, unit)
+        self.assertNotIn("{{", unit)
+        # Off by default, because it refuses to start without a token file: the flag is the
+        # only way it gets enabled, and it is documented in --help.
+        self.assertIn("--enable-broker", dry_run("--help").stdout)
+        self.assertIn("systemctl enable --now noc-broker.service",
+                      (REPO / "scripts" / "install.sh").read_text())
+
+    def test_enable_broker_is_accepted(self):
+        r = dry_run("--enable-broker")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("----- noc-broker.service -----", r.stdout)
+
     def test_protect_tree_renders_the_read_only_drop_in_for_this_checkout(self):
         r = dry_run("--protect-tree")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)

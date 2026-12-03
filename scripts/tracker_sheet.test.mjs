@@ -64,14 +64,14 @@ const CREATE_TICKET_FALSE = 'FALSE';
 test('agentName falls back to NOC Agent and follows AGENT_NAME', () => {
   assert.equal(agentName({}), 'NOC Agent');
   assert.equal(agentName({ AGENT_NAME: '   ' }), 'NOC Agent');
-  assert.equal(agentName({ AGENT_NAME: ' Ethans Agent ' }), 'Ethans Agent');
+  assert.equal(agentName({ AGENT_NAME: ' Example Agent ' }), 'Example Agent');
 });
 
 test('validateTicket puts AGENT_NAME in col P when data.tech is omitted', () => {
   const prev = process.env.AGENT_NAME;
-  process.env.AGENT_NAME = 'Ethans Agent';
+  process.env.AGENT_NAME = 'Example Agent';
   try {
-    assert.equal(validateTicket(TICKET, DD).tech, 'Ethans Agent');
+    assert.equal(validateTicket(TICKET, DD).tech, 'Example Agent');
     assert.equal(validateTicket({ ...TICKET, tech: 'Jordan Sender' }, DD).tech, 'Jordan Sender');
   } finally {
     if (prev === undefined) delete process.env.AGENT_NAME;
@@ -171,11 +171,11 @@ test('firstEmptyRow scans top-down', () => {
 test('tech follows this install AGENT_NAME, so two agents stay distinguishable', () => {
   const saved = process.env.AGENT_NAME;
   try {
-    process.env.AGENT_NAME = "Ethan's Agent";
-    assert.equal(validateTicket(TICKET, DD).tech, "Ethan's Agent");
+    process.env.AGENT_NAME = 'Example Agent';
+    assert.equal(validateTicket(TICKET, DD).tech, 'Example Agent');
     assert.equal(validateTicket({ ...TICKET, tech: 'NOC Agent' }, DD).tech, 'NOC Agent');
-    process.env.AGENT_NAME = '  <b>Hub</b>   Agent ';
-    assert.equal(validateTicket(TICKET, DD).tech, 'b Hub /b Agent');
+    process.env.AGENT_NAME = '  <b>Example</b>   Agent ';
+    assert.equal(validateTicket(TICKET, DD).tech, 'b Example /b Agent');
   } finally {
     if (saved === undefined) delete process.env.AGENT_NAME;
     else process.env.AGENT_NAME = saved;

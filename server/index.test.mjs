@@ -1396,3 +1396,52 @@ test('a batch run skips a ticket a person has claimed and records claimed_by', a
   assert.equal(skipped.escalation_reason, 'claimed_by');
   assert.ok(skipped.evidence.some((e) => e === 'claimed_by:tom'));
 });
+
+// ---------------------------------------------------------------------------
+// 13. The dashboard shell (/ui): static, strict CSP, and never any data
+// ---------------------------------------------------------------------------
+
+test('the dashboard shell is served without a credential and carries no data', async () => {
+  const { d, pack, tokens } = teamCase();
+  const s = await startServer({ NOC_SITE_PACK_DIR: pack }, { d });
+  await api(s, 'POST', '/api/v1/claims', { token: tokens.tom.token, body: { ticket_id: '5150', note: 'secret-ish note' } });
+
+  const root = await fetch(`${s.base}/`, { redirect: 'manual' });
+  assert.equal(root.status, 302);
+  assert.equal(root.headers.get('location'), '/ui/');
+
+  const page = await fetch(`${s.base}/ui/`);
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get('content-type'), /text\/html/);
+  const csp = page.headers.get('content-security-policy');
+  for (const directive of ["default-src 'none'", "script-src 'self'", "connect-src 'self'", "frame-ancestors 'none'", "form-action 'none'"]) {
+    assert.ok(csp.includes(directive), `CSP must include ${directive}`);
+  }
+  assert.equal(page.headers.get('x-frame-options'), 'DENY');
+  assert.equal(page.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(page.headers.get('x-content-type-options'), 'nosniff');
+
+  const html = await page.text();
+  assert.match(html, /src="app\.js"/);
+  // The shell is static: a claim made a moment ago is not in it, and no token or ticket id is either.
+  for (const leaked of ['5150', 'secret-ish note', tokens.tom.token, s.token]) assert.ok(!html.includes(leaked), 'the shell must not leak data');
+
+  const js = await fetch(`${s.base}/ui/app.js`);
+  assert.equal(js.status, 200);
+  assert.match(js.headers.get('content-type'), /javascript/);
+  assert.equal(js.headers.get('content-security-policy'), csp);
+  const source = await js.text();
+  // Ticket ids and notes reach the page from the API: rendering them must never go through HTML.
+  assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(source));
+  assert.ok(!source.includes('localStorage'), 'the token must not outlive the tab');
+
+  const css = await fetch(`${s.base}/ui/style.css`);
+  assert.equal(css.status, 200);
+  assert.match(css.headers.get('content-type'), /text\/css/);
+
+  // The shell needs no token; the data behind it always does, and traversal stays out of the tree.
+  assert.equal((await fetch(`${s.base}/api/v1/state`)).status, 401);
+  for (const probe of ['/ui/../package.json', '/ui/%2e%2e/package.json', '/ui/../../.env']) {
+    assert.notEqual((await fetch(`${s.base}${probe}`, { redirect: 'manual' })).status, 200, probe);
+  }
+});

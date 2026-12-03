@@ -7,6 +7,7 @@
 #   sudo bash scripts/install.sh --with-gui       # also `npm ci` the repo-root deps (puppeteer-core, for scripts/wave_gui.mjs)
 #   sudo bash scripts/install.sh --enable-backup  # also enable the daily noc-backup.timer (archives .env + credentials)
 #   sudo bash scripts/install.sh --with-hub-tls   # also install + enable the daily hub certificate timer (needs lego)
+#   sudo bash scripts/install.sh --enable-broker  # also enable + start noc-broker (team MCP tools; needs a token file)
 #   sudo bash scripts/install.sh --no-start       # never start/restart noc-agent, only install + enable it
 #   sudo bash scripts/install.sh --protect-tree   # also make the checkout read-only for the service and its agents (takes effect on restart)
 #   sudo bash scripts/install.sh --unprotect-tree # remove that restriction again
@@ -24,12 +25,13 @@ DRY_RUN=0
 WITH_GUI=0
 ENABLE_BACKUP=0
 WITH_HUB_TLS=0
+ENABLE_BROKER=0
 NO_START=0
 PROTECT_TREE=0
 UNPROTECT_TREE=0
 NODE_BIN_ARG="${NODE_BIN:-}"
 
-usage() { sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -38,6 +40,7 @@ while [[ $# -gt 0 ]]; do
     --with-gui) WITH_GUI=1 ;;
     --enable-backup) ENABLE_BACKUP=1 ;;
     --with-hub-tls) WITH_HUB_TLS=1 ;;
+    --enable-broker) ENABLE_BROKER=1 ;;
     --no-start) NO_START=1 ;;
     --protect-tree) PROTECT_TREE=1 ;;
     --unprotect-tree) UNPROTECT_TREE=1 ;;
@@ -57,6 +60,7 @@ REEXEC_ARGS=()
 [[ $WITH_GUI -eq 1 ]] && REEXEC_ARGS+=(--with-gui)
 [[ $ENABLE_BACKUP -eq 1 ]] && REEXEC_ARGS+=(--enable-backup)
 [[ $WITH_HUB_TLS -eq 1 ]] && REEXEC_ARGS+=(--with-hub-tls)
+[[ $ENABLE_BROKER -eq 1 ]] && REEXEC_ARGS+=(--enable-broker)
 [[ $NO_START -eq 1 ]] && REEXEC_ARGS+=(--no-start)
 [[ $PROTECT_TREE -eq 1 ]] && REEXEC_ARGS+=(--protect-tree)
 [[ $UNPROTECT_TREE -eq 1 ]] && REEXEC_ARGS+=(--unprotect-tree)
@@ -143,7 +147,7 @@ fi
 
 # ---- 3. systemd units from templates (paths templated, never hardcoded) -------------------------------
 echo "-- generating systemd units for $INSTALL_DIR ..."
-UNIT_NAMES=(noc-agent.service noc-backup.service noc-metrics.service noc-evals.service noc-treeguard.service noc-backup.timer noc-metrics.timer noc-evals.timer noc-treeguard.timer)
+UNIT_NAMES=(noc-agent.service noc-broker.service noc-backup.service noc-metrics.service noc-evals.service noc-treeguard.service noc-backup.timer noc-metrics.timer noc-evals.timer noc-treeguard.timer)
 if [[ $WITH_HUB_TLS -eq 1 ]]; then
   UNIT_NAMES+=(noc-hub-tls.service noc-hub-tls.timer)
 fi
@@ -241,6 +245,13 @@ else
   SKIPPED+=("hub certificate renewal timer (pass --with-hub-tls once scripts/hub_tls.py --check is green)")
 fi
 
+if [[ $ENABLE_BROKER -eq 1 ]]; then
+  systemctl enable --now noc-broker.service
+  DID+=("enabled and started noc-broker.service (--enable-broker): the team MCP broker")
+else
+  SKIPPED+=("noc-broker.service installed but NOT enabled: laptops need their tokens first (re-run with --enable-broker, or: systemctl enable --now noc-broker)")
+fi
+
 systemctl enable noc-agent.service
 DID+=("enabled noc-agent.service")
 if [[ $NO_START -eq 1 ]]; then
@@ -262,4 +273,4 @@ if [[ ${#SKIPPED[@]} -gt 0 ]]; then
   for line in "${SKIPPED[@]}"; do echo "   - $line"; done
 fi
 echo
-echo "verify with:  python3 scripts/doctor.py   (and: systemctl status noc-agent)"
+echo "verify with:  python3 scripts/doctor.py   (and: systemctl status noc-agent; journalctl -u noc-broker when it runs)"

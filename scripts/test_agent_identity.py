@@ -14,7 +14,7 @@ class Name(unittest.TestCase):
         self.assertEqual(agent_identity.name({}), "NOC Agent")
 
     def test_the_install_sets_its_own_name(self):
-        self.assertEqual(agent_identity.name({"AGENT_NAME": "Ethan's Agent"}), "Ethan's Agent")
+        self.assertEqual(agent_identity.name({"AGENT_NAME": "Example Agent"}), "Example Agent")
 
     def test_empty_falls_back_instead_of_failing(self):
         self.assertEqual(agent_identity.name({"AGENT_NAME": "   "}), "NOC Agent")
