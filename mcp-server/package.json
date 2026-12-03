@@ -14,6 +14,7 @@
   "scripts": {
     "build": "tsc",
     "dev": "tsx watch src/index.ts",
+    "broker": "node dist/http.js",
     "test": "vitest run",
     "test:watch": "vitest",
     "encrypt": "tsx scripts/encrypt-credentials.ts",

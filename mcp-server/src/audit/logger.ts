@@ -1,5 +1,6 @@
 import { appendFileSync, statSync, renameSync, mkdirSync } from 'fs';
 import { dirname } from 'path';
+import { currentOperator } from '../broker/context.js';
 
 export interface AuditEvent {
   timestamp: string;
@@ -35,7 +36,10 @@ export class AuditLogger {
   }
 
   log(event: AuditEvent): void {
-    const stamped = event.operator || !this.config.operator ? event : { ...event, operator: this.config.operator };
+    // Broker calls carry the authenticated handle in async context; a local
+    // stdio session falls back to NOC_OPERATOR / the per-user settings file.
+    const operator = event.operator ?? currentOperator() ?? this.config.operator;
+    const stamped = operator ? { ...event, operator } : event;
     const sanitized = this.sanitize(stamped);
     const line = JSON.stringify(sanitized) + '\n';
 

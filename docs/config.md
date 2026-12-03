@@ -42,6 +42,15 @@ All secrets live in `.env` at the repo root. This file is gitignored and never c
 | `PEAK_SCHEDULER_ENABLED` | No | `true` | Disable peak scheduler with `false` |
 | `NOC_MCP_PASSPHRASE` | Only if using MCP | — | Passphrase for AES-256-GCM credential encryption |
 | `NOC_MCP_CONFIG` | No | `mcp-server/config/server.json` | MCP server config path |
+| `NOC_BROKER_SOCKET` | No | `<state dir>/broker.sock` | Unix socket the credential broker listens on for same-box clients; `off` disables it |
+| `NOC_BROKER_BIND` | No | `127.0.0.1` | Address the broker's TLS listener binds; it refuses to start a TLS port without a certificate |
+| `NOC_BROKER_TLS_PORT` | No | — | TLS port for laptops; unset means no network listener at all |
+| `NOC_BROKER_TLS_CERT` / `NOC_BROKER_TLS_KEY` | With `NOC_BROKER_TLS_PORT` | — | Certificate and key, normally the files `scripts/hub_tls.py` renews |
+| `NOC_BROKER_SCRIPTS_MANIFEST` | No | `scripts/broker_scripts.json` | Which scripts the `run-script` tool may run, with their argument types and minimum role |
+| `NOC_BROKER_TOKEN_TTL_DAYS` | No | `30` | Default lifetime of a token from `team.py token issue` |
+| `NOC_BROKER_URL` | No | — | On a laptop: base URL of the hub. Enables claims and the `/api/v1` team API through the hub instead of this machine's `claims.json` |
+| `NOC_BROKER_TOKEN` | No | — | On a laptop: that person's broker token. The broker stores only its SHA-256; the plaintext is printed once |
+| `CLAIM_TTL_MINUTES` | No | `120` | How long a ticket claim lasts before it expires on its own |
 | `UISP_BASE_URL` | Only if using UISP | — | UISP controller base URL; usually registered with `python3 scripts/resources.py set uisp <url>` instead |
 | `MYMATE_URL` | Only if using MyMate | — | MyMate network monitor base URL; usually registered with `python3 scripts/resources.py set mymate <url>` instead |
 | `MYMATE_USER` | Only if using MyMate | — | Read-only MyMate operator account (email) |

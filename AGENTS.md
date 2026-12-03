@@ -53,6 +53,9 @@ Load when the trigger applies.
 
 - `ticket-context` — subject/first note to tower site; weather, night/peak detection
 - `duplicate-detection` — new NOC ticket: same site + issue as an open ticket
+- `team-claims` — check/claim/release the shared ticket claim (`scripts/claims.py`)
+- `shift-handoff` — handoff draft and notes (`scripts/handoff.py`)
+- `decision-feedback` — right/wrong outcome into the decision log (`scripts/feedback.py`)
 - `path-analyzer` — slow-tower triage: live traceroute + btest from the tower router; `references/rain-fade-readiness.md` mode forecasts Wave-link rain kill rates (load `wave-gui`)
 - `wave-gui` — Ubiquiti Wave (WaveOS gen3) radio web UI/API: `read` (signal dBm/MCS/capacity/backup/carrier-drop), built-in speedtest, browser probe; creds via the `ubnt-wave` credstore pool
 - `wireless-health` — hop with variance or low throughput: radio signal/CCQ/jitter/loss
@@ -104,6 +107,17 @@ Then: set status CLOSED via `updateTicket`; NO Google Chat; NO comment. Return `
 - Failure (subject OR description contains "failed"): do NOT close. Read the most recent comment for details (VM/CT numbers, errors, what failed), post a comment summarizing the failure, send Google Chat. Return `pbs_failure`.
 
 **Maintenance.** Only when the subject contains `Maintenance` (covers `Scheduled Maintenance`, `Future Maintenance`): set CLOSED via `updateTicket`; NO Google Chat; NO comment. Return `auto_closed_maintenance`.
+
+### Step 0.5: Someone else is on it
+
+```bash
+python3 scripts/claims.py check <ticket_id>   # 0 free or yours, 1 held by someone else
+```
+
+Exit 0: take it with `claim <ticket_id>`. Exit 1: print the holder and expiry, post nothing, change nothing,
+return `needs_human` with `escalation_reason` `claimed_by` and `claimed_by:<handle>` in `evidence`. Never
+release another person's claim (`--force` is a lead's call) or decide one has expired; the record expires on
+its own. The server already drops a claimed ticket before starting a batch.
 
 ### Step 1: Fetch ticket details
 

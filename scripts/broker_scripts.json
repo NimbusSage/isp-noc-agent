@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "scripts": [
+    {
+      "name": "path-analyzer",
+      "description": "Path-analyzer Steps B-H: reachability, traceroute, hop names, bandwidth series, direct links, variance and multipath for one tower, printed as one JSON object. Measures and flags; decides nothing.",
+      "argv": ["scripts/path_probe.py"],
+      "min_role": "tech",
+      "timeout_seconds": 900,
+      "args": {
+        "tower": { "flag": "--tower", "type": "ipv4", "required": true, "help": "Start router (tower router) management IP" },
+        "fiber": { "flag": "--fiber", "type": "ipv4", "help": "Fiber router testing IP" },
+        "network": { "flag": "--network", "type": "string", "maxLength": 64, "help": "Network/Fiber name to look up in the fiber testing table" },
+        "target": { "flag": "--target", "type": "ipv4", "help": "Traceroute target (default 8.8.8.8)" },
+        "duration": { "flag": "--duration", "type": "int", "min": 1, "max": 60, "help": "btest seconds to the fiber router" },
+        "direct-duration": { "flag": "--direct-duration", "type": "int", "min": 1, "max": 60, "help": "btest seconds for direct router-to-router links" },
+        "max-hops": { "flag": "--max-hops", "type": "int", "min": 1, "max": 32 },
+        "budget": { "flag": "--budget", "type": "number", "min": 30, "max": 900, "help": "Wall-clock budget in seconds" },
+        "no-btest": { "flag": "--no-btest", "type": "bool", "help": "Path, names, CPU and multipath only; no load-generating tests" }
+      }
+    },
+    {
+      "name": "rain-fade-readiness",
+      "description": "Rain-fade readiness for one Wave 60 GHz link: both ends read live, path length, fade margin, kill rain rate and readiness tier as one JSON object. Adds the built-in speed test only when asked.",
+      "argv": ["scripts/rain_fade_readiness.py"],
+      "min_role": "tech",
+      "timeout_seconds": 600,
+      "args": {
+        "wave-ap": { "flag": "--wave-ap", "type": "string", "required": true, "maxLength": 200, "help": "Gen3 web UI URL of the AP side" },
+        "wave-st": { "flag": "--wave-st", "type": "string", "required": true, "maxLength": 200, "help": "Gen3 web UI URL of the ST side" },
+        "freq": { "flag": "--freq", "type": "number", "min": 1, "max": 100 },
+        "audit-config": { "flag": "--audit-config", "type": "bool", "help": "Audit the radio configuration in the same pass" },
+        "speedtest": { "flag": "--speedtest", "type": "bool", "help": "Loads the radios: only when the operator asks for it" },
+        "speedtest-duration": { "flag": "--speedtest-duration", "type": "int", "min": 1, "max": 60 }
+      }
+    },
+    {
+      "name": "wave-read",
+      "description": "Read one Ubiquiti Wave (WaveOS gen3) radio's dashboard through the v1.0 API: signal, MCS, capacity, backup and carrier-drop state, as JSON. Credentials come from the ubnt-wave pool; nothing is printed.",
+      "argv": ["scripts/wave_gui.mjs", "read"],
+      "min_role": "tech",
+      "timeout_seconds": 120,
+      "args": {
+        "url": { "flag": "--url", "type": "string", "required": true, "maxLength": 200, "help": "Radio web UI URL, https://host[:port]" }
+      }
+    }
+  ]
+}

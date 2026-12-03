@@ -82,6 +82,13 @@ export const toolSchemas: Record<string, ToolShape> = {
   'lookup-device-by-exact-ip': {
     ip: Ipv4Schema,
   },
+  // Allowlisted repo scripts (scripts/broker_scripts.json). The broker sends a
+  // script NAME and typed arguments; it can never send a command line.
+  'run-script': {
+    name: z.string().min(1).max(64),
+    args: z.record(z.unknown()).default({}),
+    reason: z.string().max(200).optional(),
+  },
   'list-device-types': {},
   'routeros-write': { ...RouterOsWriteSchema.shape },
   'routeros-temp-access': { ...RouterOsTempAccessSchema.shape },

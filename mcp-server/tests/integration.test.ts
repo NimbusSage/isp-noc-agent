@@ -15,7 +15,7 @@ describe('NocMcpServer', () => {
     });
 
     const tools = server.getToolDefinitions();
-    expect(tools).toHaveLength(20);
+    expect(tools).toHaveLength(21);
     expect(tools[0].name).toBe('run-diagnostics');
     expect(tools[0].inputSchema.required).toEqual(['host', 'deviceType', 'command']);
     expect(Object.keys(tools[0].inputSchema.properties)).toEqual(['host', 'deviceType', 'command', 'params']);

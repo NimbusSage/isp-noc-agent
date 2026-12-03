@@ -847,6 +847,85 @@ function batchAgentEnv() {
   return buildAgentEnv(process.env, CFG);
 }
 
+// ---------------------------------------------------------------------------
+// Team state (claims, feedback, handoff) - transport only
+// ---------------------------------------------------------------------------
+// The state files belong to the python CLIs (`claims.py`, `feedback.py`, `handoff.py`), which use the same
+// locking primitives as everything else under scripts/. This server reads and writes them only by running
+// those CLIs, so there is exactly one implementation of the rules and one place to look when a claim
+// conflicts. identity comes from a PERSONAL broker token, never from the shared governance token.
+
+const ROLE_RANK = { viewer: 1, tech: 2, lead: 3 };
+const CLAIM_MIN_ROLE = 'tech';
+
+function brokerEnv(handle) {
+  const env = scriptEnv();
+  env.NOC_OPERATOR = handle;
+  // A helper script must never talk back to this hub, or inherit the hub's own token from the
+  // service environment: the claims CLI would then answer from the wrong record.
+  env.NOC_BROKER_URL = '';
+  env.NOC_BROKER_TOKEN = '';
+  return env;
+}
+
+function runPy(script, args, { handle = 'batch', timeoutMs = 20000, stdin = null } = {}) {
+  return new Promise((resolve) => {
+    const child = execFile('python3', [script, ...args],
+      { timeout: timeoutMs, env: brokerEnv(handle), maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout, stderr) => resolve({
+        code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
+        stdout: String(stdout || ''),
+        stderr: String(stderr || ''),
+      }));
+    if (stdin !== null && child.stdin) child.stdin.end(String(stdin));
+  });
+}
+
+function parseJson(text) {
+  try { return JSON.parse(text); } catch (_) { return null; }
+}
+
+/** Bearer token -> { handle, role }. The token goes to team.py on stdin, never on a command line. */
+function makeBrokerAuth() {
+  return function brokerAuth(req, res, next) {
+    const unauthorized = () => {
+      res.set('WWW-Authenticate', 'Bearer realm="noc-team", charset="UTF-8"');
+      return res.status(401).json({ error: 'Unauthorized' });
+    };
+    const provided = extractCredential(req.headers.authorization);
+    if (!provided || !/^noc_[0-9a-f]{12}_[A-Za-z0-9_-]{20,128}$/.test(provided)) return unauthorized();
+
+    let settled = false;
+    const child = execFile('python3', [TEAM_SCRIPT, 'token', 'verify'], { timeout: 8000, env: scriptEnv() }, (err, stdout) => {
+      if (settled) return;
+      settled = true;
+      if (err) {
+        log('Broker token rejected', { remote: normalizeRemote(req), reason: errSummary(err) });
+        return unauthorized();
+      }
+      const who = parseJson(stdout);
+      if (!who || typeof who.handle !== 'string' || !who.handle) return unauthorized();
+      const role = who.role === 'unmanaged' ? 'lead' : String(who.role || 'viewer');
+      if (role === 'unknown' || role === 'disabled') return unauthorized();
+      req.broker = { handle: who.handle, role, name: String(who.name || '') };
+      return next();
+    });
+    child.on('error', () => { if (!settled) { settled = true; unauthorized(); } });
+    if (child.stdin) child.stdin.end(provided);
+  };
+}
+
+function requireBrokerRole(req, res, min) {
+  const have = ROLE_RANK[req.broker && req.broker.role] || 0;
+  if (have >= (ROLE_RANK[min] || 99)) return true;
+  res.status(403).json({ error: 'forbidden', detail: `the ${req.broker.role} role may not do this (needs ${min})` });
+  return false;
+}
+
+function claimConflict(res, payload) {
+  return res.status(409).json({ error: 'claimed', holder: payload && payload.holder ? payload.holder : null, expires_at: payload && payload.expires_at ? payload.expires_at : null });
+}
+
 // Environment for the server's own helper scripts (decision log, breaker): trusted code, full env, same dirs.
 function scriptEnv() {
   const env = { ...process.env, NOC_AGENT_LOG_DIR: CFG.logDir, NOC_OPERATOR: 'batch' };
@@ -1192,6 +1271,10 @@ function sendOpsNotice(title, body, level) {
 
 const DECISION_LOG_SCRIPT = path.join(REPO_ROOT, 'scripts', 'decision_log.py');
 const BREAKER_SCRIPT = path.join(REPO_ROOT, 'scripts', 'circuit_breaker.py');
+const TEAM_SCRIPT = path.join(REPO_ROOT, 'scripts', 'team.py');
+const CLAIMS_SCRIPT = path.join(REPO_ROOT, 'scripts', 'claims.py');
+const FEEDBACK_SCRIPT = path.join(REPO_ROOT, 'scripts', 'feedback.py');
+const HANDOFF_SCRIPT = path.join(REPO_ROOT, 'scripts', 'handoff.py');
 
 const OUTCOME_TO_BREAKER = {
   // status -> breaker outcome class
@@ -1947,9 +2030,54 @@ function addTicketFacts(batchFile, jobId) {
 
 const FACTS_NOTE = `Ticket facts: before this run the server fetched each ticket's Sonar record, email replies and comments into its \`facts\` object in the batch file (\`fetched_at\` says when; an entry with \`facts_error\` has none, so fetch that ticket yourself). Use them and do not fetch the ticket, its replies, categories or comments again. \`facts.flags\` are literal hits of the AGENTS.md rules: Step 0 matches, weather and night/peak terms over the whole trail, the workflow markers in the last 5 and 20 comments, and whether now is inside the peak window. You still judge meaning yourself (weather said in other words, which tower the ticket names), and \`facts.comments\` holds only the newest comments, trimmed: fetch more only when a decision needs them.`;
 
+/**
+ * Ticket ids a PERSON has claimed (`scripts/claims.py`), so a batch run never analyses a ticket
+ * somebody is already working. Claims held by another batch (`batch:<job>`) are not a conflict:
+ * batches are serial on this server.
+ */
+function claimedByOthers() {
+  return new Promise((resolve) => {
+    execFile('python3', [CLAIMS_SCRIPT, '--local', 'list', '--json'], { timeout: 10000, env: scriptEnv() }, (err, stdout) => {
+      if (err) {
+        log('Claim list unavailable; batch not filtered by claims', { error: errSummary(err) });
+        return resolve(new Map());
+      }
+      const payload = parseJson(String(stdout || ''));
+      const claims = payload && Array.isArray(payload.claims) ? payload.claims : [];
+      const held = claims.filter((c) => c && c.ticket_id && c.holder !== 'batch' && !String(c.holder || '').startsWith('batch:'));
+      return resolve(new Map(held.map((c) => [String(c.ticket_id), c])));
+    });
+  });
+}
+
 function processBatchWithAgent(batch) {
   if (batch.length === 0) return Promise.resolve();
+  // A claim is the one thing a prompt cannot be trusted to respect, so the server enforces it:
+  // a claimed ticket is removed before the agent starts and recorded as needs_human/claimed_by.
+  // No Chat alert: a colleague working a ticket is not a NOC event.
+  return claimedByOthers().then((claimed) => {
+    if (claimed.size === 0) return runBatchAgent(batch);
+    const remaining = [];
+    for (const item of batch) {
+      const id = String(item.ticketData.ticket_id);
+      const claim = claimed.get(id);
+      if (!claim) { remaining.push(item); continue; }
+      log('Ticket claimed by a person; batch skipped it', { ticket_id: id, holder: claim.holder, expires_at: claim.expires_at });
+      recordOutcome({
+        ticket_id: id,
+        status: 'needs_human',
+        confidence: null,
+        escalation_reason: 'claimed_by',
+        requires_human_review: true,
+        evidence: [`claimed_by:${claim.holder}`, `claim_expires:${claim.expires_at || 'unknown'}`],
+      });
+    }
+    if (remaining.length === 0) return Promise.resolve();
+    return runBatchAgent(remaining);
+  });
+}
 
+function runBatchAgent(batch) {
   // --- Concise batch prompt (template-based) - replaces 40k AGENTS.md dump that caused 256k context overflow ---
   const primaryJobId = batch[0].jobId;
   const primaryTicketId = batch[0].ticketData.ticket_id;
@@ -2373,6 +2501,139 @@ function createApp() {
       auditGovernance({ event: 'breaker_request', remote, action, reason, outcome: 'ok' });
       return res.json({ ok: true, output: stdout.trim() });
     });
+  });
+
+  // --- Team state API (/api/v1) --------------------------------------------
+  // Every path needs a PERSONAL broker token (`python3 scripts/team.py token issue <handle>`);
+  // the shared webhook/governance token is deliberately not accepted here. Reads are open to
+  // every role, everything that changes team state needs `tech`.
+  const brokerAuth = makeBrokerAuth();
+  app.use('/api/v1', govLimiter, brokerAuth);
+
+  const TICKET_ARG_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+  const FEEDBACK_KINDS = ['analysis', 'duplicate', 'category', 'bounce', 'tower', 'notification', 'other'];
+  const FEEDBACK_OUTCOMES = ['correct', 'incorrect', 'partial', 'unclear'];
+
+  app.get('/api/v1/whoami', (req, res) => res.json({
+    ok: true, handle: req.broker.handle, role: req.broker.role, name: req.broker.name, service: SERVICE_NAME,
+  }));
+
+  app.get('/api/v1/state', async (req, res) => {
+    const listed = await runPy(CLAIMS_SCRIPT, ['--local', 'list', '--json'], { handle: req.broker.handle });
+    const claims = (parseJson(listed.stdout) || {}).claims || [];
+    return res.json({
+      ok: true,
+      generated_at: new Date().toISOString(),
+      service: SERVICE_NAME,
+      whoami: { handle: req.broker.handle, role: req.broker.role, name: req.broker.name },
+      claims,
+      queue: {
+        pending: pendingWorkCount(),
+        processing,
+        peak_queued: pendingJobs.filter((j) => j.kind === 'peak').length,
+      },
+      breaker: { open: readBreakerOpen() },
+      quota_paused: quotaPausedNow(),
+      last_batch_age_s: lastBatchAt === null ? null : Math.round((Date.now() - lastBatchAt) / 1000),
+      sessions: 'per-tech and private: no shared model context, transcript or vector store',
+    });
+  });
+
+  app.get('/api/v1/claims', async (req, res) => {
+    const listed = await runPy(CLAIMS_SCRIPT, ['--local', 'list', '--json'], { handle: req.broker.handle });
+    const payload = parseJson(listed.stdout);
+    if (!payload) {
+      log('Claim list failed', { handle: req.broker.handle, code: listed.code, stderr: listed.stderr.slice(0, 200) });
+      return res.status(500).json({ error: 'claims unavailable' });
+    }
+    return res.json(payload);
+  });
+
+  app.get('/api/v1/claims/:id', async (req, res) => {
+    const ticket = String(req.params.id || '');
+    if (!TICKET_ARG_RE.test(ticket)) return res.status(400).json({ error: 'invalid ticket id' });
+    const out = await runPy(CLAIMS_SCRIPT, ['--local', '--as', req.broker.handle, 'check', ticket, '--json'], { handle: req.broker.handle });
+    const payload = parseJson(out.stdout);
+    if (!payload) return res.status(500).json({ error: 'claims unavailable' });
+    if (!payload.claim) return res.status(404).json({ error: 'not claimed', ticket_id: ticket });
+    return res.json(payload);
+  });
+
+  app.post('/api/v1/claims', jsonParser, async (req, res) => {
+    if (!requireBrokerRole(req, res, CLAIM_MIN_ROLE)) return;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const ticket = body.ticket_id === undefined || body.ticket_id === null ? '' : String(body.ticket_id).trim();
+    if (!TICKET_ARG_RE.test(ticket)) return res.status(400).json({ error: 'ticket_id is required' });
+    const note = body.note === undefined || body.note === null ? '' : String(body.note).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200);
+    const args = ['--local', '--as', req.broker.handle, 'claim', ticket, '--json'];
+    if (note) args.push('--note', note);
+    const ttl = body.ttl_minutes === undefined ? null : Math.trunc(Number(body.ttl_minutes));
+    if (ttl !== null && Number.isFinite(ttl)) args.push('--ttl-minutes', String(ttl));
+    const out = await runPy(CLAIMS_SCRIPT, args, { handle: req.broker.handle });
+    const payload = parseJson(out.stdout);
+    if (out.code === 0 && payload) return res.json(payload);
+    if (out.code === 1 && payload) return claimConflict(res, payload);
+    log('Claim failed', { ticket_id: ticket, handle: req.broker.handle, code: out.code, stderr: out.stderr.slice(0, 200) });
+    return res.status(500).json({ error: 'claim failed' });
+  });
+
+  app.delete('/api/v1/claims/:id', async (req, res) => {
+    if (!requireBrokerRole(req, res, CLAIM_MIN_ROLE)) return;
+    const ticket = String(req.params.id || '');
+    if (!TICKET_ARG_RE.test(ticket)) return res.status(400).json({ error: 'invalid ticket id' });
+    const force = req.broker.role === 'lead' && String(req.query.force || '') === '1';
+    const args = ['--local', '--as', req.broker.handle, 'release', ticket, '--json'];
+    if (force) args.push('--force');
+    const out = await runPy(CLAIMS_SCRIPT, args, { handle: req.broker.handle });
+    const payload = parseJson(out.stdout);
+    if (out.code === 0 && payload) return res.json(payload);
+    if (out.code === 1 && payload) return claimConflict(res, payload);
+    log('Claim release failed', { ticket_id: ticket, handle: req.broker.handle, code: out.code });
+    return res.status(500).json({ error: 'release failed' });
+  });
+
+  app.post('/api/v1/feedback', jsonParser, async (req, res) => {
+    if (!requireBrokerRole(req, res, CLAIM_MIN_ROLE)) return;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const ticket = body.ticket_id === undefined || body.ticket_id === null ? '' : String(body.ticket_id).trim();
+    const kind = String(body.kind || '');
+    if (!TICKET_ARG_RE.test(ticket)) return res.status(400).json({ error: 'ticket_id is required' });
+    if (!FEEDBACK_KINDS.includes(kind)) return res.status(400).json({ error: `kind must be one of ${FEEDBACK_KINDS.join(', ')}` });
+    const args = [ticket, '--kind', kind, '--operator', req.broker.handle, '--json'];
+    const outcome = String(body.outcome || '');
+    if (FEEDBACK_OUTCOMES.includes(outcome)) args.push('--outcome', outcome);
+    const note = body.note === undefined || body.note === null ? '' : String(body.note).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 500);
+    if (note) args.push('--note', note);
+    const out = await runPy(FEEDBACK_SCRIPT, args, { handle: req.broker.handle });
+    const payload = parseJson(out.stdout);
+    if (out.code !== 0 || !payload) {
+      log('Feedback failed', { ticket_id: ticket, handle: req.broker.handle, code: out.code, stderr: out.stderr.slice(0, 200) });
+      return res.status(500).json({ error: 'feedback failed' });
+    }
+    return res.json({ ok: true, record: payload });
+  });
+
+  app.get('/api/v1/handoff', async (req, res) => {
+    const hours = Math.trunc(Number(req.query.hours));
+    const args = ['draft', '--json'];
+    if (Number.isFinite(hours) && hours > 0 && hours <= 168) args.push('--hours', String(hours));
+    const out = await runPy(HANDOFF_SCRIPT, args, { handle: req.broker.handle });
+    const payload = parseJson(out.stdout);
+    if (out.code !== 0 || !payload) return res.status(500).json({ error: 'handoff draft failed' });
+    return res.json(payload);
+  });
+
+  app.post('/api/v1/handoff', jsonParser, async (req, res) => {
+    if (!requireBrokerRole(req, res, CLAIM_MIN_ROLE)) return;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const text = body.text === undefined || body.text === null ? '' : String(body.text).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 400);
+    if (!text) return res.status(400).json({ error: 'text is required' });
+    const out = await runPy(HANDOFF_SCRIPT, ['note', text], { handle: req.broker.handle });
+    if (out.code !== 0) {
+      log('Handoff note failed', { handle: req.broker.handle, code: out.code });
+      return res.status(500).json({ error: 'handoff note failed' });
+    }
+    return res.json({ ok: true, noted_by: req.broker.handle });
   });
 
   // Webhook router - rate limit, then auth, then (and only then) body parsing

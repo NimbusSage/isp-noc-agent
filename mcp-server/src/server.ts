@@ -42,6 +42,9 @@ import { parseToolArgs, runDiagnosticsShape, runExactDeviceDiagnosticsShape, too
 import { checkReadHost, checkWriteHost, hostEnvProblems } from './security/hosts.js';
 import { stripControl } from './security/validators.js';
 import { setHostKeyEventSink } from './security/hostkeys.js';
+import { currentCaller } from './broker/context.js';
+import { toolAllowed } from './broker/policy.js';
+import { findScript, loadManifest, manifestPath, runScript, scriptAllowed } from './broker/scripts.js';
 import { readSnapshotFile, removeSnapshotFile, snapshotName, writeSnapshotFile } from './temp-site/snapshots.js';
 import type { DeviceTypeCredential } from './credentials/schema.js';
 import type { DeviceCommand, CommandResult } from './devices/types.js';
@@ -452,6 +455,19 @@ export class NocMcpServer {
         required: ['host', 'reason'],
       },
     });
+    definitions.push({
+      name: 'run-script',
+      description: 'Run one allowlisted repository script on the hub (see scripts/broker_scripts.json): path-analyzer, rain-fade-readiness, wave-read. Send a script name and its typed arguments; the script reads credentials itself and prints redacted JSON. The role gate in the manifest is enforced before anything starts.',
+      inputSchema: {
+        type: 'object' as const,
+        properties: {
+          name: { type: 'string', description: 'Script name from the manifest (e.g. path-analyzer)' },
+          args: { type: 'object', description: 'Typed arguments for that script', additionalProperties: true },
+          reason: { type: 'string', description: 'Why this run is happening (audited)' },
+        },
+        required: ['name'],
+      },
+    });
     return definitions;
   }
 
@@ -761,6 +777,16 @@ export class NocMcpServer {
     if (!Object.prototype.hasOwnProperty.call(toolSchemas, name)) {
       return { content: [{ type: 'text', text: `Unknown tool: ${stripControl(name).slice(0, 64)}` }], isError: true };
     }
+    // Role gate (broker only). It narrows the reachable tool set; every gate
+    // inside the tool still runs, so a lead is refused exactly as before.
+    const caller = currentCaller();
+    if (caller) {
+      const gate = toolAllowed(caller.role, name);
+      if (!gate.ok) {
+        this.auditWith(rawArgs, { timestamp: new Date().toISOString(), device: 'hub', command: name, category: 'policy', outcome: 'blocked', redactions: 0, durationMs: 0, metadata: { reason: 'role', role: caller.role } });
+        return { content: [{ type: 'text', text: `Blocked: ${gate.reason}` }], isError: true };
+      }
+    }
     // One validation choke point for BOTH transports: the MCP SDK has already
     // parsed with these shapes, and tool-cli (which calls this directly) now
     // goes through exactly the same schemas.
@@ -779,6 +805,8 @@ export class NocMcpServer {
           return await this.runExactDeviceDiagnostics(args);
         case 'list-device-types':
           return await this.listDevices();
+        case 'run-script':
+          return await this.runBrokerScript(args);
         case 'temp-ospf-plan':
           return await this.tempOspfPlan(args);
         case 'temp-radio-plan':
@@ -1733,6 +1761,83 @@ export class NocMcpServer {
     return {
       content: [{ type: 'text', text: redacted.text }],
     };
+  }
+
+  /**
+   * Broker transport: record a role refusal that happened before the tool
+   * started (the SDK validates arguments before the tool handler runs, so the
+   * transport is where a viewer is stopped for a lead-only tool).
+   */
+  noteBlockedCall(tool: string, detail: Record<string, unknown>): void {
+    this.audit.log({
+      timestamp: new Date().toISOString(),
+      device: 'hub',
+      command: stripControl(tool).slice(0, 64),
+      category: 'policy',
+      outcome: 'blocked',
+      redactions: 0,
+      durationMs: 0,
+      metadata: { reason: 'role', ...detail },
+    });
+  }
+
+  /**
+   * Run one allowlisted script (scripts/broker_scripts.json).
+   *
+   * Nothing here is a shell: the exec path comes from the manifest, argument
+   * values are validated by the runner, and the output is redacted and capped
+   * before the agent sees it. The audit record names the script and the caller.
+   */
+  private async runBrokerScript(args: Record<string, unknown>): Promise<ToolResult> {
+    const name = String(args.name ?? '');
+    const scriptArgs = (args.args && typeof args.args === 'object' ? args.args : {}) as Record<string, unknown>;
+
+    let manifest;
+    try {
+      manifest = loadManifest(manifestPath());
+    } catch (error) {
+      this.auditWith(args, { timestamp: new Date().toISOString(), device: 'hub', command: 'run-script', category: 'script', outcome: 'blocked', redactions: 0, durationMs: 0, metadata: { reason: 'manifest unreadable' } });
+      return { content: [{ type: 'text', text: `Blocked: ${this.errText(error)}` }], isError: true };
+    }
+
+    const spec = findScript(manifest, name);
+    if (!spec) {
+      const known = manifest.scripts.map((s) => s.name).join(', ');
+      return { content: [{ type: 'text', text: `Unknown script: ${stripControl(name).slice(0, 64)}. Available: ${known}` }], isError: true };
+    }
+
+    const role = currentCaller()?.role ?? 'unmanaged';
+    const permitted = scriptAllowed(role, spec);
+    if (!permitted.ok) {
+      this.auditWith(args, { timestamp: new Date().toISOString(), device: 'hub', command: `run-script:${spec.name}`, category: 'policy', outcome: 'blocked', redactions: 0, durationMs: 0, metadata: { reason: 'role', role } });
+      return { content: [{ type: 'text', text: `Blocked: ${permitted.reason}` }], isError: true };
+    }
+
+    const result = await runScript(spec, scriptArgs);
+    this.auditWith(args, {
+      timestamp: new Date().toISOString(),
+      device: 'hub',
+      command: `run-script:${spec.name}`,
+      category: 'script',
+      outcome: result.ok ? 'success' : (result.timedOut ? 'timeout' : 'error'),
+      redactions: 0,
+      durationMs: result.durationMs,
+      metadata: { exit_code: result.exitCode, timed_out: result.timedOut, truncated: result.truncated },
+    });
+
+    if (result.error && !result.stdout.trim()) {
+      return { content: [{ type: 'text', text: `Error: ${spec.name}: ${this.redaction.redact(result.error).text.slice(0, 300)}` }], isError: true };
+    }
+    const body = result.stdout.trim() || '(no output)';
+    const redacted = this.redaction.redact(body).text;
+    if (!result.ok) {
+      const tail = this.redaction.redact(result.stderr.trim()).text.slice(0, 500);
+      return {
+        content: [{ type: 'text', text: `${spec.name} exited ${result.timedOut ? 'on timeout' : `with code ${result.exitCode ?? 'unknown'}`}${tail ? `: ${tail}` : ''}\n${redacted}` }],
+        isError: true,
+      };
+    }
+    return { content: [{ type: 'text', text: redacted }] };
   }
 
   private async getStoreData(): Promise<CredentialStoreData> {

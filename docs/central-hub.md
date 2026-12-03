@@ -195,6 +195,37 @@ python3 scripts/pack.py git push
 
 `doctor.py` warns when the configured model is not on the approved list, because ticket text can include customer details. See [team.md](team.md) for the roles.
 
+## 8b. Start the credential broker (when people work from their own machines)
+
+The broker is the hub serving the MCP tools to the team: a Unix socket for anything on this box and, if
+you enable it, TLS for laptops. It is what makes roles and personal credential pools real, and it is what
+lets a tech's agent work devices without holding a device credential.
+
+```bash
+cd <repo>/mcp-server && npm run build
+python3 scripts/team.py token issue <handle> --label <machine>   # one per person, printed once
+```
+
+In the hub's `.env`:
+
+```
+NOC_BROKER_TLS_PORT=<port>
+NOC_BROKER_TLS_CERT=<certificate path from scripts/hub_tls.py>
+NOC_BROKER_TLS_KEY=<key path from scripts/hub_tls.py>
+NOC_BROKER_BIND=127.0.0.1
+```
+
+Then run `npm run broker` from `mcp-server/` under the same supervisor as the webhook. It logs one line at
+start-up naming the socket, the TLS port and the token file, and `GET /health` answers on both listeners.
+Check it with a token before handing tokens out:
+
+```bash
+curl --unix-socket <state dir>/broker.sock https://localhost/health
+```
+
+Each person then sets `NOC_BROKER_URL` and `NOC_BROKER_TOKEN` in their own `.env`. Never publish a token in
+the pack, a commit or chat; `python3 scripts/team.py token revoke <id>` ends one immediately.
+
 ## 9. Cut over
 
 Two machines must never process the same tickets, or each ticket is analysed and commented twice.

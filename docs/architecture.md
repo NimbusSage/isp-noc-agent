@@ -62,6 +62,7 @@ NocAgent/
 │       ├── correlated-auto-return/           # SKILL.md
 │       ├── correlated-issues/                # SKILL.md
 │       ├── create-site/                      # SKILL.md
+│       ├── decision-feedback/                # SKILL.md
 │       ├── duplicate-detection/              # SKILL.md
 │       ├── google-chat/                      # SKILL.md
 │       ├── ihn-auto-return/                  # SKILL.md
@@ -74,8 +75,10 @@ NocAgent/
 │       ├── rename-site/                      # SKILL.md, references/ (4 files)
 │       ├── reprogram-device/                 # SKILL.md, references/ (4 files)
 │       ├── schedule-field-tech/              # SKILL.md
+│       ├── shift-handoff/                    # SKILL.md
 │       ├── skill-authoring/                  # SKILL.md
 │       ├── sonar-api/                        # SKILL.md
+│       ├── team-claims/                      # SKILL.md
 │       ├── temp-bgp-peering/                 # SKILL.md, references/ (3 files)
 │       ├── temp-site-connection/             # SKILL.md, references/ (4 files)
 │       ├── temp-site-connection-undo/        # SKILL.md
@@ -142,6 +145,13 @@ NocAgent/
 │   │   ├── audit/                            # Audit log writer: one record per tool call, allowed or blocked
 │   │   │   ├── logger.ts
 │   │   │   └── operator.ts
+│   │   ├── broker/                           # Credential broker: personal tokens, roster roles, caller context, allowlisted scripts
+│   │   │   ├── context.ts                    # Who is calling, for one request only
+│   │   │   ├── policy.ts                     # What a role may call, enforced on the central box
+│   │   │   ├── roster.ts                     # Roles come from the roster at request time, never from the token
+│   │   │   ├── scripts.ts                    # `run-script`: run one allowlisted repo script on the hub
+│   │   │   ├── state.ts                      # Broker state files: one directory, atomic writes, mode 0600
+│   │   │   └── tokens.ts                     # Broker tokens: bearer credentials that identify one person to the hub
 │   │   ├── commands/                         # Per-device-type command allowlist, parameter checks and read-only validator
 │   │   │   ├── allowlist.ts
 │   │   │   ├── params.ts                     # Parameter validation and template rendering for read-only device commands
@@ -183,13 +193,14 @@ NocAgent/
 │   │   │   ├── routeros-temp-access.ts
 │   │   │   ├── routeros-writes.ts
 │   │   │   └── snmp-config.ts
+│   │   ├── http.ts                           # NOC credential broker: the MCP server, over the network, for the whole team
 │   │   ├── index.ts
 │   │   ├── register-tools.ts
 │   │   ├── server.ts
 │   │   ├── tool-cli.ts                       # Universal tool CLI — harness-independent access to the MCP executor
 │   │   └── tool-schemas.ts                   # Single source of truth for every tool's INPUT schema
 │   ├── state/                                # Rollback snapshots written by the temporary-site tools
-│   ├── tests/                                # 39 files
+│   ├── tests/                                # 44 files
 │   ├── .gitignore
 │   ├── package-lock.json
 │   ├── package.json
@@ -205,9 +216,11 @@ NocAgent/
 │   ├── airos_rename.py                       # AirOS rename executor: anchored single-key SSID edits with snapshot/verify/rollback
 │   ├── backup_runtime_config.py              # Archive NocAgent's runtime secrets and state OUTSIDE the repo
 │   ├── bind_device.mjs                       # Pin an already-configured pool credential to ONE device (device ID + host), after proving it…
+│   ├── broker_scripts.json
 │   ├── build_denylist.py                     # Build scripts/leak_denylist.sha256 from private word lists
 │   ├── chat_alert.py                         # Canonical Google Chat alert sender for NocAgent
 │   ├── circuit_breaker.py                    # Deterministic circuit breaker for NOC auto-bounces
+│   ├── claims.py                             # One holder per ticket, across machines: claim a ticket before working it (stdlib only)
 │   ├── cpe_binding_validate.mjs              # Validates a per-incident CPE binding file WITHOUT printing the password
 │   ├── cred_store.mjs                        # The ONE place the ops scripts read the encrypted MCP credential store…
 │   ├── credstore.py                          # Device credentials for the python/bash ops scripts, WITHOUT the plaintext…
@@ -221,10 +234,12 @@ NocAgent/
 │   ├── env_load.mjs                          # Let a Node helper read ONLY the .env settings it needs, so nobody has to `source` the whole file
 │   ├── env_set.py                            # Put a secret into .env without pasting it into a chat or onto a command line
 │   ├── envfile.py                            # Tiny, side-effect-free `.env` reader shared by the ops scripts
+│   ├── feedback.py                           # Tell the agent how a decision turned out, in one line (stdlib only)
 │   ├── fleet_bind_sweep.mjs                  # One-time (or periodic) sweep: pin already-configured pool credentials to exact device ID+host bindings…
 │   ├── gen_tree.py                           # Generate the repository layout shown in docs/architecture.md, so it can never go stale
 │   ├── google_user_auth.mjs                  # Shared Google user-OAuth for NOC skills ("agent acts as the operator")
 │   ├── gql_client.py                         # Minimal Sonar GraphQL client for the ops scripts
+│   ├── handoff.py                            # Shift handoff in one command: what is claimed, what just happened, what is queued (stdlib only)
 │   ├── harness_setup.py                      # Harness portability setup for NocAgent (stdlib only, Python 3.9+)
 │   ├── hermetic_env.py                       # Import this from any test that runs git: it removes repository-local GIT_* variables
 │   ├── hub_tls.py                            # Trusted HTTPS for the central hub, issued over ACME DNS-01
@@ -274,7 +289,7 @@ NocAgent/
 │   ├── tree_guard.py                         # Notice when the running checkout stops matching what was reviewed and committed (stdlib + git)
 │   ├── wave_gui.mjs                          # Wave radio web UI driver (puppeteer-core + system Chrome)
 │   ├── wave_rename.py                        # WaveOS rename executor: jq-filter SSID/hostname edits with snapshot/verify/rollback
-│   └── (51 test files)                       # matching *.test.mjs, test_*.py
+│   └── (54 test files)                       # matching *.test.mjs, test_*.py
 ├── server/                                   # Node.js/Express webhook server and its batch prompt template
 │   ├── batch_prompt_template.md
 │   ├── index.js

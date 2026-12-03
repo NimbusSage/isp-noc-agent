@@ -9,6 +9,10 @@
     python3 scripts/team.py set-role <handle> <viewer|tech|lead>
     python3 scripts/team.py disable <handle>     # and: enable <handle>
     python3 scripts/team.py check                # validate the roster
+    python3 scripts/team.py token issue <handle> [--label laptop] [--ttl-days 30]
+    python3 scripts/team.py token list
+    python3 scripts/team.py token revoke <id>
+    python3 scripts/team.py token verify         # token on stdin, prints {handle, role, name}
 
 The roster is site-pack/team.json (non-secret; it travels with the site pack, see scripts/pack.py):
 
@@ -27,18 +31,28 @@ operator can only read. On a person's own machine this is a guard against mistak
 agent doing more than the person asked, not a security boundary: whoever controls the machine
 controls the files. The credential broker on the central box enforces roles server-side.
 
+Broker tokens (the hub's `mcp-server/http.js`) live in `<state dir>/tokens.json`, mode 0600, as
+SHA-256 hashes: a stolen file yields no usable token. A token carries only the handle, so a role
+change (set-role, disable) takes effect on that person's next call. The plaintext is printed once,
+by `token issue`, and never stored. `token verify` reads the token from stdin so it never appears
+in `ps` or in a log.
+
 Changing the roster refuses to run when NOC_UNATTENDED=1 (batch agents). Exit codes: 0 ok, 1 not
 allowed or a check failed, 2 usage or invalid value, 3 operator or member not found, 4 refused (unattended).
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import sys
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -81,6 +95,16 @@ def roster_path() -> Path:
 def user_config_path() -> Path:
     override = os.environ.get("NOC_USER_CONFIG", "").strip()
     return Path(override) if override else Path.home() / ".config" / "nocagent" / "user.json"
+
+
+TOKEN_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+TOKEN_RE = re.compile(r"^noc_([0-9a-f]{12})_([A-Za-z0-9_-]{20,128})$")
+TOKEN_TTL_DAYS = 30
+
+
+def tokens_file() -> Path:
+    """<state dir>/tokens.json; the broker reads the same path, so the two never diverge."""
+    return noc_config.state_dir() / "tokens.json"
 
 
 def load_roster(path: Optional[Path] = None) -> Tuple[Optional[dict], Optional[str]]:
@@ -262,8 +286,12 @@ def _need_admin(roster: dict) -> Optional[int]:
     return None
 
 
-def cmd_whoami(_args: argparse.Namespace) -> int:
+def cmd_whoami(args: argparse.Namespace) -> int:
     op = current()
+    if getattr(args, "json", False):
+        print(json.dumps({"handle": op.handle, "role": op.role, "name": op.name,
+                          "source": op.source, "problem": op.problem}))
+        return 0 if op.known else 3
     print("handle: %s\nrole:   %s\nname:   %s\nfrom:   %s" % (op.handle or "-", op.role, op.name or "-", op.source or "-"))
     if op.problem:
         print("problem: " + op.problem, file=sys.stderr)
@@ -413,10 +441,197 @@ def cmd_check(_args: argparse.Namespace) -> int:
     return 1 if bad else 0
 
 
+# --- broker tokens -------------------------------------------------------------
+
+def _load_tokens() -> dict:
+    path = tokens_file()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"version": 1, "tokens": []}
+    except (OSError, ValueError) as e:
+        raise TeamError("%s is not a readable token file: %s" % (path, e))
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("tokens"), list):
+        raise TeamError('%s must be {"version": 1, "tokens": [...]}' % path)
+    return data
+
+
+def _save_tokens(data: dict) -> None:
+    path = tokens_file()
+    with statefile.locked(path):
+        statefile.atomic_write_text(path, json.dumps(data, indent=2) + "\n", mode=0o600)
+
+
+def _iso_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _parse_iso(value: Any) -> Optional[datetime]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _token_state(record: dict, now: datetime) -> str:
+    if record.get("revoked_at"):
+        return "revoked"
+    expires = _parse_iso(record.get("expires_at"))
+    if expires is None:
+        return "invalid"
+    return "expired" if expires <= now else "active"
+
+
+def _handle_role(handle: str) -> Tuple[str, str]:
+    """(role, name) for a handle from the roster; 'unmanaged' with no roster, 'unknown' when absent."""
+    roster, problem = load_roster()
+    if problem:
+        raise TeamError(problem)
+    if roster is None:
+        return "unmanaged", ""
+    member = roster.get("members", {}).get(handle)
+    if not isinstance(member, dict):
+        return "unknown", ""
+    if member.get("active") is False:
+        return "disabled", str(member.get("name", ""))
+    role = member.get("role")
+    return (role if role in ROLES else "unknown"), str(member.get("name", ""))
+
+
+def _cmd_token_verify() -> int:
+    """Token on stdin (never argv): prints {handle, role, name}; 0 ok, 1 not a valid token, 2 unusable file."""
+    token = sys.stdin.read().strip()
+    if not token:
+        print("error: no token on stdin", file=sys.stderr)
+        return 2
+    if not TOKEN_RE.match(token):
+        print("error: not a broker token", file=sys.stderr)
+        return 1
+    try:
+        data = _load_tokens()
+    except TeamError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    now = _iso_now()
+    token_id = TOKEN_RE.match(token).group(1)  # type: ignore[union-attr]
+    record = next((t for t in data["tokens"] if isinstance(t, dict) and t.get("id") == token_id), None)
+    if record is None:
+        print("error: unknown token", file=sys.stderr)
+        return 1
+    state = _token_state(record, now)
+    if state != "active":
+        print("error: %s token" % state, file=sys.stderr)
+        return 1
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    if not hmac.compare_digest(digest, str(record.get("sha256", ""))):
+        print("error: unknown token", file=sys.stderr)
+        return 1
+    handle = norm(record.get("handle", ""))
+    try:
+        role, name = _handle_role(handle)
+    except TeamError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    print(json.dumps({"handle": handle, "role": role, "name": name}))
+    return 0
+
+
+def cmd_token(args: argparse.Namespace) -> int:
+    if args.token_action == "verify":
+        return _cmd_token_verify()
+
+    refused = _refuse_if_unattended("team.py token")
+    if refused:
+        return refused
+    try:
+        data = _load_tokens()
+        roster, problem = load_roster()
+        if problem:
+            raise TeamError(problem)
+        denied = _need_admin(roster if roster is not None else {"members": {}})
+        if denied:
+            return denied
+        now = _iso_now()
+
+        if args.token_action == "issue":
+            handle = norm(args.handle)
+            if roster is not None:
+                member = roster.get("members", {}).get(handle)
+                if not isinstance(member, dict):
+                    print("error: %s is not in the roster; add them first" % handle, file=sys.stderr)
+                    return 3
+                if member.get("active") is False:
+                    print("error: %s is disabled" % handle, file=sys.stderr)
+                    return 3
+            ttl = args.ttl_days if args.ttl_days is not None else int(os.environ.get("NOC_BROKER_TOKEN_TTL_DAYS") or TOKEN_TTL_DAYS)
+            if not 1 <= ttl <= 365:
+                raise TeamError("--ttl-days must be between 1 and 365")
+            token_id = secrets.token_hex(6)
+            token = "noc_%s_%s" % (token_id, secrets.token_urlsafe(32))
+            expires = now + timedelta(days=ttl)
+            data["tokens"].append({
+                "id": token_id,
+                "handle": handle,
+                "sha256": hashlib.sha256(token.encode("utf-8")).hexdigest(),
+                "created_at": now.replace(microsecond=0).isoformat(),
+                "expires_at": expires.replace(microsecond=0).isoformat(),
+                "label": (args.label or "").strip(),
+                "revoked_at": None,
+            })
+            _save_tokens(data)
+            print("issued a broker token for %s (expires %s, id %s)" % (handle, expires.date().isoformat(), token_id))
+            print("")
+            print("  %s" % token)
+            print("")
+            print("This is the only time it is printed; %s stores only its SHA-256." % tokens_file())
+            print("On that person's machine, put it in the environment, never in a tracked file:")
+            print("  NOC_BROKER_TOKEN=<the token above>")
+            return 0
+
+        if args.token_action == "list":
+            records = [t for t in data["tokens"] if isinstance(t, dict)]
+            if not records:
+                print("no broker tokens (%s)" % tokens_file())
+                print("issue one with: python3 scripts/team.py token issue <handle>")
+                return 0
+            for record in sorted(records, key=lambda r: str(r.get("created_at", ""))):
+                expires = _parse_iso(record.get("expires_at"))
+                print("%-12s %-16s %-8s expires %-10s %s%s" % (
+                    record.get("id", "?"), record.get("handle", "?"), _token_state(record, now),
+                    expires.date().isoformat() if expires else "-",
+                    record.get("label") or "", "" if not record.get("revoked_at") else "  (revoked %s)" % str(record.get("revoked_at"))[:10]))
+            return 0
+
+        if args.token_action == "revoke":
+            if not TOKEN_ID_RE.match(args.id):
+                raise TeamError("a token id is 12 lowercase hex characters (see: python3 scripts/team.py token list)")
+            record = next((t for t in data["tokens"] if isinstance(t, dict) and t.get("id") == args.id), None)
+            if record is None:
+                print("error: no token with id %s" % args.id, file=sys.stderr)
+                return 3
+            if record.get("revoked_at"):
+                print("already revoked: %s" % args.id)
+                return 0
+            record["revoked_at"] = now.replace(microsecond=0).isoformat()
+            _save_tokens(data)
+            print("revoked %s (%s); it stops working on the next call" % (args.id, record.get("handle", "?")))
+            return 0
+
+        raise TeamError("unknown token action")
+    except TeamError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("whoami", help="the current operator and role").set_defaults(fn=cmd_whoami)
+    p = sub.add_parser("whoami", help="the current operator and role")
+    p.add_argument("--json", action="store_true", help="print one JSON object")
+    p.set_defaults(fn=cmd_whoami)
     p = sub.add_parser("can", help="exit 0 when the current operator may do this")
     p.add_argument("capability", choices=sorted(CAPABILITIES))
     p.set_defaults(fn=cmd_can)
@@ -440,6 +655,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         p.add_argument("handle")
         p.set_defaults(fn=fn)
     sub.add_parser("check", help="validate the roster").set_defaults(fn=cmd_check)
+    p = sub.add_parser("token", help="broker tokens: issue, list, revoke, verify")
+    tok = p.add_subparsers(dest="token_action", required=True)
+    q = tok.add_parser("issue", help="issue a token for a member (printed once)")
+    q.add_argument("handle")
+    q.add_argument("--label", default="", help="which machine it is for")
+    q.add_argument("--ttl-days", type=int, default=None, help="expiry in days (default 30, or NOC_BROKER_TOKEN_TTL_DAYS)")
+    q.set_defaults(fn=cmd_token)
+    tok.add_parser("list", help="issued tokens (hashes are never shown)").set_defaults(fn=cmd_token)
+    q = tok.add_parser("revoke", help="revoke a token by id")
+    q.add_argument("id")
+    q.set_defaults(fn=cmd_token)
+    tok.add_parser("verify", help="verify a token read from stdin").set_defaults(fn=cmd_token)
     args = ap.parse_args(argv)
     return args.fn(args)
 

@@ -1222,3 +1222,177 @@ test('SIGTERM on the server stops the in-flight agent process group (even a SIGT
   assert.equal(res.code, 0);
   await until(() => !alive(pids.parent) && !alive(pids.grandchild), 5000, 100);
 });
+
+// ---------------------------------------------------------------------------
+// 12. Team state API (/api/v1): personal tokens, claims, feedback, handoff
+// ---------------------------------------------------------------------------
+
+function brokerToken(handle) {
+  const id = crypto.randomBytes(6).toString('hex');
+  const secret = crypto.randomBytes(32).toString('base64url');
+  const token = `noc_${id}_${secret}`;
+  return {
+    token,
+    record: {
+      id, handle,
+      sha256: crypto.createHash('sha256').update(token).digest('hex'),
+      created_at: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 86400000).toISOString(),
+      label: 'test', revoked_at: null,
+    },
+  };
+}
+
+function teamCase() {
+  const d = mkdirs();
+  const pack = path.join(d.dir, 'site-pack');
+  fs.mkdirSync(pack, { recursive: true });
+  fs.writeFileSync(path.join(pack, 'team.json'), JSON.stringify({
+    version: 1,
+    members: {
+      ada: { name: 'Ada Lead', role: 'lead', active: true },
+      tom: { name: 'Tom Tech', role: 'tech', active: true },
+      vic: { name: 'Vic Viewer', role: 'viewer', active: true },
+      gone: { name: 'Gone Away', role: 'tech', active: false },
+    },
+    pools: {},
+  }));
+  const tokens = { ada: brokerToken('ada'), tom: brokerToken('tom'), vic: brokerToken('vic'), gone: brokerToken('gone') };
+  fs.writeFileSync(path.join(d.logs, 'tokens.json'), JSON.stringify({ version: 1, tokens: Object.values(tokens).map((t) => t.record) }));
+  fs.chmodSync(path.join(d.logs, 'tokens.json'), 0o600);
+  return { d, pack, tokens };
+}
+
+function api(s, method, route, { token, body } = {}) {
+  const headers = {};
+  if (token) headers.authorization = `Bearer ${token}`;
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  return fetch(`${s.base}${route}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+}
+
+test('/api/v1 requires a personal broker token, not the webhook or governance token', async () => {
+  const { d, pack, tokens } = teamCase();
+  const s = await startServer({ NOC_SITE_PACK_DIR: pack }, { d });
+
+  assert.equal((await api(s, 'GET', '/api/v1/whoami')).status, 401);
+  assert.equal((await api(s, 'GET', '/api/v1/whoami', { token: s.token })).status, 401, 'shared webhook token must not work');
+  assert.equal((await api(s, 'GET', '/api/v1/whoami', { token: tokens.gone.token })).status, 401, 'a disabled member is refused');
+
+  const me = await api(s, 'GET', '/api/v1/whoami', { token: tokens.vic.token });
+  assert.equal(me.status, 200);
+  const who = await me.json();
+  assert.equal(who.handle, 'vic');
+  assert.equal(who.role, 'viewer');
+  assert.equal(who.name, 'Vic Viewer');
+  assert.ok(!JSON.stringify(who).includes(tokens.vic.token.split('_')[2]), 'never echo the token');
+});
+
+test('claims: one holder per ticket, 409 with the holder, viewer cannot claim', async () => {
+  const { d, pack, tokens } = teamCase();
+  const s = await startServer({ NOC_SITE_PACK_DIR: pack }, { d });
+
+  const first = await api(s, 'POST', '/api/v1/claims', { token: tokens.tom.token, body: { ticket_id: '12345', note: 'btest running' } });
+  assert.equal(first.status, 200);
+  const claimed = await first.json();
+  assert.equal(claimed.claim.holder, 'tom');
+  assert.equal(claimed.claim.note, 'btest running');
+
+  const again = await api(s, 'POST', '/api/v1/claims', { token: tokens.ada.token, body: { ticket_id: '12345' } });
+  assert.equal(again.status, 409);
+  const conflict = await again.json();
+  assert.equal(conflict.holder, 'tom');
+  assert.ok(conflict.expires_at);
+
+  const check = await api(s, 'GET', '/api/v1/claims/12345', { token: tokens.ada.token });
+  assert.equal(check.status, 200);
+  assert.equal((await check.json()).claim.holder, 'tom');
+
+  const viewerClaim = await api(s, 'POST', '/api/v1/claims', { token: tokens.vic.token, body: { ticket_id: '222' } });
+  assert.equal(viewerClaim.status, 403);
+  assert.match((await viewerClaim.json()).detail, /needs tech/);
+
+  const notMine = await api(s, 'DELETE', '/api/v1/claims/12345', { token: tokens.ada.token });
+  assert.equal(notMine.status, 409, 'only the holder or a lead --force may release');
+
+  const forced = await api(s, 'DELETE', '/api/v1/claims/12345?force=1', { token: tokens.ada.token });
+  assert.equal(forced.status, 200);
+  assert.equal((await api(s, 'GET', '/api/v1/claims/12345', { token: tokens.ada.token })).status, 404);
+
+  const list = await api(s, 'GET', '/api/v1/claims', { token: tokens.vic.token });
+  assert.equal(list.status, 200);
+  assert.deepEqual((await list.json()).claims, []);
+
+  assert.equal((await api(s, 'POST', '/api/v1/claims', { token: tokens.tom.token, body: {} })).status, 400);
+  assert.equal((await api(s, 'POST', '/api/v1/claims', { token: tokens.tom.token, body: { ticket_id: 'has spaces' } })).status, 400);
+});
+
+test('state, feedback and handoff read and write the shared records', async () => {
+  const { d, pack, tokens } = teamCase();
+  const s = await startServer({ NOC_SITE_PACK_DIR: pack }, { d });
+  await api(s, 'POST', '/api/v1/claims', { token: tokens.tom.token, body: { ticket_id: '77', note: 'watching' } });
+
+  const state = await api(s, 'GET', '/api/v1/state', { token: tokens.vic.token });
+  assert.equal(state.status, 200);
+  const st = await state.json();
+  assert.equal(st.whoami.handle, 'vic');
+  assert.equal(st.claims.length, 1);
+  assert.equal(st.claims[0].holder, 'tom');
+  assert.equal(typeof st.queue.pending, 'number');
+  assert.match(st.sessions, /no shared model context/);
+
+  const fb = await api(s, 'POST', '/api/v1/feedback', { token: tokens.tom.token, body: { ticket_id: '77', kind: 'analysis', outcome: 'incorrect', note: 'CPE reboot fixed it' } });
+  assert.equal(fb.status, 200);
+  const record = (await fb.json()).record;
+  assert.equal(record.kind, 'feedback');
+  assert.equal(record.operator, 'tom');
+  const shard = await until(() => {
+    const dir = path.join(s.logs, 'decisions');
+    if (!fs.existsSync(dir)) return null;
+    const file = fs.readdirSync(dir).find((f) => f.endsWith('.jsonl'));
+    return file ? path.join(dir, file) : null;
+  });
+  const lines = fs.readFileSync(shard, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.ok(lines.some((l) => l.kind === 'feedback' && l.ticket_id === '77' && l.operator === 'tom'));
+
+  assert.equal((await api(s, 'POST', '/api/v1/feedback', { token: tokens.vic.token, body: { ticket_id: '1', kind: 'analysis' } })).status, 403);
+  assert.equal((await api(s, 'POST', '/api/v1/feedback', { token: tokens.tom.token, body: { ticket_id: '1', kind: 'nonsense' } })).status, 400);
+
+  const draft = await api(s, 'GET', '/api/v1/handoff', { token: tokens.vic.token });
+  assert.equal(draft.status, 200);
+  assert.equal((await draft.json()).counts.claims, 1);
+
+  const note = await api(s, 'POST', '/api/v1/handoff', { token: tokens.tom.token, body: { text: 'tower 12 btest fails after 40%' } });
+  assert.equal(note.status, 200);
+  assert.ok(fs.readdirSync(path.join(s.logs, 'handoff')).some((f) => f.endsWith('.md')));
+});
+
+test('a batch run skips a ticket a person has claimed and records claimed_by', async () => {
+  const { d, pack, tokens } = teamCase();
+  const s = await startServer({
+    NOC_SITE_PACK_DIR: pack,
+    AGENT_COMMAND_TEMPLATE: `${sq(process.execPath)} ${sq(STUB)} ${sq(d.out)} {prompt}`,
+  }, { d });
+
+  await api(s, 'POST', '/api/v1/claims', { token: tokens.tom.token, body: { ticket_id: '77' } });
+  assert.equal((await post(s, '/webhook/ticket', { body: { ticket_id: '77', subject: 'tower slow' } })).status, 202);
+  assert.equal((await post(s, '/webhook/ticket', { body: { ticket_id: '78', subject: 'tower slow 2' } })).status, 202);
+
+  const call = JSON.parse(await until(() => (fs.existsSync(d.out) ? fs.readFileSync(d.out, 'utf8') : null), 15000));
+  const prompt = String(call.argv[call.argv.length - 1]);
+  assert.ok(!prompt.includes('#77'), 'the claimed ticket must not be in the batch');
+  assert.ok(prompt.includes('#78'), 'the unclaimed ticket must still run');
+
+  const shardPath = await until(() => {
+    const dir = path.join(s.logs, 'decisions');
+    if (!fs.existsSync(dir)) return null;
+    const file = fs.readdirSync(dir).find((f) => f.endsWith('.jsonl'));
+    if (!file) return null;
+    const text = fs.readFileSync(path.join(dir, file), 'utf8');
+    return text.includes('claimed_by') ? path.join(dir, file) : null;
+  }, 15000);
+  const rows = fs.readFileSync(shardPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const skipped = rows.find((r) => r.kind === 'batch_result' && r.ticket_id === '77');
+  assert.equal(skipped.status, 'needs_human');
+  assert.equal(skipped.escalation_reason, 'claimed_by');
+  assert.ok(skipped.evidence.some((e) => e === 'claimed_by:tom'));
+});
