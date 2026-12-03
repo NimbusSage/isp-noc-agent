@@ -216,9 +216,21 @@ python3 scripts/feedback.py <ticket_id> --kind analysis --outcome incorrect --no
 
 At the end of a shift, `python3 scripts/handoff.py draft` prints what is claimed, what just happened and what is queued for the peak window; `handoff.py note` adds a line the record does not know. Nothing is posted by either.
 
+## The dashboard (on the hub)
+
+The hub serves a page at `/ui/` (the bare host name redirects to it): who is on, what is claimed, the queue, the breaker, and a shift handoff drafted on demand. It is the browser view of the same team state the scripts write, and it is the only place where a person's token is typed into a browser.
+
+- **Signing in.** Paste your own token — the one `python3 scripts/team.py token issue <handle>` printed. The page keeps it in `sessionStorage`, which is this tab only and gone when the tab closes; it is sent to `/api/v1` as a bearer credential and never appears in a URL, a cookie or the page source.
+- **What it can do.** Reading needs any role; claiming, releasing, feedback and handoff notes need `tech`, and only a lead can force-release somebody else's claim. Every one of those calls goes through the same token check as the API, so the page cannot do more than your role.
+- **Why the page itself is served without a credential.** It is a static shell with no data and no secret in it; every value arrives from `/api/v1` after the token is in. It ships with a strict `Content-Security-Policy` (own script and stylesheet, no other origin), `Referrer-Policy: no-referrer` and framing denied.
+- **Serve it over TLS.** Put the page behind the hub's certificate ([central-hub.md](central-hub.md) step 6b). On plain HTTP the bearer token is readable by anyone on the path.
+- **Polling budget.** A tab refreshes every 30 seconds. `/api/v1` has its own rate limit (`WEBHOOK_TEAM_RATE_LIMIT`, default 300 per window) so several open dashboards cannot exhaust the much smaller governance limit that operator tooling needs.
+
+Nothing about a page changes the privacy rule: the dashboard shows claims, queue and breaker state. It never shows a model context, a transcript or a colleague's session, because none of those exist anywhere shared.
+
 ## What this does not do yet
 
 - A claim is advisory to a person editing Sonar directly; it cannot stop that.
 - Two machines with no hub (`NOC_BROKER_URL` unset) each keep their own claim file, so claims are shared on the hub and on a single box, not between two laptops.
-- The dashboard is not built yet: `/api/v1/state` returns the same data the browser page will read, but the page itself is a later phase.
+- The dashboard reads and changes team state only. It is not a ticket console: tickets are still read, categorised and commented in Sonar, and the page has no view of ticket bodies.
 - Broker tokens are bearer tokens. Revoking one is immediate, but a token copied off a machine works until it expires or is revoked; there is no per-request hardware binding.

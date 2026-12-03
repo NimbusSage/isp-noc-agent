@@ -22,6 +22,7 @@ const os = require('os');
 const net = require('net');
 
 const REPO_ROOT = path.join(__dirname, '..');
+const UI_DIR = path.join(__dirname, 'ui');
 const SERVICE_NAME = 'noc-agent-webhook';
 const SERVICE_VERSION = '1.0.0';
 const HARNESSES = ['opencode', 'claude', 'codex', 'gemini', 'command'];
@@ -397,6 +398,9 @@ function collectChecks(env, opts = {}) {
   cfg.rateLimit = intVar('WEBHOOK_RATE_LIMIT', 120, 1, 1000000, true);
   cfg.rateWindowMs = intVar('WEBHOOK_RATE_WINDOW_MS', 60000, 1000, 3600000, true);
   cfg.governanceRateLimit = intVar('WEBHOOK_GOVERNANCE_RATE_LIMIT', 10, 1, 10000, true);
+  // The dashboard polls the team API from a browser; it needs its own budget so it cannot
+  // exhaust the governance limit that operator tooling depends on.
+  cfg.teamRateLimit = intVar('WEBHOOK_TEAM_RATE_LIMIT', 300, 1, 100000, true);
   cfg.logMaxBytes = intVar('NOC_LOG_MAX_BYTES', 10 * 1024 * 1024, 1024, 1024 * 1024 * 1024, true);
   cfg.logKeep = intVar('NOC_LOG_KEEP', 5, 1, 100, true);
   cfg.fetchTimeoutMs = intVar('NOC_FETCH_TIMEOUT_MS', 10000, 500, 120000, true);
@@ -2509,12 +2513,38 @@ function createApp() {
     });
   });
 
+  // --- Team dashboard: static shell only ------------------------------------
+  // The page holds no data and no secret, so serving it needs no credential; every value it
+  // shows comes from /api/v1 with the reader's own team token, which the page keeps in
+  // sessionStorage and sends as a bearer credential. A strict CSP keeps it that way: the shell
+  // can load its own script and stylesheet, nothing else, and cannot talk to another origin.
+  const UI_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+    + "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  app.use('/ui', express.static(UI_DIR, {
+    index: 'index.html',
+    dotfiles: 'deny',
+    etag: true,
+    maxAge: 0,
+    setHeaders(res) {
+      res.set({
+        'Content-Security-Policy': UI_CSP,
+        'Referrer-Policy': 'no-referrer',
+        'X-Frame-Options': 'DENY',
+        'Cross-Origin-Opener-Policy': 'same-origin',
+        'Cross-Origin-Resource-Policy': 'same-origin',
+      });
+    },
+  }));
+  // A person who types the bare host name lands on the dashboard instead of a JSON 404.
+  app.get('/', (req, res) => res.redirect(302, '/ui/'));
+
   // --- Team state API (/api/v1) --------------------------------------------
   // Every path needs a PERSONAL broker token (`python3 scripts/team.py token issue <handle>`);
   // the shared webhook/governance token is deliberately not accepted here. Reads are open to
   // every role, everything that changes team state needs `tech`.
   const brokerAuth = makeBrokerAuth();
-  app.use('/api/v1', govLimiter, brokerAuth);
+  const teamLimiter = makeRateLimiter({ name: 'team', getLimit: () => CFG.teamRateLimit, getWindowMs: () => CFG.rateWindowMs });
+  app.use('/api/v1', teamLimiter, brokerAuth);
 
   const TICKET_ARG_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
   const FEEDBACK_KINDS = ['analysis', 'duplicate', 'category', 'bounce', 'tower', 'notification', 'other'];

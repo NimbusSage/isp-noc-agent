@@ -215,9 +215,12 @@ NOC_BROKER_TLS_KEY=<key path from scripts/hub_tls.py>
 NOC_BROKER_BIND=127.0.0.1
 ```
 
-Then run `npm run broker` from `mcp-server/` under the same supervisor as the webhook. It logs one line at
-start-up naming the socket, the TLS port and the token file, and `GET /health` answers on both listeners.
-Check it with a token before handing tokens out:
+Then run it as a service: `sudo bash scripts/install.sh --enable-broker` installs and enables
+`noc-broker.service` (the same restart policy and hardening as the webhook, `node dist/http.js` from
+`mcp-server/`). The unit is installed either way and stays off until you pass the flag, because it
+refuses to start without a token file. It logs one line at start-up naming the socket, the TLS port and
+the token file, and `GET /health` answers on both listeners. Check it with a token before handing
+tokens out:
 
 ```bash
 curl --unix-socket <state dir>/broker.sock https://localhost/health
@@ -225,6 +228,31 @@ curl --unix-socket <state dir>/broker.sock https://localhost/health
 
 Each person then sets `NOC_BROKER_URL` and `NOC_BROKER_TOKEN` in their own `.env`. Never publish a token in
 the pack, a commit or chat; `python3 scripts/team.py token revoke <id>` ends one immediately.
+
+## 8c. The browser dashboard
+
+The hub also serves a team page at `/ui/` from the webhook server itself: claims, queue, breaker and a
+handoff draft, with the reader's own token pasted into the page (see [team.md](team.md)). Nothing extra
+has to be installed for it, and it is off the public internet like everything else here.
+
+To use it over the hub's name, point the certificate's proxy at the webhook port instead of the default
+upstream, then re-render the Caddy block:
+
+```bash
+# .env: the page is served by noc-agent, so the proxy must reach that port
+HUB_TLS_UPSTREAM=127.0.0.1:<WEBHOOK_PORT>
+```
+
+```bash
+sudo python3 scripts/hub_tls.py --write-caddy
+sudo systemctl reload caddy
+curl -sSI https://<host>/ | head -3     # 302 to /ui/
+```
+
+Keep the port bound to loopback or the hub's LAN address (`WEBHOOK_BIND`) and do not forward it: the page
+is a static shell, but the token it asks for is the key to every tool the person's role can reach. A
+browser that reaches the hub over plain HTTP sends that token in the clear, so use the certificate, or a
+VPN, or both.
 
 ## 9. Cut over
 

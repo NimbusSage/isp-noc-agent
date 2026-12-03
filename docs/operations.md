@@ -9,7 +9,7 @@
 ```bash
 # Install (renders deploy/*.template into /etc/systemd/system/)
 sudo bash scripts/install.sh
-# install.sh runs daemon-reload, enables noc-agent and the metrics/evals timers, and starts noc-agent when .env passes --check-config (pass --no-start to skip start; --enable-backup adds noc-backup.timer, daily 03:17)
+# install.sh runs daemon-reload, enables noc-agent and the metrics/evals timers, and starts noc-agent when .env passes --check-config (pass --no-start to skip start; --enable-backup adds noc-backup.timer, daily 03:17; --enable-broker starts the team credential broker, noc-broker.service)
 sudo systemctl daemon-reload
 sudo systemctl enable noc-agent
 sudo systemctl start noc-agent
@@ -22,6 +22,10 @@ sudo journalctl -u noc-agent -f
 ```
 
 The unit sets `Environment=XDG_RUNTIME_DIR=/run/user/0` so headless `opencode run` processes spawned by the webhook can reach the user's runtime socket directory. If it moves, update this variable to match.
+
+### The team credential broker (noc-broker.service)
+
+On a hub where people work from their own machines, `noc-broker.service` serves the MCP tools to the team. It is installed by every `install.sh` run and stays off until `--enable-broker` (or `systemctl enable --now noc-broker`), because it refuses to start with no token file. It listens on `<state dir>/broker.sock` and, when configured, a TLS port; `curl --unix-socket <state dir>/broker.sock https://localhost/health` is the liveness check, and `journalctl -u noc-broker` names the socket, the port and the token file at start-up. Restarting it drops in-flight tool calls only: it holds no session of its own.
 
 ### Changing the code that runs here
 

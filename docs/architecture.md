@@ -86,13 +86,14 @@ NocAgent/
 │       ├── tracker-sheet/                    # SKILL.md, references/ (3 files)
 │       ├── wave-gui/                         # SKILL.md
 │       └── wireless-health/                  # SKILL.md
-├── deploy/                                   # Systemd templates for the webhook service and backup, evals and metrics timers
+├── deploy/                                   # Systemd templates for the services (webhook, team broker) and the timers
 │   ├── opencode-batch-home/                  # Empty OpenCode config directory for batch runs, so the operator's global plugins and skills stay out
 │   │   └── opencode.json
 │   ├── noc-agent.protect-tree.conf.template
 │   ├── noc-agent.service.template
 │   ├── noc-backup.service.template
 │   ├── noc-backup.timer.template
+│   ├── noc-broker.service.template
 │   ├── noc-evals.service.template
 │   ├── noc-evals.timer.template
 │   ├── noc-hub-tls.service.template
@@ -291,6 +292,10 @@ NocAgent/
 │   ├── wave_rename.py                        # WaveOS rename executor: jq-filter SSID/hostname edits with snapshot/verify/rollback
 │   └── (54 test files)                       # matching *.test.mjs, test_*.py
 ├── server/                                   # Node.js/Express webhook server and its batch prompt template
+│   ├── ui/
+│   │   ├── app.js
+│   │   ├── index.html
+│   │   └── style.css
 │   ├── batch_prompt_template.md
 │   ├── index.js
 │   ├── package-lock.json

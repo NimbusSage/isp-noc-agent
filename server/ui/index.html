@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>NOC Agent — Team</title>
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <h1>NOC Agent <span class="sub">team state</span></h1>
+  <div class="bar-right">
+    <span id="identity" class="identity" hidden></span>
+    <button id="refresh" type="button" class="ghost" hidden>Refresh</button>
+    <button id="signout" type="button" class="ghost" hidden>Sign out</button>
+  </div>
+</header>
+
+<main>
+  <!-- Nothing on this page is data until a token arrives: the shell is static, every
+       value below is fetched from /api/v1 with the token you paste. -->
+  <section id="signin" class="card">
+    <h2>Sign in</h2>
+    <p class="muted">
+      Paste your own team token (<code>python3 scripts/team.py token issue &lt;handle&gt;</code>).
+      It stays in this tab only, is never written to this page or its URL, and is sent to
+      <code>/api/v1</code> as a bearer credential. Closing the tab forgets it.
+    </p>
+    <div class="row">
+      <input id="token" type="password" autocomplete="off" spellcheck="false"
+             placeholder="noc_&hellip;" aria-label="Team token">
+      <button id="signin-button" type="button">Sign in</button>
+    </div>
+    <p id="signin-error" class="error" role="alert" hidden></p>
+    <noscript><p class="error">This page needs JavaScript; it is served from this host only.</p></noscript>
+  </section>
+
+  <section id="dash" hidden>
+    <div class="grid">
+      <article class="card">
+        <h2>Service</h2>
+        <dl id="service-facts" class="facts"></dl>
+      </article>
+      <article class="card">
+        <h2>Queue</h2>
+        <dl id="queue-facts" class="facts"></dl>
+      </article>
+      <article class="card">
+        <h2>Autonomy</h2>
+        <dl id="autonomy-facts" class="facts"></dl>
+      </article>
+    </div>
+
+    <article class="card">
+      <h2>Claimed tickets</h2>
+      <p class="muted">One holder per ticket. A claim is advisory to Sonar: it stops a colleague
+        or the batch from working the same ticket, and it expires on its own.</p>
+      <div class="row">
+        <input id="claim-ticket" type="text" autocomplete="off" spellcheck="false"
+               placeholder="ticket id" aria-label="Ticket id" size="18">
+        <input id="claim-note" type="text" autocomplete="off" spellcheck="false"
+               placeholder="what you are doing (optional)" aria-label="Claim note" size="36">
+        <button id="claim-button" type="button">Claim</button>
+      </div>
+      <p id="claim-error" class="error" role="alert" hidden></p>
+      <table id="claims">
+        <thead>
+          <tr><th>Ticket</th><th>Holder</th><th>Until</th><th>Note</th><th></th></tr>
+        </thead>
+        <tbody id="claims-body"></tbody>
+      </table>
+      <p id="claims-empty" class="muted" hidden>Nothing claimed right now.</p>
+    </article>
+
+    <article class="card">
+      <h2>Shift handoff</h2>
+      <p class="muted">A draft only: nothing is posted anywhere and the record is unchanged.</p>
+      <div class="row">
+        <button id="handoff-button" type="button">Draft the handoff</button>
+      </div>
+      <div id="handoff" hidden>
+        <h3>In progress</h3>
+        <ul id="handoff-claims"></ul>
+        <h3>Ticket outcomes</h3>
+        <p id="handoff-statuses" class="facts"></p>
+        <h3>Worth reading</h3>
+        <ul id="handoff-decisions"></ul>
+        <h3>Queued for the peak window</h3>
+        <ul id="handoff-peak"></ul>
+      </div>
+    </article>
+  </section>
+</main>
+
+<footer class="bar">
+  <span id="status" class="muted" aria-live="polite"></span>
+</footer>
+</body>
+</html>
