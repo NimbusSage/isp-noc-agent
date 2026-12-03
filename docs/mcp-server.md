@@ -58,3 +58,35 @@ Full documentation: [mcp-server/README.md](../mcp-server/README.md)
 
 ---
 
+
+## The broker: the same tools over the network
+
+`node mcp-server/dist/http.js` (`npm run broker`, after `npm run build`) serves exactly these tools to the
+team's other machines. It is the same `NocMcpServer`, the same schemas and the same `handleToolCall` — not a
+second implementation — with three things in front:
+
+- **Who** — a personal bearer token from `python3 scripts/team.py token issue <handle>`. Only its SHA-256 is
+  stored (`<state dir>/tokens.json`, mode 0600); the plaintext is printed once.
+- **What** — the role from `site-pack/team.json`, read on every call, so a demotion or a disable takes effect
+  on the next request. `viewer` and `tech` get the read tools; device writes need `lead`, and every write still
+  passes its own kill switch, write scope, transport acknowledgement and exact-device binding.
+- **Whose credentials** — a pool declared personal (`"pools": {"<deviceType>": {"scope": "personal"}}`, in the
+  roster or the store) serves only entries tagged `user:<handle>`. A shared pool never serves a personal entry,
+  and a broker call with no matching owner is refused rather than falling back to another credential.
+
+Listeners: a Unix socket (default `<state dir>/broker.sock`, mode 0660) for the web tier on the same box, and
+optionally TLS (`NOC_BROKER_TLS_PORT` plus `NOC_BROKER_TLS_CERT`/`NOC_BROKER_TLS_KEY` — normally the files
+`scripts/hub_tls.py` renews). There is no plaintext network listener: a TLS port without a certificate and key
+refuses to start.
+
+`run-script` is the one added tool. It runs a script named in `scripts/broker_scripts.json`; the manifest
+carries each script's `argv`, typed arguments (`ipv4`, `int`, `number`, `enum`, `string`, `bool`), minimum
+role, timeout and output cap. It is not a shell: argv comes from the manifest, a value may not start with `-`,
+execution uses `execFile` with no shell, and the output is redacted and capped. The scripts read the encrypted
+store themselves, so an agent on a laptop never holds a device credential.
+
+Sessions are stateless and per request: the broker shares tools and credentials, never a model context, a
+transcript or a vector store.
+
+Audit: every call is stamped with the caller's handle (not just `batch`), and a role refusal is written as
+`policy`/`blocked`.

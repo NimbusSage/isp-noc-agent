@@ -160,16 +160,65 @@ python3 scripts/pack.py pull
 
 `join`, `pull`, `init` and `team.py` edits refuse to run when `NOC_UNATTENDED=1`, which is how the webhook server starts its batch agents. A batch run cannot change who is on the team or what the agent trusts.
 
+## Working the same ticket
+
+Two people (or a person and the batch) must not analyse the same ticket at once: the second one posts a duplicate comment, or bounces a ticket that is being worked. The claim record answers "is somebody on this?" before anything else happens.
+
+```bash
+python3 scripts/claims.py check <ticket_id>      # 0 free or yours, 1 held by someone else
+python3 scripts/claims.py claim <ticket_id> --note "btest running"
+python3 scripts/claims.py release <ticket_id>
+python3 scripts/claims.py list
+```
+
+- One holder per ticket. A second claim exits 1 and prints who holds it and until when.
+- A claim expires on its own (`CLAIM_TTL_MINUTES`, default 120 minutes), so a crashed run cannot block a ticket for ever. Claiming again renews.
+- Only the holder releases it. A lead can force a release; nobody else can.
+- `AGENTS.md` Step 0.5 makes the agent check before it starts, and the webhook server drops a claimed ticket before it starts a batch. A dropped ticket is recorded as `needs_human` with `escalation_reason` `claimed_by`, and no Chat alert fires: a colleague working a ticket is not a NOC event.
+- A claim never changes Sonar. The ticket's status is still the truth for the outside world.
+
+On the hub the record is one shared file (`<state dir>/claims.json`); on a laptop it is that machine's file unless `NOC_BROKER_URL` points at the hub, in which case `claims.py` talks to `/api/v1/claims` there. `scripts/claims.py` is the only way in either way.
+
+## Broker tokens (the hub)
+
+The hub runs the credential broker (`cd mcp-server && npm run broker`): the same tools as the local MCP server, over a Unix socket for the web tier and TLS for laptops. Each person gets a token, and the broker finds their role in the roster on every call, so demoting or disabling someone takes effect on their next request rather than in 30 days.
+
+```bash
+python3 scripts/team.py token issue <handle> --label <machine>   # a lead; printed once
+python3 scripts/team.py token list
+python3 scripts/team.py token revoke <id>
+```
+
+The token file `<state dir>/tokens.json` holds SHA-256 hashes only, mode 0600; a copy of it is worth nothing. The plaintext goes to that person once and belongs in their own `.env` as `NOC_BROKER_TOKEN`, never in a tracked file, a commit or chat. Issuing and revoking need `admin` (a lead) and refuse to run for a batch agent.
+
+What the broker enforces, which no file on a laptop can:
+
+- `viewer` and `tech` get the read tools; device writes need `lead`, and every write still passes its own kill switch, write scope, transport acknowledgement and exact-device binding. The broker narrows; it never widens.
+- `run-script` runs only the scripts in `scripts/broker_scripts.json`, by name, with typed arguments and a minimum role per script — the hub does the device work with the credentials it already holds, so a tech's agent never needs a device login of its own.
+- Personal credential pools (`"pools": {"<deviceType>": {"scope": "personal"}}` in the roster, or in the store) are served only to the person tagged `user:<handle>`; everyone else sees the shared entries only.
+- The audit log names the person, not just `batch`.
+
+Sessions stay private: the broker shares tools and credentials, never a model context, a transcript or a vector store. Each person's agent run is their own.
+
 ## Who did what
 
-Each record in `logs/decisions/<YYYY-MM>.jsonl` and each entry in the MCP audit log carries an `operator` field: the handle of the person, or `batch` for the webhook server and the agents it starts. A single-person install without a handle has no field. To see one person's decisions:
+Each record in `logs/decisions/<YYYY-MM>.jsonl` and each entry in the MCP audit log carries an `operator` field: the handle of the person, or `batch` for the webhook server and the agents it starts. Over the broker the audit entry carries the person whose token was used. A single-person install without a handle has no field. To see one person's decisions:
 
 ```bash
 jq 'select(.operator == "<handle>")' logs/decisions/<YYYY-MM>.jsonl
 ```
 
+A note on how a decision turned out goes in the same log with `kind: "feedback"`:
+
+```bash
+python3 scripts/feedback.py <ticket_id> --kind analysis --outcome incorrect --note "CPE reboot fixed it"
+```
+
+At the end of a shift, `python3 scripts/handoff.py draft` prints what is claimed, what just happened and what is queued for the peak window; `handoff.py note` adds a line the record does not know. Nothing is posted by either.
+
 ## What this does not do yet
 
-- Roles are not enforced across machines. Each machine reads its own copy of the roster.
-- Device logins are still per machine. A colleague needs the credential store entries the team gives them; nothing serves a shared login from a central place.
-- There is no shared record of who is working on which ticket. Check with your colleagues, or look at the ticket's comments.
+- A claim is advisory to a person editing Sonar directly; it cannot stop that.
+- Two machines with no hub (`NOC_BROKER_URL` unset) each keep their own claim file, so claims are shared on the hub and on a single box, not between two laptops.
+- The dashboard is not built yet: `/api/v1/state` returns the same data the browser page will read, but the page itself is a later phase.
+- Broker tokens are bearer tokens. Revoking one is immediate, but a token copied off a machine works until it expires or is revoked; there is no per-request hardware binding.

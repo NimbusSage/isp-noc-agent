@@ -28,6 +28,7 @@ mcp-server/config/ :: Credential template and server settings file
 mcp-server/scripts/ :: Script that encrypts credentials.json into credentials.enc
 mcp-server/src/ :: TypeScript source of the MCP server
 mcp-server/src/audit/ :: Audit log writer: one record per tool call, allowed or blocked
+mcp-server/src/broker/ :: Credential broker: personal tokens, roster roles, caller context, allowlisted scripts
 mcp-server/src/commands/ :: Per-device-type command allowlist, parameter checks and read-only validator
 mcp-server/src/config/ :: Server settings schema and repo-root .env fallback loader
 mcp-server/src/credentials/ :: Credential store formats, encrypted store and exact-device resolution

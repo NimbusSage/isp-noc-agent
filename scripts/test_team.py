@@ -1,5 +1,6 @@
 """Tests for scripts/team.py (temporary roster and user config; no real settings are read)."""
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -228,6 +229,98 @@ class Check(Base):
         self.assertIn("tom", out)
         self.assertIn("(you)", out)
         self.assertIn("disabled", out)
+
+
+class Tokens(Base):
+    """Broker tokens: hashes on disk, plaintext once, revocation immediate."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.dict(os.environ, {"NOC_STATE_DIR": str(self.root / "state")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def issue(self, handle="tom", *extra):
+        self.write_roster()
+        with self.as_operator("ada"):
+            return self.run_cli("token", "issue", handle, *extra)
+
+    def token_file(self):
+        return team.tokens_file()
+
+    def test_issue_prints_the_token_once_and_stores_only_a_hash(self):
+        code, out, err = self.issue()
+        self.assertEqual(code, 0, err)
+        self.assertIn("issued a broker token for tom", out)
+        token = [line.strip() for line in out.splitlines() if line.strip().startswith("noc_")][0]
+        raw = self.token_file().read_text()
+        self.assertNotIn(token, raw)
+        self.assertEqual(stat.S_IMODE(self.token_file().stat().st_mode), 0o600)
+        record = json.loads(raw)["tokens"][0]
+        self.assertEqual(record["handle"], "tom")
+        self.assertEqual(record["sha256"], hashlib.sha256(token.encode()).hexdigest())
+        self.assertIsNone(record["revoked_at"])
+
+        with mock.patch("sys.stdin", io.StringIO(token)), contextlib.redirect_stdout(io.StringIO()) as captured:
+            self.assertEqual(team.main(["token", "verify"]), 0)
+        self.assertEqual(json.loads(captured.getvalue()), {"handle": "tom", "role": "tech", "name": "Tom Tech"})
+
+    def test_verify_rejects_a_wrong_expired_or_revoked_token(self):
+        _c, out, _e = self.issue()
+        token = [line.strip() for line in out.splitlines() if line.strip().startswith("noc_")][0]
+        token_id = token.split("_")[1]
+
+        with mock.patch("sys.stdin", io.StringIO("noc_%s_%s" % (token_id, "A" * 43))):
+            self.assertEqual(team.main(["token", "verify"]), 1)
+
+        data = json.loads(self.token_file().read_text())
+        data["tokens"][0]["expires_at"] = "2000-01-01T00:00:00+00:00"
+        self.token_file().write_text(json.dumps(data))
+        with mock.patch("sys.stdin", io.StringIO(token)):
+            self.assertEqual(team.main(["token", "verify"]), 1)
+
+        with self.as_operator("ada"):
+            self.assertEqual(self.run_cli("token", "revoke", token_id)[0], 0)
+        with mock.patch("sys.stdin", io.StringIO(token)):
+            self.assertEqual(team.main(["token", "verify"]), 1)
+
+    def test_issue_needs_a_lead_a_member_and_no_unattended_run(self):
+        self.write_roster()
+        with self.as_operator("tom"):
+            code, _out, err = self.run_cli("token", "issue", "tom")
+        self.assertEqual(code, 1)
+        self.assertIn("not allowed", err)
+
+        with self.as_operator("ada"):
+            self.assertEqual(self.run_cli("token", "issue", "nobody")[0], 3)
+            self.assertEqual(self.run_cli("token", "issue", "gone")[0], 3)
+            self.assertEqual(self.run_cli("token", "issue", "tom", "--ttl-days", "0")[0], 2)
+            with mock.patch.dict(os.environ, {"NOC_UNATTENDED": "1"}):
+                self.assertEqual(self.run_cli("token", "issue", "tom")[0], 4)
+
+    def test_list_shows_state_and_never_a_hash(self):
+        _c, out, _e = self.issue()
+        token = [line.strip() for line in out.splitlines() if line.strip().startswith("noc_")][0]
+        token_id = token.split("_")[1]
+        with self.as_operator("ada"):
+            code, out, _e = self.run_cli("token", "list")
+            self.assertEqual(code, 0)
+            self.assertIn(token_id, out)
+            self.assertIn("tom", out)
+            self.assertIn("active", out)
+            self.assertNotIn(json.loads(self.token_file().read_text())["tokens"][0]["sha256"], out)
+
+            self.assertEqual(self.run_cli("token", "revoke", "nothex")[0], 2)
+            self.assertEqual(self.run_cli("token", "revoke", "0123456789ab")[0], 3)
+
+    def test_no_roster_means_a_token_can_be_issued_and_verified(self):
+        with self.as_operator("solo"):
+            code, out, err = self.run_cli("token", "issue", "solo")
+        self.assertEqual(code, 0, err)
+        token = [line.strip() for line in out.splitlines() if line.strip().startswith("noc_")][0]
+        with mock.patch("sys.stdin", io.StringIO(token)), contextlib.redirect_stdout(io.StringIO()) as captured:
+            self.assertEqual(team.main(["token", "verify"]), 0)
+        self.assertEqual(json.loads(captured.getvalue())["role"], "unmanaged")
 
 
 if __name__ == "__main__":

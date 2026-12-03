@@ -34,10 +34,24 @@ export const ExactDeviceCredentialSchema = z.object({
 });
 export type ExactDeviceCredential = z.infer<typeof ExactDeviceCredentialSchema>;
 
+/**
+ * v2 adds nothing to a credential itself: a personal credential is an ordinary
+ * pool entry tagged `user:<handle>`, so redaction, exact-device binding and the
+ * write gates keep working untouched. `pools` only says which device types are
+ * personal; absent (v1) means every pool is shared.
+ *
+ * A v1 file parses and behaves exactly as before. The version is bumped only
+ * when a v2 feature is actually used, and never automatically on load.
+ */
+export const PoolScopeSchema = z.enum(['shared', 'personal']);
+export type PoolScope = z.infer<typeof PoolScopeSchema>;
+
 export const CredentialStoreSchema = z.object({
-  version: z.literal(1),
+  version: z.union([z.literal(1), z.literal(2)]),
   deviceTypes: z.array(DeviceTypeGroupSchema),
   // Optional for backwards compatibility with existing encrypted stores.
   exactDeviceCredentials: z.array(ExactDeviceCredentialSchema).max(10000).default([]),
+  // v2: device types whose credentials are personal (tagged `user:<handle>`).
+  pools: z.record(z.object({ scope: PoolScopeSchema })).default({}),
 });
 export type CredentialStore = z.infer<typeof CredentialStoreSchema>;

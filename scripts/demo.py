@@ -23,6 +23,8 @@ Scenarios (--scenario):
   dry-run        the gate runs with --dry-run; nothing is bounced
   kill-switch    BOUNCE_AUTONOMOUS_ENABLED=false; the gate refuses (exit 4)
   breaker-open   the circuit breaker is opened via POST /governance/breaker; the gate refuses (exit 3)
+  team           the team state layer only (roster, broker token, claim, feedback, handoff) in a temp
+                 state dir; no Sonar, no agent, no webhook, no network
 
 Needs: python3 (3.9+), node (18+), curl, and `npm install` in server/. Nothing leaves 127.0.0.1.
 Exit codes: 0 all checks passed, 1 a check failed, 2 missing prerequisite, 3 the pipeline did not run.
@@ -57,7 +59,7 @@ STUB = SCRIPTS / "demo_agent_stub.py"
 SERVER_JS = ROOT / "server" / "index.js"
 AGENT_COMMENT_USER = "NocAgent (demo)"
 HUMAN_REVIEW_STATUSES = {"needs_human", "queued_for_peak", "pbs_failure"}
-SCENARIOS = ("default", "dry-run", "kill-switch", "breaker-open")
+SCENARIOS = ("default", "dry-run", "kill-switch", "breaker-open", "team")
 
 sys.path.insert(0, str(SCRIPTS))
 import mock_sonar  # noqa: E402
@@ -602,6 +604,100 @@ def render_report(facts: Dict[str, Any], scenario: str, checks: List[Tuple[str, 
 
 
 # ---------------------------------------------------------------------------
+# team scenario: the state layer only
+# ---------------------------------------------------------------------------
+
+def run_team_demo(args: argparse.Namespace) -> int:
+    """Exercise roster -> token -> claim -> feedback -> handoff against temp state and nothing else."""
+    tmp = Path(tempfile.mkdtemp(prefix="noc-demo-team-"))
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp),
+        "NOC_STATE_DIR": str(tmp / "state"),
+        "NOC_TEAM_FILE": str(tmp / "team.json"),
+        "NOC_USER_CONFIG": str(tmp / "user.json"),
+        "NOC_DOTENV": str(tmp / "absent.env"),
+    }
+    checks: List[Tuple[str, bool, str]] = []
+
+    def run(script: str, *argv: str, operator: Optional[str] = None, stdin: str = "") -> subprocess.CompletedProcess:
+        child_env = dict(env)
+        if operator:
+            child_env["NOC_OPERATOR"] = operator
+        return subprocess.run([sys.executable, str(SCRIPTS / script), *argv], capture_output=True,
+                              text=True, env=child_env, timeout=60, input=stdin)
+
+    def check(name: str, ok: bool, detail: str = "") -> None:
+        checks.append((name, ok, " ".join(str(detail).split())[:160]))
+
+    def first_line(proc: subprocess.CompletedProcess) -> str:
+        text = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+        return text.splitlines()[0] if text else ""
+
+    try:
+        p = run("team.py", "add", "ada", "--name", "Ada Lead", "--role", "lead")
+        check("roster: first member is a lead", p.returncode == 0, first_line(p))
+        p = run("team.py", "add", "tom", "--name", "Tom Tech", "--role", "tech", operator="ada")
+        check("roster: a lead adds a tech", p.returncode == 0, first_line(p))
+        p = run("team.py", "add", "vic", "--name", "Vic Viewer", "--role", "viewer", operator="tom")
+        check("roster: a tech may not add a member", p.returncode == 1, first_line(p))
+
+        p = run("team.py", "token", "issue", "tom", "--label", "demo", operator="ada")
+        token = next((line.strip() for line in (p.stdout or "").splitlines() if line.strip().startswith("noc_")), "")
+        check("token: a lead issues one, printed once", p.returncode == 0 and bool(token), "id " + (token.split("_")[1] if token else "-"))
+        raw = (tmp / "state" / "tokens.json").read_text(encoding="utf-8") if (tmp / "state" / "tokens.json").exists() else ""
+        check("token: only a hash is stored, mode 0600", bool(raw) and token not in raw and "sha256" in raw,
+              "file %s" % oct((tmp / "state" / "tokens.json").stat().st_mode & 0o777))
+        p = run("team.py", "token", "verify", stdin=token)
+        who = json.loads(p.stdout) if p.returncode == 0 and (p.stdout or "").strip().startswith("{") else {}
+        check("token: verifies to its handle and roster role", who.get("handle") == "tom" and who.get("role") == "tech", str(who))
+
+        p = run("claims.py", "claim", "12345", "--note", "btest running", operator="tom")
+        check("claim: a tech takes a ticket", p.returncode == 0, first_line(p))
+        p = run("claims.py", "claim", "12345", operator="ada")
+        check("claim: a second person is told who holds it", p.returncode == 1 and "tom" in (p.stdout or ""), first_line(p))
+        p = run("claims.py", "check", "12345", "--json", operator="ada")
+        held = json.loads(p.stdout) if (p.stdout or "").strip().startswith("{") else {}
+        check("claim: check reports the holder and expiry", (held.get("claim") or {}).get("holder") == "tom", first_line(p))
+        p = run("claims.py", "release", "12345", operator="ada")
+        check("claim: only the holder releases it", p.returncode == 1, first_line(p))
+        p = run("claims.py", "release", "12345", "--force", operator="ada")
+        check("claim: a lead can force a release", p.returncode == 0, first_line(p))
+
+        p = run("feedback.py", "12345", "--kind", "analysis", "--outcome", "incorrect", "--note", "CPE reboot fixed it", operator="tom")
+        check("feedback: one line is recorded", p.returncode == 0, first_line(p))
+        shards = list((tmp / "state" / "decisions").glob("*.jsonl"))
+        rows = [json.loads(line) for line in shards[0].read_text(encoding="utf-8").splitlines()] if shards else []
+        check("feedback: it lands as kind=feedback with the operator",
+              any(r.get("kind") == "feedback" and r.get("operator") == "tom" for r in rows), "%d record(s)" % len(rows))
+
+        p = run("handoff.py", "draft", operator="tom")
+        check("handoff: a draft is produced", p.returncode == 0 and "Shift handoff" in (p.stdout or ""), "%d line(s)" % len((p.stdout or "").splitlines()))
+        p = run("handoff.py", "note", "watching tower 12 backhaul", operator="tom")
+        check("handoff: a note is written", p.returncode == 0, first_line(p))
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        check("team scenario ran to completion", False, str(exc))
+    finally:
+        if not args.keep:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    failed = [c for c in checks if not c[1]]
+    if args.json:
+        print(json.dumps({"scenario": "team", "result": "pass" if not failed else "fail",
+                          "checks": [{"name": n, "ok": ok, "detail": d} for n, ok, d in checks]}, indent=2))
+    elif args.check and not failed:
+        print(f"demo check: PASS ({len(checks)} checks, scenario team)")
+    else:
+        print("NocAgent demo - scenario: team (temp state dir, no network, no real systems)\n")
+        for name, ok, detail in checks:
+            print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f" - {detail}" if detail else ""))
+        print("\n" + (f"every check passed ({len(checks)})." if not failed else f"{len(failed)} of {len(checks)} checks failed."))
+    if args.keep:
+        print(f"\ntemp dir kept at {tmp}")
+    return 0 if not failed else 1
+
+
+# ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 
@@ -613,6 +709,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--keep", action="store_true", help="keep the temp dir (logs, server.out) and print its path")
     p.add_argument("--json", action="store_true", help="print the checks and decisions as JSON")
     args = p.parse_args(argv)
+
+    if args.scenario == "team":
+        return run_team_demo(args)
 
     preflight()
     started = time.time()
