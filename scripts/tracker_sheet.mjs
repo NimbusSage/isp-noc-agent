@@ -89,6 +89,16 @@ const HEADER_SIGNATURE = {
 };
 
 const RESOLVED_STATUS = 'Resolved';
+
+// Human-facing name this install's agent goes by: col P (Tech Who Reached Out to
+// TH) by default. AGENT_NAME in .env; the product default otherwise. It is this
+// install's own name, so a hub's "NOC Agent" and a tech's agent never look like the
+// same author; same hygiene as scripts/agent_identity.py (no control characters, no
+// angle brackets, 60 max) because the value lands in a sheet cell and a Chat card.
+export function agentName(env = process.env) {
+  const raw = String(env.AGENT_NAME || '').replace(/[\u0000-\u001f\u007f<>]/g, ' ').replace(/\s+/g, ' ').trim();
+  return raw.slice(0, 60).trim() || 'NOC Agent';
+}
 // A duplicate = same towers + issue with a non-resolved status (still live).
 function isLiveRow(status) {
   return String(status || '').trim() !== '' && String(status).trim() !== RESOLVED_STATUS;
@@ -198,15 +208,7 @@ export function validateTicket(data, dropdowns) {
   if (data.ticket && String(data.ticket).trim() && data.create_ticket !== false) {
     errors.push(`ticket (Ticket #) may only be set on alert-only rows (create_ticket:false); the automation owns F on the ticket path`);
   }
-  return { errors, priority, tech: String(data.tech || defaultTech()).trim() || defaultTech() };
-}
-
-// Tech column default. This install's agent name (AGENT_NAME in .env) so a hub's
-// "NOC Agent" and a tech's own agent never look like the same author; same hygiene
-// as scripts/agent_identity.py (no control characters, no angle brackets, 60 max).
-function defaultTech(env = process.env) {
-  const raw = String(env.AGENT_NAME || '').replace(/[\u0000-\u001f\u007f<>]/g, ' ').replace(/\s+/g, ' ').trim();
-  return raw.slice(0, 60).trim() || 'NOC Agent';
+  return { errors, priority, tech: String(data.tech || agentName()).trim() || agentName() };
 }
 
 const bool = (v) => (String(v ?? '').toUpperCase() === 'TRUE' ? 'TRUE' : 'FALSE');

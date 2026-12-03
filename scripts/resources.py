@@ -92,8 +92,12 @@ def placeholder_reason(value: str) -> Optional[str]:
     return None
 
 
-def normalize(value: str, kind: str) -> str:
-    """Canonical form of a resource value, or ResourceError."""
+def normalize(value: str, kind: str, allow_query: bool = False) -> str:
+    """Canonical form of a resource value, or ResourceError.
+
+    A query string is refused unless the catalog entry sets "allow_query": the
+    one case is a Google My Maps link, whose only identifier is `?mid=<map id>`.
+    """
     text = (value or "").strip()
     if not text:
         raise ResourceError("empty value")
@@ -108,7 +112,7 @@ def normalize(value: str, kind: str) -> str:
     parts = urllib.parse.urlsplit(text)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ResourceError("not a http(s) URL or host name")
-    if parts.username or parts.password or parts.query or parts.fragment:
+    if parts.username or parts.password or parts.fragment or (parts.query and not allow_query):
         raise ResourceError("a resource URL must not carry credentials, a query or a fragment")
     host = parts.hostname.lower()
     if ":" in host:
@@ -117,7 +121,8 @@ def normalize(value: str, kind: str) -> str:
     if port in ((443 if parts.scheme == "https" else 80),):
         port = None                     # default port: same canonical form as scripts/resources.mjs
     netloc = host + (":%d" % port if port else "")
-    return "%s://%s%s" % (parts.scheme, netloc, parts.path.rstrip("/"))
+    query = "?" + parts.query if (allow_query and parts.query) else ""
+    return "%s://%s%s%s" % (parts.scheme, netloc, parts.path.rstrip("/"), query)
 
 
 def host_of(url: str) -> str:
@@ -177,6 +182,7 @@ def resolve(name: str, profile: Optional[dict] = None, getenv: Optional[Callable
         entry = {"kind": custom.get("kind", "url"), "purpose": custom.get("purpose", "registered by the operator"),
                  "env": [], "legacy": [], "credential": []}
     kind = entry.get("kind", "url")
+    allow_query = bool(entry.get("allow_query"))
     res = Resolved(name=name, kind=kind, purpose=entry.get("purpose", ""),
                    credentials={c: bool(getenv(c)) for c in entry.get("credential") or []},
                    mcp_device_type=entry.get("mcp_device_type", ""), note=entry.get("credential_note", ""))
@@ -193,7 +199,7 @@ def resolve(name: str, profile: Optional[dict] = None, getenv: Optional[Callable
     seen: List[Tuple[str, str]] = []
     for src, v in raw:
         try:
-            seen.append((src, normalize(v, kind)))
+            seen.append((src, normalize(v, kind, allow_query)))
         except ResourceError as e:
             res.problems.append("%s: %s" % (src, e))
     res.in_profile = any(src == "profile" for src, _v in seen)
@@ -334,9 +340,10 @@ def cmd_set(args: argparse.Namespace) -> int:
         print("name must be lowercase letters, digits or _ (at most 41 characters)", file=sys.stderr)
         return 2
     cat = catalog()
-    kind = cat[args.name]["kind"] if args.name in cat else args.kind
+    entry = cat.get(args.name) or {}
+    kind = entry.get("kind", args.kind)
     try:
-        value = normalize(args.value, kind)
+        value = normalize(args.value, kind, bool(entry.get("allow_query")))
     except ResourceError as e:
         print("invalid value: %s" % e, file=sys.stderr)
         return 2

@@ -12,12 +12,23 @@ live end-to-end on a new fiber-cabinet site).
 
 ## Order of operations (Sonar first — its id feeds everything else)
 
-1. **Coordinates** — source of truth is the **official Google My Map** KMZ
-   (`google.com/maps/d/kml?mid=<mid>&force=lite` → unzip → `doc.kml` →
-   placemark coordinates), corroborated with the device's own GPS if it has
-   one (agreed within ~6 m on the validated site). In-town cabinets correctly absent from
-   UISP/MyMate/Directory may exist only on the My Map — that is why the map
-   wins.
+1. **Coordinates** — source of truth is the **official Google My Map**
+   (`python3 scripts/resources.py get network_map` → the map's `/edit?mid=<id>`
+   URL; export it as KMZ with `google.com/maps/d/kml?mid=<id>&force=lite` →
+   unzip → `doc.kml` → placemark coordinates), corroborated with the device's
+   own GPS if it has one (agreed within ~6 m on the validated site). In-town
+   cabinets correctly absent from UISP/MyMate/Directory may exist only on the My
+   Map — that is why the map wins.
+   - **Adding or changing a site on the map (operator convention):** add the
+     pin first, then create the records from it, so the map stays the reference
+     for the next person. A **fiber cabinet is pinned with the yellow computer
+     icon**; other site kinds keep the icon they already use. The pin's name
+     must be the site's final name (`Grand Meadow Fiber Cab 258`), because
+     column A and the Sonar/UISP/MyMate names are copied from it. Never delete
+     or reposition another site's pin to make room; a pin that physically moved
+     is an operator call (it may be a `rename-site`). Slot C of the Tower
+     Directory and Sonar's `address.latitude/longitude` both carry this pin's
+     coordinates, so edit the pin and the two records together, never just one.
 2. **Address principle (operator rule):** fill ONLY what is accurately
    ascertainable. Reverse-geocoder house numbers are NOT evidence
    (`12345` on Example Rd was a snap, not a mapped building) — omit `line1`

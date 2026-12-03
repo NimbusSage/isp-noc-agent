@@ -6,6 +6,7 @@ import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  agentName,
   appendTicket,
   buildRow,
   checkHeaderSignature,
@@ -56,6 +57,27 @@ const FULL_ROW = ['TH Needs Contacted', 'TownA', '', 'n/a', 'TownA Tower', '', '
 const CREATE_TICKET_IDX = 17;
 const CREATE_TICKET_TRUE = 'TRUE';
 const CREATE_TICKET_FALSE = 'FALSE';
+
+// Col P (Tech Who Reached Out to TH) is the agent's own name: AGENT_NAME from
+// .env, product default otherwise. A shared checkout must never hard-code an
+// org's label.
+test('agentName falls back to NOC Agent and follows AGENT_NAME', () => {
+  assert.equal(agentName({}), 'NOC Agent');
+  assert.equal(agentName({ AGENT_NAME: '   ' }), 'NOC Agent');
+  assert.equal(agentName({ AGENT_NAME: ' Ethans Agent ' }), 'Ethans Agent');
+});
+
+test('validateTicket puts AGENT_NAME in col P when data.tech is omitted', () => {
+  const prev = process.env.AGENT_NAME;
+  process.env.AGENT_NAME = 'Ethans Agent';
+  try {
+    assert.equal(validateTicket(TICKET, DD).tech, 'Ethans Agent');
+    assert.equal(validateTicket({ ...TICKET, tech: 'Jordan Sender' }, DD).tech, 'Jordan Sender');
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_NAME;
+    else process.env.AGENT_NAME = prev;
+  }
+});
 
 // Mock sheet state: grid rows (A2:U1000) + written single rows.
 function mockFetch({ header = HEADER, grid = [FULL_ROW.slice(0, 6), BLANK], afRange = [], single = null, eValues = [] } = {}) {
