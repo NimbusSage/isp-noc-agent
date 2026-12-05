@@ -348,6 +348,10 @@ What the pane is and is not, before you turn it on:
   `capacity`).
 - **Restart behaviour.** Panes end with the service. A tech mid-thought loses the session, not the
   files they saved in their directory.
+- **First open is slower.** A pane gets a fresh `HOME`, so a CLI that bootstraps itself (freebuff
+  downloads its runtime, about 50 MB) does that once per person, and then asks that person to sign in —
+  their own account, their own quota. Budget one slow first session per tech instead of debugging it
+  mid-shift; a home that already exists is reused, and nothing about a pane is shared between people.
 
 The page bundles its terminal renderer (`server/ui/vendor/`, xterm.js + canvas and fit addons, MIT). A
 hub updating an existing install must re-run `npm ci` in `server/` or the check reports the pane closed
