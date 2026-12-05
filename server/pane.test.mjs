@@ -47,6 +47,9 @@ async function harness(opts = {}) {
       envExtra: opts.envExtra || [],
       dir: path.join(dir, 'pane'),
       publicUrl: PUBLIC_URL,
+      sandbox: opts.sandbox || null,
+      sandboxUid: opts.sandboxUid,
+      sandboxGid: opts.sandboxGid,
     },
     log: () => {},
     authorize: async (req) => {
@@ -57,8 +60,11 @@ async function harness(opts = {}) {
       return { handle, role: roles[handle] || 'guest', email: `${handle}@example.com` };
     },
     auditFile: path.join(dir, 'pane_audit.jsonl'),
-    spawnPty: () => {
+    spawnPty: (command, args, options) => {
       const p = fakePty();
+      p.command = command;
+      p.args = args;
+      p.options = options;
       ptys.push(p);
       return p;
     },
@@ -251,5 +257,35 @@ test('an exited pty ends the session instead of leaving a dead pane', async () =
   const exit = await seen.until((f) => f.t === 'exit', 'exit frame');
   assert.equal(exit.reason, 'exit');
   assert.equal(h.pane.status().sessions.length, 0);
+  await h.close();
+});
+
+test('a sandboxed pane starts the wrapper, not the CLI, and gets only namespace paths', async () => {
+  const sandbox = { script: '/repo/deploy/pane-sandbox.sh', repo: '/srv/hub/NocAgent', mount: '/srv/noc/mnt', nodePrefix: '/opt/node' };
+  const h = await harness({ sandbox, sandboxUid: 0, sandboxGid: 0 });
+  const ws = connect(h.port);
+  const seen = frames(ws);
+  const ready = await seen.until((f) => f.t === 'ready', 'ready');
+
+  const spawn = h.ptys[0];
+  assert.equal(spawn.command, sandbox.script, 'the wrapper is what runs');
+  assert.equal(spawn.args[0], 'alice');
+  assert.match(spawn.args[1], /\/pane\/alice$/, 'the wrapper is given the host directory to bind');
+  assert.equal(spawn.args[2], '/srv/hub/NocAgent');
+  assert.equal(spawn.args[3], 'fake-agent');
+  assert.equal(ready.sandboxed, true);
+  assert.equal(ready.workspace, '/srv/noc/mnt/repo', 'the agent sees the read-only checkout');
+  assert.equal(ready.home, '/srv/noc/mnt/home');
+
+  const env = spawn.options.env;
+  assert.equal(env.HOME, '/srv/noc/mnt/home', 'a private home, reached through the namespace');
+  assert.equal(env.TMPDIR, '/tmp', 'the private tmpfs, not the host /tmp');
+  assert.equal(env.NOC_REPO_DIR, '/srv/noc/mnt/repo');
+  assert.equal(env.PANE_WORK_DIR, '/srv/noc/mnt/home/work', 'the one writable place');
+  assert.equal(env.PANE_SANDBOX_NODE, '/opt/node', 'the wrapper needs the host path of the runtime to bind');
+  assert.equal(env.PATH.split(':')[0], '/srv/noc/mnt/node/bin', 'node resolves inside the namespace');
+  for (const name of ['NOC_WRITE_ALLOWED_HOSTS', 'NOC_MCP_PASSPHRASE', 'HUB_SESSION_SECRET']) {
+    assert.equal(env[name], undefined);
+  }
   await h.close();
 });
