@@ -258,6 +258,7 @@ NocAgent/
 │   ├── new_skill.py                          # Scaffold a new skill and register it in the two places that list skills (stdlib only)
 │   ├── noc_config.py                         # Shared config resolution for the ops scripts
 │   ├── notify.py                             # Provider-neutral notifications for NocAgent (stdlib only)
+│   ├── open_tickets.py                       # The tickets still waiting in this organization's NOC group
 │   ├── opencode_usage.py                     # How many model requests and tokens OpenCode runs used, from OpenCode's own session store
 │   ├── oxidized_fetch.mjs                    # Deterministic Oxidized backup-config fetch for the agent
 │   ├── pack.py                               # Share the organization's site pack between colleagues through a private git repository (stdlib + git)
@@ -291,7 +292,7 @@ NocAgent/
 │   ├── tree_guard.py                         # Notice when the running checkout stops matching what was reviewed and committed (stdlib + git)
 │   ├── wave_gui.mjs                          # Wave radio web UI driver (puppeteer-core + system Chrome)
 │   ├── wave_rename.py                        # WaveOS rename executor: jq-filter SSID/hostname edits with snapshot/verify/rollback
-│   └── (54 test files)                       # matching *.test.mjs, test_*.py
+│   └── (55 test files)                       # matching *.test.mjs, test_*.py
 ├── server/                                   # Node.js/Express webhook server and its batch prompt template
 │   ├── ui/                                   # Browser dashboard shell (HTML, JS, CSS) the webhook serves at /ui/
 │   │   ├── vendor/
