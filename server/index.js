@@ -401,6 +401,49 @@ function collectChecks(env, opts = {}) {
   // The dashboard polls the team API from a browser; it needs its own budget so it cannot
   // exhaust the governance limit that operator tooling depends on.
   cfg.teamRateLimit = intVar('WEBHOOK_TEAM_RATE_LIMIT', 300, 1, 100000, true);
+
+  // -- hub sign-in (optional) ----------------------------------------------
+  // Every value unset means no sign-in: the dashboard keeps the token box and nothing about an
+  // existing install changes. Set them all and /ui/ needs a signed-in work account. A partial
+  // set is a misconfiguration (it would silently weaken the gate), so it refuses to start.
+  const oauthId = (envStr(env, 'HUB_OAUTH_CLIENT_ID') || '').trim();
+  const oauthSecret = (envStr(env, 'HUB_OAUTH_CLIENT_SECRET') || '').trim();
+  const oauthDomain = (envStr(env, 'HUB_OAUTH_ALLOWED_DOMAIN') || '').trim().toLowerCase().replace(/^@/, '');
+  const sessionSecret = (envStr(env, 'HUB_SESSION_SECRET') || '').trim();
+  const publicUrl = (envStr(env, 'HUB_PUBLIC_URL') || '').trim().replace(/\/+$/, '');
+  const oauthKeys = {
+    HUB_OAUTH_CLIENT_ID: oauthId, HUB_OAUTH_CLIENT_SECRET: oauthSecret, HUB_OAUTH_ALLOWED_DOMAIN: oauthDomain,
+    HUB_SESSION_SECRET: sessionSecret, HUB_PUBLIC_URL: publicUrl,
+  };
+  const setCount = Object.values(oauthKeys).filter(Boolean).length;
+  cfg.oauth = {
+    clientId: oauthId,
+    clientSecret: oauthSecret,
+    domain: oauthDomain,
+    sessionSecret,
+    publicUrl,
+    authorizeUrl: (envStr(env, 'HUB_OAUTH_AUTHORIZE_URL') || '').trim() || 'https://accounts.google.com/o/oauth2/v2/auth',
+    tokenUrl: (envStr(env, 'HUB_OAUTH_TOKEN_URL') || '').trim() || 'https://oauth2.googleapis.com/token',
+    ttlMs: intVar('HUB_SESSION_TTL_HOURS', 8, 1, 720, true) * 3600 * 1000,
+    enabled: setCount === 5,
+  };
+  if (setCount === 0) {
+    add('PASS', 'HUB_OAUTH_CLIENT_ID', 'not set (no sign-in: the dashboard uses the team token box)');
+  } else {
+    for (const [key, value] of Object.entries(oauthKeys)) {
+      if (!value) add('FAIL', key, 'not set, but sign-in is partly configured (set every HUB_OAUTH_* value, or none)');
+    }
+    if (oauthDomain && !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(oauthDomain)) add('FAIL', 'HUB_OAUTH_ALLOWED_DOMAIN', 'must be a bare domain like example.com (no @, no path)');
+    if (publicUrl && !/^https:\/\/[^/]+$/.test(publicUrl)) add('FAIL', 'HUB_PUBLIC_URL', 'must be https://<hub host name> with no path (the sign-in redirect has to match it exactly)');
+    if (sessionSecret && (sessionSecret.length < 32 || isPlaceholderToken(sessionSecret))) add('FAIL', 'HUB_SESSION_SECRET', 'must be at least 32 random characters (generate one, never reuse another secret)');
+    for (const key of ['HUB_OAUTH_AUTHORIZE_URL', 'HUB_OAUTH_TOKEN_URL']) {
+      const value = key === 'HUB_OAUTH_AUTHORIZE_URL' ? cfg.oauth.authorizeUrl : cfg.oauth.tokenUrl;
+      if (!/^https?:\/\/[^/]+/.test(value)) add('FAIL', key, 'must be an http(s) URL');
+    }
+    let publicHost = publicUrl;
+    try { publicHost = new URL(publicUrl).host || publicUrl; } catch (_) { /* the FAIL above already names it */ }
+    if (cfg.oauth.enabled) add('PASS', 'HUB_OAUTH_CLIENT_ID', `set (sign-in for @${oauthDomain} through ${publicHost}, ${Math.round(cfg.oauth.ttlMs / 3600000)}h sessions)`);
+  }
   cfg.logMaxBytes = intVar('NOC_LOG_MAX_BYTES', 10 * 1024 * 1024, 1024, 1024 * 1024 * 1024, true);
   cfg.logKeep = intVar('NOC_LOG_KEEP', 5, 1, 100, true);
   cfg.fetchTimeoutMs = intVar('NOC_FETCH_TIMEOUT_MS', 10000, 500, 120000, true);
@@ -2416,6 +2459,151 @@ Analyze this data and determine appropriate action.`;
   return acceptAdhoc(prompt, jobId, source, null, res);
 }
 
+// ---------------------------------------------------------------------------
+// Hub sign-in: Google OAuth -> a signed session cookie -> a roster role
+// ---------------------------------------------------------------------------
+// Off unless every HUB_OAUTH_* value is set, so an existing install keeps the token box exactly as
+// it was. The authorization code is exchanged server-side with the client secret, so the browser
+// never sees an OAuth token, an ID token or the secret: it gets one signed {email, exp} cookie. The
+// handle and role are read from the roster on every request, so demoting or disabling someone lands
+// on their next click, the same way a broker token does.
+
+const SESSION_COOKIE = '__Host-noc_session';
+const OAUTH_COOKIE = '__Host-noc_oauth';
+const SESSION_STATE_MS = 10 * 60 * 1000;
+
+function b64u(input) {
+  return Buffer.from(input).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function unb64u(text) {
+  return Buffer.from(String(text).replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+}
+
+/** v1.<base64 payload>.<base64 HMAC>; the secret comes from HUB_SESSION_SECRET, never the file. */
+function signValue(payload) {
+  const secret = (CFG.oauth && CFG.oauth.sessionSecret) || '';
+  const body = b64u(JSON.stringify(payload));
+  const mac = crypto.createHmac('sha256', secret).update(body).digest();
+  return 'v1.' + body + '.' + b64u(mac);
+}
+
+function verifyValue(token) {
+  const secret = (CFG.oauth && CFG.oauth.sessionSecret) || '';
+  if (!secret) return null;
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3 || parts[0] !== 'v1') return null;
+  const mac = crypto.createHmac('sha256', secret).update(parts[1]).digest();
+  const given = unb64u(parts[2]);
+  if (given.length !== mac.length || !crypto.timingSafeEqual(given, mac)) return null;
+  let payload;
+  try { payload = JSON.parse(unb64u(parts[1]).toString('utf8')); } catch (_) { return null; }
+  if (!payload || typeof payload !== 'object' || typeof payload.exp !== 'number') return null;
+  if (payload.exp <= Date.now()) return null;
+  return payload;
+}
+
+function parseCookies(header) {
+  const out = {};
+  for (const part of String(header || '').split(';')) {
+    const idx = part.indexOf('=');
+    if (idx < 1) continue;
+    const name = part.slice(0, idx).trim();
+    if (name && !(name in out)) out[name] = part.slice(idx + 1).trim();
+  }
+  return out;
+}
+
+// __Host- requires Secure, Path=/ and no Domain, which is what keeps a sibling host from shadowing it.
+function setCookieHeader(name, value, maxAgeSec) {
+  return `${name}=${value}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=Lax`;
+}
+
+function clearCookieHeader(name) {
+  return `${name}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
+}
+
+function oauthReady() {
+  return !!(CFG && CFG.oauth && CFG.oauth.enabled);
+}
+
+/** Only a path on this host is a valid post-sign-in target: no scheme, no //host, no backslash. */
+function safeNext(value) {
+  const next = String(value || '');
+  if (!next.startsWith('/') || next.startsWith('//') || next.includes('\\') || next.length > 200) return '/ui/';
+  return next;
+}
+
+/** The address the session is valid for, read from an ID token Google just handed us over TLS. */
+function claimsFromIdToken(idToken, oauth) {
+  const parts = String(idToken || '').split('.');
+  if (parts.length !== 3) return { error: 'malformed id_token' };
+  let claims;
+  try { claims = JSON.parse(unb64u(parts[1]).toString('utf8')); } catch (_) { return { error: 'unreadable id_token' }; }
+  if (!claims || typeof claims !== 'object') return { error: 'unreadable id_token' };
+  // Signature checking is not needed here: this token came straight from the token endpoint over
+  // TLS in a server-to-server call, so the token itself is the proof. The claims below are what we
+  // still have to enforce.
+  const audience = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  if (!audience.includes(oauth.clientId)) return { error: 'audience mismatch' };
+  if (!['https://accounts.google.com', 'accounts.google.com'].includes(String(claims.iss))) return { error: 'issuer mismatch' };
+  if (typeof claims.exp !== 'number' || claims.exp * 1000 < Date.now() - 60000) return { error: 'id_token expired' };
+  if (claims.email_verified !== true && claims.email_verified !== 'true') return { error: 'email not verified' };
+  const email = String(claims.email || '').trim().toLowerCase();
+  const at = email.lastIndexOf('@');
+  if (at < 1) return { error: 'no email claim' };
+  if (email.slice(at + 1) !== oauth.domain) return { error: 'email domain not allowed' };
+  if (claims.hd !== undefined && String(claims.hd).toLowerCase() !== oauth.domain) return { error: 'hosted domain mismatch' };
+  return { email };
+}
+
+/** Address -> {handle, role, name} from the roster, or null when it is not linked to anyone. */
+async function resolveEmail(email) {
+  const out = await runPy(TEAM_SCRIPT, ['resolve', '--email', email], { handle: 'batch', timeoutMs: 8000 });
+  if (out.code !== 0) return null;
+  return parseJson(out.stdout);
+}
+
+/** Bearer token (an agent) or session cookie (a browser); both end as req.broker. */
+function makeTeamAuth() {
+  const tokenAuth = makeBrokerAuth();
+  return function teamAuth(req, res, next) {
+    if (req.headers.authorization) return tokenAuth(req, res, next);
+    const unauthorized = () => {
+      res.set('WWW-Authenticate', 'Bearer realm="noc-team", charset="UTF-8"');
+      return res.status(401).json({ error: 'Unauthorized' });
+    };
+    if (!oauthReady()) return unauthorized();
+    const payload = verifyValue(parseCookies(req.headers.cookie)[SESSION_COOKIE]);
+    if (!payload || typeof payload.e !== 'string' || !payload.e) return unauthorized();
+    return resolveEmail(payload.e).then((who) => {
+      const role = who && ['viewer', 'tech', 'lead'].includes(String(who.role)) ? String(who.role) : 'guest';
+      const registered = role !== 'guest';
+      req.team = { via: 'session', email: payload.e, registered,
+        handle: registered ? String(who.handle || '') : '', name: registered ? String(who.name || '') : '' };
+      req.broker = { handle: req.team.handle, role, name: req.team.name, email: payload.e };
+      // A cookie is sent by the browser on its own, so a write needs the header our page adds and, when
+      // the browser sends one, an Origin that is this hub. A bearer token needs neither.
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+        if (req.get('x-noc-session') !== '1') return res.status(403).json({ error: 'csrf', detail: 'send X-NOC-Session: 1' });
+        const origin = req.get('origin');
+        if (origin && origin !== CFG.oauth.publicUrl) return res.status(403).json({ error: 'csrf', detail: 'origin mismatch' });
+      }
+      return next();
+    }).catch((err) => {
+      log('Session lookup failed', { error: errSummary(err) });
+      return unauthorized();
+    });
+  };
+}
+
+function requireRegistered(req, res, next) {
+  if (req.team && req.team.via === 'session' && !req.team.registered) {
+    return res.status(403).json({ error: 'not_registered', detail: 'ask a lead to add you to the roster' });
+  }
+  return next();
+}
+
 function createApp() {
   const app = express();
   app.disable('x-powered-by');
@@ -2513,14 +2701,108 @@ function createApp() {
     });
   });
 
-  // --- Team dashboard: static shell only ------------------------------------
-  // The page holds no data and no secret, so serving it needs no credential; every value it
-  // shows comes from /api/v1 with the reader's own team token, which the page keeps in
-  // sessionStorage and sends as a bearer credential. A strict CSP keeps it that way: the shell
-  // can load its own script and stylesheet, nothing else, and cannot talk to another origin.
+  // --- Sign-in: Google OAuth 2.0, authorization code + PKCE -----------------
+  // Everything here is dead code unless HUB_OAUTH_* is fully configured. `state` and the code
+  // verifier travel in a short-lived HttpOnly cookie, never in the URL, so the request that
+  // finishes the flow is provably the browser that started it.
+  const authLimiter = makeRateLimiter({ name: 'auth', getLimit: () => 60, getWindowMs: () => 60000 });
+
+  app.get('/auth/login', authLimiter, (req, res) => {
+    if (!oauthReady()) return res.redirect(302, '/ui/');
+    const oauth = CFG.oauth;
+    try {
+      const state = b64u(crypto.randomBytes(24));
+      const verifier = b64u(crypto.randomBytes(32));
+      const challenge = b64u(crypto.createHash('sha256').update(verifier).digest());
+      res.setHeader('Set-Cookie', setCookieHeader(OAUTH_COOKIE,
+        signValue({ s: state, v: verifier, n: safeNext(req.query.next), exp: Date.now() + SESSION_STATE_MS }), 600));
+      const url = new URL(oauth.authorizeUrl);
+      url.searchParams.set('client_id', oauth.clientId);
+      url.searchParams.set('redirect_uri', oauth.publicUrl + '/auth/callback');
+      url.searchParams.set('response_type', 'code');
+      url.searchParams.set('scope', 'openid email profile');
+      url.searchParams.set('state', state);
+      url.searchParams.set('code_challenge', challenge);
+      url.searchParams.set('code_challenge_method', 'S256');
+      url.searchParams.set('hd', oauth.domain);
+      url.searchParams.set('prompt', 'select_account');
+      return res.redirect(302, url.toString());
+    } catch (err) {
+      log('Sign-in start failed', { error: errSummary(err) });
+      return res.redirect(302, '/ui/?error=start');
+    }
+  });
+
+  app.get('/auth/callback', authLimiter, async (req, res) => {
+    const oauth = CFG.oauth;
+    const fail = (reason) => {
+      log('Sign-in rejected', { reason, remote: normalizeRemote(req) });
+      res.setHeader('Set-Cookie', clearCookieHeader(OAUTH_COOKIE));
+      return res.redirect(302, '/ui/?error=' + encodeURIComponent(reason));
+    };
+    if (!oauthReady()) return res.redirect(302, '/ui/');
+    const pending = verifyValue(parseCookies(req.headers.cookie)[OAUTH_COOKIE]);
+    if (!pending || typeof pending.s !== 'string' || typeof pending.v !== 'string') return fail('expired');
+    if (String(req.query.state || '') !== pending.s) return fail('state');
+    if (req.query.error) return fail('denied');
+    const code = String(req.query.code || '');
+    if (!code || code.length > 512) return fail('code');
+    try {
+      const form = new URLSearchParams({
+        code,
+        client_id: oauth.clientId,
+        client_secret: oauth.clientSecret,
+        redirect_uri: oauth.publicUrl + '/auth/callback',
+        grant_type: 'authorization_code',
+        code_verifier: pending.v,
+      });
+      const exchange = await safeFetch(oauth.tokenUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+        body: form.toString(),
+      });
+      if (!exchange.ok) return fail('exchange');
+      const data = await exchange.json();
+      const claims = claimsFromIdToken(data && data.id_token, oauth);
+      if (!claims.email) return fail(claims.error || 'claims');
+      const ttlSec = Math.round(oauth.ttlMs / 1000);
+      res.setHeader('Set-Cookie', [
+        setCookieHeader(SESSION_COOKIE, signValue({ e: claims.email, exp: Date.now() + oauth.ttlMs }), ttlSec),
+        clearCookieHeader(OAUTH_COOKIE),
+      ]);
+      log('Sign-in', { email: claims.email, remote: normalizeRemote(req) });
+      return res.redirect(302, safeNext(pending.n));
+    } catch (err) {
+      log('Sign-in exchange failed', { error: errSummary(err) });
+      return fail('exchange');
+    }
+  });
+
+  app.post('/auth/logout', authLimiter, (req, res) => {
+    // Dropping a cookie is a state change the browser could be tricked into, so it needs the same
+    // header (and Origin, when sent) the rest of the session API does.
+    if (req.get('x-noc-session') !== '1') return res.status(403).json({ error: 'csrf' });
+    const origin = req.get('origin');
+    if (origin && oauthReady() && origin !== CFG.oauth.publicUrl) return res.status(403).json({ error: 'csrf' });
+    res.setHeader('Set-Cookie', clearCookieHeader(SESSION_COOKIE));
+    return res.json({ ok: true });
+  });
+
+  // --- Team dashboard -------------------------------------------------------
+  // The shell holds no data and no secret, so its assets are served to anyone; with sign-in
+  // configured the page itself needs a session and everything it shows comes from /api/v1 with
+  // that session (or, on an install without sign-in, with the token the reader pastes). A strict
+  // CSP keeps it that way: the shell can load its own script and stylesheet, nothing else, and
+  // cannot talk to another origin.
   const UI_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
     + "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-  app.use('/ui', express.static(UI_DIR, {
+  const uiGate = (req, res, next) => {
+    if (!oauthReady()) return next();
+    if (req.path === '/app.js' || req.path === '/style.css' || req.path === '/favicon.ico') return next();
+    if (verifyValue(parseCookies(req.headers.cookie)[SESSION_COOKIE])) return next();
+    return res.redirect(302, '/auth/login?next=' + encodeURIComponent('/ui/'));
+  };
+  app.use('/ui', uiGate, express.static(UI_DIR, {
     index: 'index.html',
     dotfiles: 'deny',
     etag: true,
@@ -2535,16 +2817,38 @@ function createApp() {
       });
     },
   }));
-  // A person who types the bare host name lands on the dashboard instead of a JSON 404.
-  app.get('/', (req, res) => res.redirect(302, '/ui/'));
+  // A person who types the bare host name lands on the dashboard instead of a JSON 404, and with
+  // sign-in configured they start at Google rather than at a page that would bounce them there.
+  app.get('/', (req, res) => {
+    if (oauthReady() && !verifyValue(parseCookies(req.headers.cookie)[SESSION_COOKIE])) {
+      return res.redirect(302, '/auth/login?next=' + encodeURIComponent('/ui/'));
+    }
+    return res.redirect(302, '/ui/');
+  });
 
   // --- Team state API (/api/v1) --------------------------------------------
-  // Every path needs a PERSONAL broker token (`python3 scripts/team.py token issue <handle>`);
+  // Every path needs a PERSONAL broker token (an agent) or a session cookie (a browser);
   // the shared webhook/governance token is deliberately not accepted here. Reads are open to
-  // every role, everything that changes team state needs `tech`.
-  const brokerAuth = makeBrokerAuth();
+  // every role, everything that changes team state needs `tech`, and an address that is not on
+  // the roster reaches nothing but /session.
+  const teamAuth = makeTeamAuth();
   const teamLimiter = makeRateLimiter({ name: 'team', getLimit: () => CFG.teamRateLimit, getWindowMs: () => CFG.rateWindowMs });
-  app.use('/api/v1', teamLimiter, brokerAuth);
+  app.use('/api/v1', teamLimiter, teamAuth);
+
+  // What the page needs to decide what to render, and the one route a guest may call.
+  app.get('/api/v1/session', (req, res) => res.json({
+    ok: true,
+    signed_in: true,
+    oauth: oauthReady(),
+    registered: req.team ? req.team.registered : true,
+    email: (req.team && req.team.email) || null,
+    handle: req.broker.handle || null,
+    role: req.broker.role,
+    name: req.broker.name || '',
+    service: SERVICE_NAME,
+    service_ok: !shuttingDown,
+  }));
+  app.use('/api/v1', requireRegistered);
 
   const TICKET_ARG_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
   const FEEDBACK_KINDS = ['analysis', 'duplicate', 'category', 'bounce', 'tower', 'notification', 'other'];
@@ -2670,6 +2974,69 @@ function createApp() {
       return res.status(500).json({ error: 'handoff note failed' });
     }
     return res.json({ ok: true, noted_by: req.broker.handle });
+  });
+
+  // --- Lead tools: the roster and its broker tokens -------------------------
+  // A lead can link an address to a handle and hand a colleague a token without SSH, which is what
+  // makes onboarding a tech a browser task. The token is returned once, in that lead's tab, and
+  // only the id is ever logged; team.py still stores nothing but its SHA-256.
+  const HANDLE_ARG_RE = /^[a-z][a-z0-9._-]{1,30}$/;
+  const TOKEN_ID_ARG_RE = /^[0-9a-f]{12}$/;
+
+  app.get('/api/v1/members', async (req, res) => {
+    if (!requireBrokerRole(req, res, 'lead')) return;
+    const out = await runPy(TEAM_SCRIPT, ['members', '--json'], { handle: req.broker.handle });
+    const payload = parseJson(out.stdout);
+    if (out.code !== 0 || !payload) {
+      log('Roster read failed', { handle: req.broker.handle, code: out.code });
+      return res.status(500).json({ error: 'roster unavailable' });
+    }
+    return res.json(payload);
+  });
+
+  app.get('/api/v1/tokens', async (req, res) => {
+    if (!requireBrokerRole(req, res, 'lead')) return;
+    const out = await runPy(TEAM_SCRIPT, ['token', 'list', '--json'], { handle: req.broker.handle });
+    const payload = parseJson(out.stdout);
+    if (out.code !== 0 || !payload) {
+      log('Token list failed', { handle: req.broker.handle, code: out.code });
+      return res.status(500).json({ error: 'tokens unavailable' });
+    }
+    return res.json(payload);
+  });
+
+  app.post('/api/v1/tokens', jsonParser, async (req, res) => {
+    if (!requireBrokerRole(req, res, 'lead')) return;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const handle = String(body.handle || '').trim().toLowerCase();
+    if (!HANDLE_ARG_RE.test(handle)) return res.status(400).json({ error: 'handle is required' });
+    const label = String(body.label || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 64);
+    const args = ['token', 'issue', handle, '--json'];
+    if (label) args.push('--label', label);
+    const ttl = Math.trunc(Number(body.ttl_days));
+    if (Number.isFinite(ttl) && ttl > 0) args.push('--ttl-days', String(ttl));
+    const out = await runPy(TEAM_SCRIPT, args, { handle: req.broker.handle });
+    const payload = parseJson(out.stdout);
+    if (out.code !== 0 || !payload || typeof payload.token !== 'string') {
+      log('Token issue failed', { by: req.broker.handle, for: handle, code: out.code });
+      const status = out.code === 3 ? 404 : 500;
+      return res.status(status).json({ error: 'token issue failed', detail: 'the roster refused it (is that handle active?)' });
+    }
+    log('Broker token issued', { by: req.broker.handle, for: handle, id: payload.id, via: req.team.via });
+    return res.json({ ok: true, id: payload.id, handle: payload.handle, token: payload.token, label: payload.label, expires_at: payload.expires_at });
+  });
+
+  app.delete('/api/v1/tokens/:id', async (req, res) => {
+    if (!requireBrokerRole(req, res, 'lead')) return;
+    const id = String(req.params.id || '');
+    if (!TOKEN_ID_ARG_RE.test(id)) return res.status(400).json({ error: 'a token id is 12 lowercase hex characters' });
+    const out = await runPy(TEAM_SCRIPT, ['token', 'revoke', id], { handle: req.broker.handle });
+    if (out.code !== 0) {
+      log('Token revoke failed', { by: req.broker.handle, id, code: out.code });
+      return res.status(404).json({ error: 'revoke failed', detail: 'no token with that id' });
+    }
+    log('Broker token revoked', { by: req.broker.handle, id, via: req.team.via });
+    return res.json({ ok: true, id });
   });
 
   // Webhook router - rate limit, then auth, then (and only then) body parsing

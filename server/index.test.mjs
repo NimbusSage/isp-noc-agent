@@ -1445,3 +1445,268 @@ test('the dashboard shell is served without a credential and carries no data', a
     assert.notEqual((await fetch(`${s.base}${probe}`, { redirect: 'manual' })).status, 200, probe);
   }
 });
+
+// ---------------------------------------------------------------------------
+// 14. Sign-in: Google OAuth -> a signed session cookie -> a roster role
+// ---------------------------------------------------------------------------
+
+function jwtLike(claims) {
+  const enc = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  return `${enc({ alg: 'RS256', typ: 'JWT' })}.${enc(claims)}.not-a-real-signature`;
+}
+
+const SIGNIN_DOMAIN = 'example.com';
+
+/** A server with sign-in configured and a fake token endpoint that mints whatever the code asks for. */
+async function signInCase(t) {
+  const d = mkdirs();
+  const pack = path.join(d.dir, 'site-pack');
+  fs.mkdirSync(pack, { recursive: true });
+  fs.writeFileSync(path.join(pack, 'team.json'), JSON.stringify({
+    version: 1,
+    members: {
+      ada: { name: 'Ada Lead', role: 'lead', active: true, email: `ada@${SIGNIN_DOMAIN}` },
+      tom: { name: 'Tom Tech', role: 'tech', active: true, email: `tom@${SIGNIN_DOMAIN}` },
+      vic: { name: 'Vic Viewer', role: 'viewer', active: true, email: `vic@${SIGNIN_DOMAIN}` },
+      gone: { name: 'Gone Away', role: 'tech', active: false, email: `gone@${SIGNIN_DOMAIN}` },
+    },
+    pools: {},
+  }));
+  const clientId = 'test-client.apps.googleusercontent.com';
+  const idp = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      const form = new URLSearchParams(body);
+      const code = String(form.get('code') || '');
+      const claims = {
+        iss: 'https://accounts.google.com', aud: clientId, exp: Math.floor(Date.now() / 1000) + 300,
+        email_verified: true, hd: SIGNIN_DOMAIN, email: `ada@${SIGNIN_DOMAIN}`,
+      };
+      if (code === 'tom') claims.email = `tom@${SIGNIN_DOMAIN}`;
+      if (code === 'vic') claims.email = `vic@${SIGNIN_DOMAIN}`;
+      if (code === 'gone') claims.email = `gone@${SIGNIN_DOMAIN}`;
+      if (code === 'stranger') claims.email = `stranger@${SIGNIN_DOMAIN}`;
+      if (code === 'unverified') claims.email_verified = false;
+      if (code === 'outsider') { claims.email = 'ada@elsewhere.test'; claims.hd = 'elsewhere.test'; }
+      if (code === 'nohd') delete claims.hd;
+      idp.lastBody = Object.fromEntries(form);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id_token: jwtLike(claims), token_type: 'Bearer', expires_in: 3600 }));
+    });
+  });
+  await new Promise((resolve) => idp.listen(0, '127.0.0.1', resolve));
+  if (t) t.after(() => new Promise((resolve) => idp.close(resolve)));
+  const s = await startServer({
+    NOC_SITE_PACK_DIR: pack,
+    HUB_OAUTH_CLIENT_ID: clientId,
+    HUB_OAUTH_CLIENT_SECRET: 'test-client-secret',
+    HUB_OAUTH_ALLOWED_DOMAIN: SIGNIN_DOMAIN,
+    HUB_SESSION_SECRET: crypto.randomBytes(32).toString('hex'),
+    HUB_PUBLIC_URL: 'https://hub.test',
+    HUB_OAUTH_TOKEN_URL: `http://127.0.0.1:${idp.address().port}/token`,
+  }, { d });
+
+  /** Run the whole browser flow for one code; returns the cookies and the redirect it ended on. */
+  async function signIn(code, { next = '/ui/' } = {}) {
+    const start = await fetch(`${s.base}/auth/login?next=${encodeURIComponent(next)}`, { redirect: 'manual' });
+    assert.equal(start.status, 302);
+    const authorize = new URL(start.headers.get('location'));
+    const pending = start.headers.getSetCookie().find((c) => c.startsWith('__Host-noc_oauth='));
+    const state = authorize.searchParams.get('state');
+    const headers = pending ? { cookie: pending.split(';')[0] } : {};
+    const callback = await fetch(`${s.base}/auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+      { headers, redirect: 'manual' });
+    const set = callback.headers.getSetCookie();
+    const session = set.find((c) => c.startsWith('__Host-noc_session='));
+    return { start, authorize, pending, callback, session: session ? session.split(';')[0] : null, set };
+  }
+
+  const asBrowser = (session, method, route, body) => {
+    const headers = {};
+    if (session) headers.cookie = session;
+    if (method !== 'GET') { headers['x-noc-session'] = '1'; headers.origin = 'https://hub.test'; }
+    if (body !== undefined) headers['content-type'] = 'application/json';
+    return fetch(`${s.base}${route}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), redirect: 'manual' });
+  };
+
+  return { d, pack, s, idp, signIn, asBrowser, clientId };
+}
+
+test('with no HUB_OAUTH_* values the dashboard keeps the token box and no sign-in exists', async () => {
+  const { d, pack } = teamCase();
+  const s = await startServer({ NOC_SITE_PACK_DIR: pack }, { d });
+  assert.equal((await fetch(`${s.base}/ui/`, { redirect: 'manual' })).status, 200);
+  const login = await fetch(`${s.base}/auth/login`, { redirect: 'manual' });
+  assert.equal(login.status, 302);
+  assert.equal(login.headers.get('location'), '/ui/');
+  assert.equal((await fetch(`${s.base}/api/v1/session`)).status, 401);
+});
+
+test('a partly configured sign-in refuses to start rather than falling back to the token box', () => {
+  const d = mkdirs();
+  const env = baseEnv(d, 'x'.repeat(40), { HUB_OAUTH_CLIENT_ID: 'test-client.apps.googleusercontent.com' });
+  const run = spawnSync(process.execPath, [SERVER], { env, encoding: 'utf8', timeout: 20000 });
+  assert.equal(run.status, 2);
+  assert.match(run.stderr, /HUB_OAUTH_CLIENT_SECRET/);
+  assert.match(run.stderr, /HUB_PUBLIC_URL/);
+});
+
+test('/ui needs a session once sign-in is configured, but its assets stay public', async (t) => {
+  const { s } = await signInCase(t);
+  for (const route of ['/ui/', '/ui', '/']) {
+    const res = await fetch(`${s.base}${route}`, { redirect: 'manual' });
+    assert.equal(res.status, 302, route);
+    assert.match(res.headers.get('location'), /^\/auth\/login\?next=/, route);
+  }
+  for (const asset of ['/ui/app.js', '/ui/style.css']) {
+    assert.equal((await fetch(`${s.base}${asset}`)).status, 200, asset);
+  }
+});
+
+test('the sign-in redirect carries PKCE, the allowed domain and an unguessable state', async (t) => {
+  const { s, signIn, clientId } = await signInCase(t);
+  const { authorize, pending } = await signIn('ada');
+  assert.equal(authorize.origin + authorize.pathname, 'https://accounts.google.com/o/oauth2/v2/auth');
+  assert.equal(authorize.searchParams.get('client_id'), clientId);
+  assert.equal(authorize.searchParams.get('redirect_uri'), 'https://hub.test/auth/callback');
+  assert.equal(authorize.searchParams.get('response_type'), 'code');
+  assert.equal(authorize.searchParams.get('code_challenge_method'), 'S256');
+  assert.ok(authorize.searchParams.get('code_challenge').length >= 32);
+  assert.equal(authorize.searchParams.get('hd'), SIGNIN_DOMAIN);
+  assert.ok(authorize.searchParams.get('state').length >= 32);
+  assert.ok(pending, 'state and verifier travel in an HttpOnly cookie, not the URL');
+  assert.match(pending, /HttpOnly/);
+  assert.match(pending, /Secure/);
+  assert.match(pending, /SameSite=Lax/);
+  assert.ok(!authorize.toString().includes('secret'), 'the client secret never leaves the server');
+});
+
+test('a lead signs in, gets the dashboard, and the roster shows linked addresses', async (t) => {
+  const { s, signIn, asBrowser, idp } = await signInCase(t);
+  const { session } = await signIn('ada');
+  assert.ok(session, 'a session cookie is set');
+  assert.ok(idp.lastBody.code_verifier, 'the code exchange sends the PKCE verifier');
+  assert.equal(idp.lastBody.grant_type, 'authorization_code');
+
+  const who = await (await asBrowser(session, 'GET', '/api/v1/session')).json();
+  assert.equal(who.signed_in, true);
+  assert.equal(who.registered, true);
+  assert.equal(who.handle, 'ada');
+  assert.equal(who.role, 'lead');
+  assert.equal(who.email, `ada@${SIGNIN_DOMAIN}`);
+
+  assert.equal((await asBrowser(session, 'GET', '/api/v1/state')).status, 200);
+  const members = await (await asBrowser(session, 'GET', '/api/v1/members')).json();
+  const tom = members.members.find((m) => m.handle === 'tom');
+  assert.equal(tom.role, 'tech');
+  assert.equal(tom.email, `tom@${SIGNIN_DOMAIN}`);
+});
+
+test('a tech can claim a ticket from the browser but cannot read the roster', async (t) => {
+  const { s, signIn, asBrowser } = await signInCase(t);
+  const { session } = await signIn('tom');
+  assert.equal((await asBrowser(session, 'GET', '/api/v1/members')).status, 403);
+  const claim = await asBrowser(session, 'POST', '/api/v1/claims', { ticket_id: '4242' });
+  assert.equal(claim.status, 200);
+  const listed = await (await asBrowser(session, 'GET', '/api/v1/claims')).json();
+  assert.equal(listed.claims[0].holder, 'tom');
+});
+
+test('a browser write without the session header is refused (no cookie-riding)', async (t) => {
+  const { s, signIn } = await signInCase(t);
+  const { session } = await signIn('tom');
+  const naked = await fetch(`${s.base}/api/v1/claims`, {
+    method: 'POST',
+    headers: { cookie: session, 'content-type': 'application/json' },
+    body: JSON.stringify({ ticket_id: '4243' }),
+  });
+  assert.equal(naked.status, 403);
+  assert.equal((await naked.json()).error, 'csrf');
+
+  const wrongOrigin = await fetch(`${s.base}/api/v1/claims`, {
+    method: 'POST',
+    headers: { cookie: session, 'content-type': 'application/json', 'x-noc-session': '1', origin: 'https://elsewhere.test' },
+    body: JSON.stringify({ ticket_id: '4243' }),
+  });
+  assert.equal(wrongOrigin.status, 403);
+});
+
+test('someone at the company who is not on the roster sees only the basic session', async (t) => {
+  const { s, signIn, asBrowser } = await signInCase(t);
+  const { session } = await signIn('stranger');
+  assert.ok(session, 'they still get a session: the address is verified, it just grants nothing');
+  const who = await (await asBrowser(session, 'GET', '/api/v1/session')).json();
+  assert.equal(who.registered, false);
+  assert.equal(who.role, 'guest');
+  assert.equal(who.service_ok, true);
+
+  for (const route of ['/api/v1/state', '/api/v1/claims', '/api/v1/members', '/api/v1/handoff']) {
+    const res = await asBrowser(session, 'GET', route);
+    assert.equal(res.status, 403, route);
+    assert.equal((await res.json()).error, 'not_registered', route);
+  }
+});
+
+test('a disabled member is only a guest, and a wrong or unverified domain gets no session at all', async (t) => {
+  const { s, signIn } = await signInCase(t);
+  const gone = await signIn('gone');
+  assert.ok(gone.session, 'the address is real and verified, so they land on the basic page');
+  const who = await (await fetch(`${s.base}/api/v1/session`, { headers: { cookie: gone.session } })).json();
+  assert.equal(who.registered, false, 'a disabled member is a guest, not a viewer');
+  assert.equal(who.role, 'guest');
+  assert.equal((await fetch(`${s.base}/api/v1/state`, { headers: { cookie: gone.session } })).status, 403);
+
+  for (const code of ['outsider', 'unverified']) {
+    const { session, callback } = await signIn(code);
+    assert.equal(session, null, code);
+    assert.match(callback.headers.get('location'), /^\/ui\/\?error=/, code);
+  }
+});
+
+test('a forged state or a tampered cookie is refused', async (t) => {
+  const { s, signIn, asBrowser } = await signInCase(t);
+  const start = await fetch(`${s.base}/auth/login`, { redirect: 'manual' });
+  const pending = start.headers.getSetCookie().find((c) => c.startsWith('__Host-noc_oauth=')).split(';')[0];
+  const forged = await fetch(`${s.base}/auth/callback?code=ada&state=${'z'.repeat(32)}`, { headers: { cookie: pending }, redirect: 'manual' });
+  assert.equal(forged.status, 302);
+  assert.match(forged.headers.get('location'), /error=state/);
+  assert.equal(forged.headers.getSetCookie().find((c) => c.startsWith('__Host-noc_session=')), undefined);
+
+  const { session } = await signIn('ada');
+  const tampered = session.slice(0, -2) + (session.endsWith('00') ? '11' : '00');
+  assert.equal((await asBrowser(tampered, 'GET', '/api/v1/session')).status, 401);
+});
+
+test('logout drops the session cookie', async (t) => {
+  const { s, signIn } = await signInCase(t);
+  const { session } = await signIn('tom');
+  const out = await fetch(`${s.base}/auth/logout`, { method: 'POST', headers: { cookie: session, 'x-noc-session': '1', origin: 'https://hub.test' } });
+  assert.equal(out.status, 200);
+  assert.match(out.headers.getSetCookie().find((c) => c.startsWith('__Host-noc_session=')), /Max-Age=0/);
+});
+
+test('a lead issues a token from the dashboard, and it works as that tech', async (t) => {
+  const { s, signIn, asBrowser } = await signInCase(t);
+  const { session } = await signIn('ada');
+  const issued = await asBrowser(session, 'POST', '/api/v1/tokens', { handle: 'tom', label: 'laptop', ttl_days: 30 });
+  assert.equal(issued.status, 200);
+  const body = await issued.json();
+  assert.match(body.token, /^noc_[0-9a-f]{12}_[A-Za-z0-9_-]{20,}$/);
+  assert.equal(body.handle, 'tom');
+
+  const asTom = await fetch(`${s.base}/api/v1/whoami`, { headers: { authorization: `Bearer ${body.token}` } });
+  assert.equal(asTom.status, 200);
+  assert.equal((await asTom.json()).handle, 'tom');
+
+  const listed = await (await asBrowser(session, 'GET', '/api/v1/tokens')).json();
+  assert.ok(listed.tokens.some((x) => x.id === body.id && x.label === 'laptop'));
+  assert.ok(!JSON.stringify(listed).includes(body.token), 'a list never shows a token');
+
+  const revoked = await asBrowser(session, 'DELETE', `/api/v1/tokens/${body.id}`);
+  assert.equal(revoked.status, 200);
+  assert.equal((await fetch(`${s.base}/api/v1/whoami`, { headers: { authorization: `Bearer ${body.token}` } })).status, 401);
+
+  const byTech = await signIn('tom');
+  assert.equal((await asBrowser(byTech.session, 'POST', '/api/v1/tokens', { handle: 'vic' })).status, 403);
+});

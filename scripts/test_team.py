@@ -323,5 +323,95 @@ class Tokens(Base):
         self.assertEqual(json.loads(captured.getvalue())["role"], "unmanaged")
 
 
+class SignInEmails(Base):
+    """The link between a work address and a handle, which is what the hub's sign-in reads."""
+
+    def test_a_lead_links_an_address_and_it_resolves_to_the_handle(self):
+        self.write_roster()
+        with self.as_operator("ada"):
+            code, out, err = self.run_cli("set-email", "tom", "Tom.Tech@Example.COM")
+            self.assertEqual(code, 0, err)
+            self.assertIn("tom.tech@example.com", out)
+            code, out, _e = self.run_cli("resolve", "--email", "TOM.TECH@example.com")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), {"handle": "tom", "role": "tech", "name": "Tom Tech",
+                                           "email": "tom.tech@example.com"})
+
+    def test_only_a_lead_links_an_address(self):
+        self.write_roster()
+        with self.as_operator("tom"):
+            self.assertEqual(self.run_cli("set-email", "tom", "tom@example.com")[0], 1)
+        self.assertNotIn("email", json.loads(self.roster.read_text())["members"]["tom"])
+
+    def test_one_address_never_signs_in_as_two_people(self):
+        self.write_roster()
+        with self.as_operator("ada"):
+            self.assertEqual(self.run_cli("set-email", "tom", "shared@example.com")[0], 0)
+            code, _out, err = self.run_cli("set-email", "vic", "shared@example.com")
+            self.assertEqual(code, 2)
+            self.assertIn("already signs in as tom", err)
+            self.assertEqual(self.run_cli("add", "new", "--name", "New Person",
+                                          "--email", "shared@example.com")[0], 2)
+
+    def test_a_bad_address_is_refused_and_an_empty_one_clears_the_link(self):
+        self.write_roster()
+        with self.as_operator("ada"):
+            self.assertEqual(self.run_cli("set-email", "tom", "not-an-address")[0], 2)
+            self.assertEqual(self.run_cli("set-email", "tom", "tom@example.com")[0], 0)
+            self.assertEqual(self.run_cli("set-email", "tom", "")[0], 0)
+        self.assertNotIn("email", json.loads(self.roster.read_text())["members"]["tom"])
+
+    def test_resolve_refuses_unknown_addresses_and_reports_a_disabled_member(self):
+        roster = json.loads(json.dumps(ROSTER))
+        roster["members"]["gone"]["email"] = "gone@example.com"
+        self.write_roster(roster)
+        with self.as_operator("ada"):
+            self.assertEqual(self.run_cli("resolve", "--email", "nobody@example.com")[0], 3)
+            code, out, _e = self.run_cli("resolve", "--email", "gone@example.com")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["role"], "disabled")
+
+    def test_members_and_check_understand_the_link(self):
+        roster = json.loads(json.dumps(ROSTER))
+        roster["members"]["tom"]["email"] = "tom@example.com"
+        self.write_roster(roster)
+        with self.as_operator("ada"):
+            code, out, _e = self.run_cli("members", "--json")
+            self.assertEqual(code, 0)
+            rows = {row["handle"]: row for row in json.loads(out)["members"]}
+            self.assertEqual(rows["tom"]["email"], "tom@example.com")
+            self.assertEqual(rows["ada"]["email"], "")
+            self.assertEqual(self.run_cli("check")[0], 0)
+
+            # A duplicate or an unusable address is a roster failure, not a silent skip.
+            roster["members"]["vic"]["email"] = "tom@example.com"
+            self.write_roster(roster)
+            code, out, _e = self.run_cli("check")
+            self.assertEqual(code, 1)
+            self.assertIn("linked to more than one member", out)
+
+            roster["members"]["vic"]["email"] = "nope"
+            self.write_roster(roster)
+            self.assertEqual(self.run_cli("check")[0], 1)
+
+    def test_token_issue_json_is_one_object_with_the_token_once(self):
+        self.write_roster()
+        with self.as_operator("ada"):
+            code, out, err = self.run_cli("token", "issue", "tom", "--label", "laptop", "--json")
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["handle"], "tom")
+        self.assertEqual(payload["label"], "laptop")
+        self.assertRegex(payload["token"], r"^noc_[0-9a-f]{12}_[A-Za-z0-9_-]{20,}$")
+        self.assertNotIn("This is the only time", out)
+        with self.as_operator("ada"):
+            code, out, _e = self.run_cli("token", "list", "--json")
+        self.assertEqual(code, 0)
+        listed = {row["id"]: row for row in json.loads(out)["tokens"]}
+        self.assertIn(payload["id"], listed)
+        self.assertNotIn("sha256", listed[payload["id"]])
+        self.assertNotIn(payload["token"], out)
+
+
 if __name__ == "__main__":
     unittest.main()
