@@ -24,6 +24,11 @@ const COLUMNS = [
   { id: 'hypothesis', name: 'What we suspect' },
   { id: 'next', name: 'Next step' },
 ];
+// A board is either community (everyone signed in) or restricted to the roles its audience names.
+// Departments are roles here: today that is viewer, tech and lead, and a role added to the hub's
+// policy becomes an option without this file changing.
+const DEFAULT_ROLES = ['viewer', 'tech', 'lead'];
+const LEAD = 'lead';
 const COLUMN_IDS = new Set(COLUMNS.map((c) => c.id));
 const MAX_BOARDS = 200;
 const MAX_CARDS = 200;
@@ -60,8 +65,33 @@ function writeState(file, state) {
   fs.renameSync(tmp, file);
 }
 
+/** An audience is a list of role ids that exist on this hub; anything else is dropped, not guessed at. */
+function normalizeAudience(value, roles) {
+  const list = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : [];
+  const out = [];
+  for (const entry of list) {
+    const id = clean(entry, 20);
+    if (roles.includes(id) && !out.includes(id)) out.push(id);
+  }
+  return out.slice(0, roles.length);
+}
+
 function newId(bytes) {
   return crypto.randomBytes(bytes).toString('hex');
+}
+
+/** Who may read and write a board. Leads always may; a community board is open to every role. */
+function accessFor(board, role, handle) {
+  const scope = board.scope === 'restricted' ? 'restricted' : 'community';
+  const audience = Array.isArray(board.audience) ? board.audience : [];
+  const member = role === LEAD || scope === 'community' || audience.includes(role);
+  return {
+    scope,
+    audience,
+    read: member,
+    write: member,
+    manage: role === LEAD || (!!handle && board.created_by === handle),
+  };
 }
 
 /** The board as the page wants it: cards in column order, oldest first. */
@@ -83,6 +113,8 @@ function publicBoard(board) {
     id: board.id,
     title: board.title,
     site: board.site || '',
+    scope: board.scope === 'restricted' ? 'restricted' : 'community',
+    audience: Array.isArray(board.audience) ? board.audience : [],
     created_by: board.created_by,
     created_at: board.created_at,
     updated_at: board.updated_at,
@@ -112,6 +144,7 @@ function createBoards(opts) {
   const { file, log } = opts;
   const now = opts.now || Date.now;
   const onEvent = opts.onEvent || (() => {});
+  const ROLES = Array.isArray(opts.roles) && opts.roles.length ? opts.roles.slice() : DEFAULT_ROLES.slice();
   let state = readState(file);
 
   function stamp() {
@@ -143,12 +176,18 @@ function createBoards(opts) {
   return {
     columns: COLUMNS,
 
-    list() {
+    roles: ROLES,
+
+    /** Only the boards this role may read, newest first: a restricted board is absent, not locked. */
+    list(role) {
       return Object.values(state.boards)
+        .filter((board) => accessFor(board, role).read)
         .map((board) => ({
           id: board.id,
           title: board.title,
           site: board.site || '',
+          scope: board.scope === 'restricted' ? 'restricted' : 'community',
+          audience: Array.isArray(board.audience) ? board.audience : [],
           created_by: board.created_by,
           created_at: board.created_at,
           updated_at: board.updated_at,
@@ -157,16 +196,24 @@ function createBoards(opts) {
         .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
     },
 
-    get(id) {
+    get(id, role, handle) {
       const board = state.boards[id];
-      return board ? publicBoard(board) : null;
+      if (!board) return null;
+      const access = accessFor(board, role, handle);
+      if (!access.read) return null;
+      return Object.assign(publicBoard(board), { access });
     },
 
-    create(handle, input) {
+    create(handle, role, input) {
       const title = clean(input && input.title, TITLE_MAX);
       if (!title) return { ok: false, status: 400, error: 'title_required' };
       if (Object.keys(state.boards).length >= MAX_BOARDS) {
         return { ok: false, status: 409, error: 'too_many_boards', detail: 'close an old board first' };
+      }
+      const wanted = normalizeAudience(input && input.audience, ROLES);
+      const restricted = input && input.scope === 'restricted';
+      if (restricted && !wanted.length) {
+        return { ok: false, status: 400, error: 'audience_required', detail: 'name at least one role, or make it a community board' };
       }
       const id = newId(6);
       const at = stamp();
@@ -174,6 +221,8 @@ function createBoards(opts) {
         id,
         title,
         site: clean(input && input.site, SITE_MAX),
+        scope: restricted ? 'restricted' : 'community',
+        audience: restricted ? wanted : [],
         created_by: handle,
         created_at: at,
         updated_at: at,
@@ -189,9 +238,13 @@ function createBoards(opts) {
      * Add a card, or replace one if `card_id` is given and the incoming revision is newer. A stale
      * write does not overwrite anything: it gets the card as it stands so the page can show it.
      */
-    putCard(handle, boardId, input) {
+    putCard(handle, role, boardId, input) {
       const board = state.boards[boardId];
       if (!board) return { ok: false, status: 404, error: 'unknown_board' };
+      const access = accessFor(board, role, handle);
+      // Someone outside a board's audience is told it does not exist, not that it is locked.
+      if (!access.read) return { ok: false, status: 404, error: 'unknown_board' };
+      if (!access.write) return { ok: false, status: 403, error: 'forbidden' };
       const input2 = input && typeof input === 'object' ? input : {};
       const cardId = clean(input2.card_id, 40);
       const column = clean(input2.column, 20);
@@ -247,9 +300,12 @@ function createBoards(opts) {
       return { ok: true, card: publicBoard(board).cards.find((entry) => entry.id === cardId), board_updated_at: board.updated_at };
     },
 
-    removeCard(handle, boardId, cardId, revIn) {
+    removeCard(handle, role, boardId, cardId, revIn) {
       const board = state.boards[boardId];
       if (!board) return { ok: false, status: 404, error: 'unknown_board' };
+      const access = accessFor(board, role, handle);
+      if (!access.read) return { ok: false, status: 404, error: 'unknown_board' };
+      if (!access.write) return { ok: false, status: 403, error: 'forbidden' };
       const card = board.cards[cardId];
       if (!card || card.deleted) return { ok: false, status: 404, error: 'unknown_card' };
       const rev = Math.trunc(Number(revIn));
@@ -264,10 +320,31 @@ function createBoards(opts) {
       return { ok: true, board_updated_at: board.updated_at };
     },
 
+    /** Move a board between community and a named audience. The creator and leads may do this. */
+    setVisibility(handle, role, boardId, input) {
+      const board = state.boards[boardId];
+      if (!board) return { ok: false, status: 404, error: 'unknown_board' };
+      const access = accessFor(board, role, handle);
+      if (!access.read) return { ok: false, status: 404, error: 'unknown_board' };
+      if (!access.manage) return { ok: false, status: 403, error: 'forbidden' };
+      const restricted = input && input.scope === 'restricted';
+      const wanted = restricted ? normalizeAudience(input && input.audience, ROLES) : [];
+      if (restricted && !wanted.length) {
+        return { ok: false, status: 400, error: 'audience_required', detail: 'name at least one role, or make it a community board' };
+      }
+      board.scope = restricted ? 'restricted' : 'community';
+      board.audience = wanted;
+      touch(board);
+      if (!save()) return { ok: false, status: 500, error: 'write_failed' };
+      broadcast(boardId, 'board');
+      return { ok: true, board: Object.assign(publicBoard(board), { access: accessFor(board, role, handle) }) };
+    },
+
     /** The board as a plan an agent can read, once. Never assembled on the hub's side into a prompt. */
-    planText(boardId, handle) {
+    planText(handle, role, boardId) {
       const board = state.boards[boardId];
       if (!board) return null;
+      if (!accessFor(board, role, handle).read) return null;
       const lines = [];
       lines.push('# ' + board.title);
       if (board.site) lines.push('Site: ' + board.site);

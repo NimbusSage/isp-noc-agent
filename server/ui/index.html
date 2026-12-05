@@ -295,10 +295,16 @@
             <p id="pane-cover-note" class="muted small" hidden></p>
           </div>
         </div>
-        <p class="muted small pane-foot">
-          Runs as you: your home, your workspace, your model context. It cannot change devices — the write
-          flags and the credential passphrase are never in a pane's environment — and the hub records when
-          a session opened and closed, not what you typed.
+        <!-- One click from a board to a prompt: the hub never types into a pane on its own. -->
+        <form id="pane-compose" class="pane-compose" autocomplete="off">
+          <input id="pane-input" type="text" maxlength="600" spellcheck="false"
+                 placeholder="Write a prompt for your agent and press Enter…" aria-label="Prompt your agent">
+          <button id="pane-send" type="submit" class="button small">Send</button>
+        </form>
+        <p class="muted small pane-foot" id="pane-foot">
+          Runs as you: your own home and workspace, your own agent login, your own model context. It cannot
+          change devices — the write flags and the credential passphrase are never in a pane's environment —
+          and the hub records when a session opened and closed, not what you typed.
         </p>
       </section>
 
@@ -311,9 +317,16 @@
               <span class="muted small" id="board-count"></span>
             </div>
             <div id="board-list" class="board-items"></div>
-            <form id="board-new" class="board-new" data-role="tech">
+            <form id="board-new" class="board-new">
               <input id="board-title" type="text" maxlength="80" placeholder="New board: TWR-012 at night" autocomplete="off">
               <input id="board-site" type="text" maxlength="60" placeholder="Site, if any" autocomplete="off">
+              <label class="muted small board-scope">Who can see it
+                <select id="board-scope">
+                  <option value="community">Everyone signed in</option>
+                  <option value="restricted">Only these roles</option>
+                </select>
+              </label>
+              <div id="board-roles" class="board-roles" hidden></div>
               <button class="button small" type="submit">Create</button>
             </form>
             <div class="board-handoff" id="board-handoff-box" hidden>
@@ -326,7 +339,22 @@
           <div class="board-main">
             <div class="card-head board-main-head">
               <h2 id="board-name">No board yet</h2>
+              <span id="board-vis" class="board-badge" hidden></span>
+              <button id="board-vis-edit" type="button" class="button small ghost" hidden>Visibility</button>
               <span class="muted small" id="board-meta">Pick a board, or make one for the ticket you are working.</span>
+            </div>
+            <div id="board-vis-panel" class="card board-vis" hidden>
+              <label class="muted small">Who can see this board
+                <select id="board-vis-scope">
+                  <option value="community">Everyone signed in</option>
+                  <option value="restricted">Only these roles</option>
+                </select>
+              </label>
+              <div id="board-vis-roles" class="board-roles" hidden></div>
+              <div class="board-vis-actions">
+                <button id="board-vis-save" type="button" class="button small">Save</button>
+                <button id="board-vis-cancel" type="button" class="button small ghost">Cancel</button>
+              </div>
             </div>
             <div class="board-columns" id="board-columns"></div>
             <p class="muted empty" id="board-empty" hidden>No boards yet. A board is a whiteboard for one incident: what you learned, what you suspect, what you do next.</p>
