@@ -71,7 +71,7 @@ const state = {
   securitySelected: null,
   arcade: null,
   board: { list: [], board: null, id: null, stream: null, editing: null, pending: false },
-  pane: { term: null, fit: null, ws: null, observer: null, info: null, opening: false, ended: false, everReady: false },
+  pane: { term: null, fit: null, ws: null, observer: null, info: null, opening: false, ended: false, everReady: false, prefill: null },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -331,6 +331,7 @@ function signInAgain() {
 function signOut(message) {
   stopStream();
   paneTeardown();
+  state.pane.prefill = null;
   if (window.Arcade) Arcade.stop();
   boardClose();
   state.token = '';
@@ -1222,6 +1223,33 @@ function paneTerminal() {
   return term;
 }
 
+/**
+ * The composer types into your own PTY, exactly as your keyboard would: same WebSocket, same session.
+ * Nothing here is ever sent on its own — a prompt leaves only when the person presses Send.
+ */
+function panePrompt() {
+  const input = $('pane-input');
+  if (!input) return;
+  const text = String(input.value || '').trim();
+  if (!text) return;
+  const ws = state.pane.ws;
+  if (!ws || ws.readyState !== 1) {
+    toast('Open your session first, then send this');
+    return;
+  }
+  ws.send(JSON.stringify({ t: 'i', d: text + '\r' }));
+  input.value = '';
+  state.pane.prefill = null;
+  if (state.pane.term) state.pane.term.focus();
+}
+
+/** Hand a board plan into the composer, ready for Send. */
+function panePrefill(text) {
+  state.pane.prefill = text;
+  const input = $('pane-input');
+  if (input) input.value = text;
+}
+
 function paneDisconnect(message) {
   const ws = state.pane.ws;
   state.pane.ws = null;
@@ -1336,6 +1364,15 @@ async function renderAgent() {
   }
   $('pane-limits').textContent = info.active + '/' + info.max_sessions + ' open · closes after '
     + info.idle_minutes + ' min idle · ' + info.max_hours + 'h max';
+  // Your agent login is yours: it lives in this home and the hub never reads it.
+  const foot = $('pane-foot');
+  if (foot) {
+    foot.textContent = 'Runs as you' + (info.home ? ' in ' + info.home : '')
+      + ': your own home and workspace, your own agent login, your own model context. It cannot change'
+      + " devices — the write flags and the credential passphrase are never in a pane's environment —"
+      + ' and the hub records when a session opened and closed, not what you typed.';
+  }
+  if (state.pane.prefill && $('pane-input') && !$('pane-input').value) $('pane-input').value = state.pane.prefill;
   paneTerminal();
   paneFit();
   if (state.pane.ws && state.pane.ws.readyState <= 1) {
@@ -1371,8 +1408,44 @@ function paneTeardown() {
 // Boards: shared cards for one incident, and a plan you can hand to your agent
 // ---------------------------------------------------------------------------
 
+const ROLE_NAMES = { viewer: 'Viewer', tech: 'NOC tech', lead: 'Lead' };
+function roleName(id) {
+  return ROLE_NAMES[id] || String(id).replace(/^./, (c) => c.toUpperCase());
+}
+
+/** Writes follow the board's own answer, so a community board is open to a viewer too. */
 function boardCanWrite() {
+  const board = state.board.board;
+  if (board && board.access) return !!board.access.write;
   return !!state.who && (state.who.role === 'tech' || state.who.role === 'lead');
+}
+
+function boardCanCreate() {
+  return !!state.who;
+}
+
+/** Role checkboxes for a visibility control, so every board picker looks the same. */
+function boardRoleChecks(box, selected, onToggle) {
+  clear(box);
+  for (const role of state.board.roles || []) {
+    const input = el('input', { type: 'checkbox', value: role });
+    input.checked = (selected || []).includes(role);
+    if (onToggle) input.addEventListener('change', onToggle);
+    box.append(el('label', { class: 'board-role' }, input, el('span', null, roleName(role))));
+  }
+}
+
+function boardAudienceText(board) {
+  if (!board) return '';
+  if (board.scope !== 'restricted') return 'Everyone signed in';
+  const names = (board.audience || []).map(roleName);
+  return 'Only ' + (names.length ? names.join(' + ') : 'nobody yet') + ' (leads always)';
+}
+
+function boardSelectedRoles(box) {
+  return Array.from(box.querySelectorAll('input[type=checkbox]'))
+    .filter((input) => input.checked)
+    .map((input) => input.value);
 }
 
 function boardClose() {
@@ -1385,16 +1458,29 @@ function boardClose() {
 
 async function renderBoard(boardId) {
   if (boardId) state.board.id = String(boardId);
-  show($('board-new'), boardCanWrite());
+  show($('board-new'), boardCanCreate());
   try {
     const data = await api('/api/v1/boards');
     state.board.list = data.boards || [];
+    state.board.roles = data.roles || [];
+    if (!state.board.createRolesReady) {
+      // The create form's audience boxes are built once, from the roles this hub knows about.
+      const scope = $('board-scope');
+      scope.addEventListener('change', () => {
+        show($('board-roles'), scope.value === 'restricted');
+      });
+      state.board.createRolesReady = true;
+    }
   } catch (err) {
     if (err.message === 'unauthorized' || err.message === 'not_registered') return;
     state.board.list = [];
   }
   if (!state.board.id && state.board.list.length) state.board.id = state.board.list[0].id;
   if (state.board.id) await boardLoad();
+  // A board that vanished (or was hidden from this role) must not stay selected.
+  if (!state.board.board) state.board.id = null;
+  boardRoleChecks($('board-roles'), ['tech']);
+  show($('board-roles'), $('board-scope') && $('board-scope').value === 'restricted');
   paintBoardList();
   paintBoard();
   if (state.board.id) boardStream();
@@ -1453,9 +1539,10 @@ function paintBoardList() {
       class: 'board-item' + (item.id === state.board.id ? ' active' : ''),
       onclick: () => boardSelect(item.id),
     }, el('span', { class: 'board-item-title', text: item.title }),
-      el('span', { class: 'muted small', text: (item.site ? item.site + ' · ' : '') + item.cards + (item.cards === 1 ? ' card' : ' cards') + ' · ' + timeAgo(item.updated_at) })));
+      el('span', { class: 'muted small', text: (item.scope === 'restricted' ? 'Private · ' : '') + (item.site ? item.site + ' · ' : '') + item.cards + (item.cards === 1 ? ' card' : ' cards') + ' · ' + timeAgo(item.updated_at) })));
   }
-  show($('board-handoff-box'), !!state.board.board);
+  // Only a tech or lead has a pane to hand the plan to.
+  show($('board-handoff-box'), !!state.board.board && !!state.who && (state.who.role === 'tech' || state.who.role === 'lead'));
 }
 
 function paintBoard() {
@@ -1467,10 +1554,21 @@ function paintBoard() {
   if (!board) {
     $('board-name').textContent = 'No board yet';
     $('board-meta').textContent = 'Pick a board, or make one for the ticket you are working.';
+    show($('board-vis'), false);
+    show($('board-vis-edit'), false);
+    show($('board-vis-panel'), false);
     return;
   }
   $('board-name').textContent = board.title;
   $('board-meta').textContent = (board.site ? board.site + ' · ' : '') + 'started by ' + board.created_by + ' · edited ' + timeAgo(board.updated_at) + ' ago';
+  const badge = $('board-vis');
+  if (badge) {
+    badge.textContent = boardAudienceText(board);
+    badge.className = 'board-badge' + (board.scope === 'restricted' ? ' locked' : '');
+    show(badge, true);
+  }
+  const visEdit = $('board-vis-edit');
+  if (visEdit) show(visEdit, !!(board.access && board.access.manage));
   show($('board-handoff-box'), true);
 
   for (const column of board.columns) {
@@ -1595,8 +1693,11 @@ async function boardHandoff(copyOnly) {
     const plan = await api('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/handoff', { method: 'POST' });
     const text = plan.text || '';
     if (!copyOnly && plan.path) {
-      if (note) note.textContent = 'Written to ' + plan.path + ' in your agent workspace. Open Agent and ask it to read that file.';
-      toast('Plan written to ' + plan.path);
+      const where = plan.agent_path || plan.path;
+      panePrefill('Read ' + where + ' — that is the shared plan for this incident. Summarise it and list what you would check next. Do not change anything on a device.');
+      if (note) note.textContent = 'Written to ' + plan.path + ' in your agent workspace.';
+      toast('Plan ready — sent to your agent composer');
+      setView('agent');
       return;
     }
     try { await navigator.clipboard.writeText(text); } catch (_) { /* clipboard may be blocked */ }
@@ -1773,9 +1874,13 @@ document.addEventListener('DOMContentLoaded', () => {
     const title = $('board-title').value.trim();
     if (!title) return;
     try {
-      const made = await api('/api/v1/boards', { method: 'POST', body: { title, site: $('board-site').value.trim() } });
+      const scope = $('board-scope') && $('board-scope').value === 'restricted' ? 'restricted' : 'community';
+      const audience = scope === 'restricted' ? boardSelectedRoles($('board-roles')) : [];
+      const made = await api('/api/v1/boards', { method: 'POST', body: { title, site: $('board-site').value.trim(), scope, audience } });
       $('board-title').value = '';
       $('board-site').value = '';
+      if ($('board-scope')) $('board-scope').value = 'community';
+      show($('board-roles'), false);
       state.board.list.unshift(made.board);
       await boardSelect(made.board.id);
       toast('Board created');
@@ -1784,6 +1889,31 @@ document.addEventListener('DOMContentLoaded', () => {
       toast('Board not created: ' + err.message);
     }
   });
+  $('board-vis-edit').addEventListener('click', () => {
+    const board = state.board.board;
+    if (!board) return;
+    $('board-vis-scope').value = board.scope === 'restricted' ? 'restricted' : 'community';
+    boardRoleChecks($('board-vis-roles'), board.audience);
+    show($('board-vis-roles'), board.scope === 'restricted');
+    show($('board-vis-panel'), true);
+  });
+  $('board-vis-cancel').addEventListener('click', () => show($('board-vis-panel'), false));
+  $('board-vis-scope').addEventListener('change', () => show($('board-vis-roles'), $('board-vis-scope').value === 'restricted'));
+  $('board-vis-save').addEventListener('click', async () => {
+    if (!state.board.id) return;
+    const scope = $('board-vis-scope').value === 'restricted' ? 'restricted' : 'community';
+    const audience = scope === 'restricted' ? boardSelectedRoles($('board-vis-roles')) : [];
+    try {
+      await api('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/visibility', { method: 'PATCH', body: { scope, audience } });
+      show($('board-vis-panel'), false);
+      toast('Visibility updated');
+      await renderBoard();
+    } catch (err) {
+      if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+      toast('Not changed: ' + err.message);
+    }
+  });
+  $('pane-compose').addEventListener('submit', (event) => { event.preventDefault(); panePrompt(); });
   $('board-handoff').addEventListener('click', () => boardHandoff(false));
   $('board-copy').addEventListener('click', () => boardHandoff(true));
   $('refresh').addEventListener('click', refreshCurrent);

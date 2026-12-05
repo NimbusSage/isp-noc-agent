@@ -3068,6 +3068,10 @@ function createApp() {
       idle_minutes: Math.round(CFG.paneIdleMs / 60000),
       max_hours: Math.round((CFG.paneMaxMs / 3600000) * 10) / 10,
       sandboxed: Boolean(CFG.paneSandbox && CFG.paneSandboxUid != null),
+      // The same path the session sees, so the page can show where its own agent login lives.
+      home: CFG.paneSandbox
+        ? path.posix.join(CFG.paneSandboxMount, 'home')
+        : path.join(CFG.paneDir, req.broker.handle),
     });
   });
   // The arcade: three small games in the page, one leaderboard per game here. Every signed-in role may
@@ -3091,46 +3095,56 @@ function createApp() {
   const boardError = (res, out) => res.status(out.status).json({ error: out.error, detail: out.detail, card: out.card });
   app.get('/api/v1/boards', (req, res) => {
     if (!boards) return res.status(503).json({ error: 'unavailable' });
-    return res.json({ ok: true, columns: boards.columns, boards: boards.list() });
+    return res.json({
+      ok: true,
+      columns: boards.columns,
+      roles: boards.roles,
+      me: { handle: req.broker.handle, role: req.broker.role },
+      boards: boards.list(req.broker.role),
+    });
   });
   app.post('/api/v1/boards', jsonParser, (req, res) => {
     if (!boards) return res.status(503).json({ error: 'unavailable' });
-    if (!requireBrokerRole(req, res, 'tech')) return;
-    const out = boards.create(req.broker.handle, req.body || {});
+    if (!requireBrokerRole(req, res, 'viewer')) return;
+    const out = boards.create(req.broker.handle, req.broker.role, req.body || {});
     if (!out.ok) return boardError(res, out);
     return res.status(201).json(out);
   });
   app.get('/api/v1/boards/:id', (req, res) => {
-    const board = boards && boards.get(String(req.params.id));
+    const board = boards && boards.get(String(req.params.id), req.broker.role, req.broker.handle);
     if (!board) return res.status(404).json({ error: 'unknown_board' });
     return res.json({ ok: true, board });
   });
   app.post('/api/v1/boards/:id/cards', jsonParser, (req, res) => {
     if (!boards) return res.status(503).json({ error: 'unavailable' });
-    if (!requireBrokerRole(req, res, 'tech')) return;
-    const out = boards.putCard(req.broker.handle, String(req.params.id), req.body || {});
+    const out = boards.putCard(req.broker.handle, req.broker.role, String(req.params.id), req.body || {});
     if (!out.ok) return boardError(res, out);
     return res.json(out);
   });
   app.patch('/api/v1/boards/:id/cards/:card', jsonParser, (req, res) => {
     if (!boards) return res.status(503).json({ error: 'unavailable' });
-    if (!requireBrokerRole(req, res, 'tech')) return;
     const body = Object.assign({}, req.body && typeof req.body === 'object' ? req.body : {}, { card_id: String(req.params.card) });
-    const out = boards.putCard(req.broker.handle, String(req.params.id), body);
+    const out = boards.putCard(req.broker.handle, req.broker.role, String(req.params.id), body);
     if (!out.ok) return boardError(res, out);
     return res.json(out);
   });
   app.delete('/api/v1/boards/:id/cards/:card', (req, res) => {
     if (!boards) return res.status(503).json({ error: 'unavailable' });
-    if (!requireBrokerRole(req, res, 'tech')) return;
-    const out = boards.removeCard(req.broker.handle, String(req.params.id), String(req.params.card), req.query && req.query.rev);
+    const out = boards.removeCard(req.broker.handle, req.broker.role, String(req.params.id), String(req.params.card), req.query && req.query.rev);
+    if (!out.ok) return boardError(res, out);
+    return res.json(out);
+  });
+  // Who can see a board: its creator and leads move it between community and a named audience.
+  app.patch('/api/v1/boards/:id/visibility', jsonParser, (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const out = boards.setVisibility(req.broker.handle, req.broker.role, String(req.params.id), req.body || {});
     if (!out.ok) return boardError(res, out);
     return res.json(out);
   });
   // Who is on the board right now: one event stream per board, refetched on any change.
   app.get('/api/v1/boards/:id/stream', (req, res) => {
     const id = String(req.params.id);
-    if (!boards || !boards.get(id)) return res.status(404).json({ error: 'unknown_board' });
+    if (!boards || !boards.get(id, req.broker.role, req.broker.handle)) return res.status(404).json({ error: 'unknown_board' });
     res.status(200).set({
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache, no-transform',
@@ -3157,7 +3171,7 @@ function createApp() {
     if (!boards) return res.status(503).json({ error: 'unavailable' });
     if (!requireBrokerRole(req, res, 'tech')) return;
     const id = String(req.params.id);
-    const text = boards.planText(id, req.broker.handle);
+    const text = boards.planText(req.broker.handle, req.broker.role, id);
     if (!text) return res.status(404).json({ error: 'unknown_board' });
     const out = { ok: true, id, bytes: Buffer.byteLength(text), path: null, text };
     if (CFG.paneEnabled) {
@@ -3167,6 +3181,10 @@ function createApp() {
           id,
           text,
         );
+        // Where the agent will see it: the sandbox mounts the pane directory at a fixed path.
+        out.agent_path = CFG.paneSandbox
+          ? path.posix.join(CFG.paneSandboxMount, 'home', out.path)
+          : path.join(CFG.paneDir, req.broker.handle, out.path);
       } catch (err) {
         log('Board plan could not be written to the pane workspace', { error: err && err.message });
       }
@@ -3964,6 +3982,8 @@ function startServer() {
   boards = createBoards({
     file: CFG.boardsFile,
     log,
+    // The hub's own role list, so a department added to the policy becomes a board audience here.
+    roles: Object.keys(ROLE_RANK),
     onEvent: (boardId, event) => {
       const set = boardStreams.get(boardId);
       if (!set) return;

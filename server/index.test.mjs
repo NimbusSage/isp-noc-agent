@@ -2115,10 +2115,29 @@ test('a board is shared, the newer revision wins, and the plan lands in the pane
   assert.equal(stale.status, 409);
   assert.equal((await stale.json()).card.text, 'btest 480/480', 'a stale write gets the winner back');
 
-  // A viewer reads the board and cannot write to it.
+  // A community board is open to everyone signed in, viewer included.
   assert.equal((await api(s, 'GET', `/api/v1/boards/${board.id}`, { token: tokens.vic.token })).status, 200);
-  assert.equal((await api(s, 'POST', `/api/v1/boards/${board.id}/cards`, { token: tokens.vic.token, body: { text: 'no' } })).status, 403);
+  assert.equal((await api(s, 'POST', `/api/v1/boards/${board.id}/cards`, { token: tokens.vic.token, body: { text: 'a viewer note' } })).status, 200);
   assert.equal((await api(s, 'GET', '/api/v1/boards')).status, 401, 'no token, no board');
+
+  // A NOC board is invisible to a viewer: absent from the list, 404 on the board and its plan.
+  const noc = await asTech('POST', '/api/v1/boards', { title: 'NOC only', scope: 'restricted', audience: ['tech'] });
+  assert.equal(noc.status, 201);
+  const nocBoard = (await noc.json()).board;
+  assert.equal(nocBoard.scope, 'restricted');
+  const viewerList = await (await api(s, 'GET', '/api/v1/boards', { token: tokens.vic.token })).json();
+  assert.equal(viewerList.boards.some((entry) => entry.id === nocBoard.id), false);
+  assert.equal(viewerList.boards.some((entry) => entry.id === board.id), true);
+  assert.equal((await api(s, 'GET', `/api/v1/boards/${nocBoard.id}`, { token: tokens.vic.token })).status, 404);
+  assert.equal((await api(s, 'POST', `/api/v1/boards/${nocBoard.id}/handoff`, { token: tokens.vic.token })).status, 403, 'a viewer has no pane to hand a plan to');
+  assert.equal((await api(s, 'GET', `/api/v1/boards/${nocBoard.id}`, { token: tokens.tom.token })).status, 200);
+
+  // The creator may move it; a lead may always move it.
+  const authored = await api(s, 'PATCH', `/api/v1/boards/${nocBoard.id}/visibility`, { token: tokens.tom.token, body: { scope: 'restricted', audience: ['tech'] } });
+  assert.equal(authored.status, 200);
+  const opened = await api(s, 'PATCH', `/api/v1/boards/${nocBoard.id}/visibility`, { token: tokens.ada.token, body: { scope: 'community' } });
+  assert.equal(opened.status, 200);
+  assert.equal((await api(s, 'GET', `/api/v1/boards/${nocBoard.id}`, { token: tokens.vic.token })).status, 200);
 
   // With no pane on this hub the handoff still returns the plan, and says where it is not.
   const handoff = await asTech('POST', `/api/v1/boards/${board.id}/handoff`);

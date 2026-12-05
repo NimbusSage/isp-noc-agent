@@ -37,6 +37,32 @@ The server is a *switch*, not the identity of the repo: install it only to let t
 - Webhook API + N8N wiring: [docs/webhook-api.md](docs/webhook-api.md)
 - Turn it on/off: `scripts/install.sh` installs the units; `systemctl disable --now noc-agent` turns the switch off without touching Mode A. Full running details: [docs/operations.md](docs/operations.md).
 
+### The console
+
+With the server running and sign-in configured, the hub serves a console at `/ui/` for the people
+working the queue. It is part of Mode B: turn it on with `HUB_*` sign-in, `PANE_ENABLED=1` and the
+sandbox account, as [docs/central-hub.md](docs/central-hub.md) describes.
+
+| View | What it is |
+|---|---|
+| Overview, Inbox, Activity, Sites | the queue, a live event stream, and what is happening per site |
+| Security | ingress provenance for every ticket, and any suspected prompt injection |
+| Roster | who works here, their role, and recent activity (a lead maintains it) |
+| Board | shared whiteboards: one per incident, three columns, a revision per card |
+| Agent | a private terminal per tech, in its own mount namespace, with the tech's own agent login |
+| Arcade | three small canvas games and a per-handle leaderboard |
+
+Boards are either **community** (every signed-in person reads and writes) or **restricted** to the
+roles named in their audience; a board outside your audience is absent from the list and answers 404,
+not 403, so it does not even confirm it exists. **Hand to my agent** writes the board as a plan file
+into the caller's own pane workspace and pre-fills the prompt: the hub hands a file to one person's
+agent, and never shares a session, a context or a transcript between people.
+
+A pane runs as an unprivileged account inside its own mount namespace: the checkout is read-only,
+`.env` and the credential store are masked, every other pane's directory is masked, `/tmp` is
+private, and the only writable place is the tech's own workspace. Each tech signs in to their own
+agent account there, and it stays in that home.
+
 ## Skills — and building MORE agents on top
 
 The ability above comes from `.opencode/skills/*` ([docs/skills.md](docs/skills.md), [docs/mcp-server.md](docs/mcp-server.md)). Each skill is one domain: ticket triage, live path analysis, site creation, device reprogramming, credential-safe Google access, and so on.
