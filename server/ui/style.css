@@ -580,6 +580,43 @@ input:focus {
   .table th:nth-child(4), .table td:nth-child(4) { display: none; }
 }
 
+/* ---------------------------------------------------------------------- boards */
+.board-layout { display: grid; grid-template-columns: 272px minmax(0, 1fr); gap: 14px; align-items: start; }
+.board-side { display: flex; flex-direction: column; gap: 10px; position: sticky; top: 12px; }
+.board-items { display: flex; flex-direction: column; gap: 4px; max-height: 46vh; overflow: auto; }
+.board-item {
+  display: flex; flex-direction: column; gap: 2px; align-items: flex-start; text-align: left;
+  padding: 8px 10px; border-radius: var(--radius-sm); border: 1px solid transparent;
+  background: none; color: var(--text); cursor: pointer; font: inherit;
+}
+.board-item:hover { background: rgba(255,255,255,0.04); }
+.board-item.active { background: rgba(79,214,192,0.10); border-color: rgba(79,214,192,0.35); }
+.board-item-title { font-weight: 600; font-size: 13.5px; }
+.board-new { display: flex; flex-direction: column; gap: 6px; }
+.board-new input { width: 100%; }
+.board-handoff { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--line); padding-top: 10px; }
+.board-handoff p { margin: 0; }
+.board-main-head { align-items: baseline; }
+.board-columns { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; align-items: start; }
+.board-column { display: flex; flex-direction: column; gap: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px; }
+.board-column h3 { margin: 0; font-size: 12.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+.board-cards { display: flex; flex-direction: column; gap: 8px; min-height: 24px; }
+.board-none { margin: 0; }
+.board-card { background: rgba(255,255,255,0.03); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 9px 10px; display: flex; flex-direction: column; gap: 6px; }
+.board-card.editing { border-color: rgba(79,214,192,0.4); }
+.board-card-text { margin: 0; font-size: 13.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.board-card-meta { display: flex; justify-content: space-between; }
+.board-card-actions { display: flex; gap: 6px; }
+.board-input { width: 100%; font: inherit; font-size: 13px; resize: vertical; }
+.board-add { display: flex; gap: 6px; align-items: flex-end; }
+.board-add .board-input { flex: 1; }
+
+@media (max-width: 1180px) {
+  .board-layout { grid-template-columns: minmax(0, 1fr); }
+  .board-side { position: static; }
+  .board-columns { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+}
+
 /* ---------------------------------------------------------------------- arcade */
 .arcade-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
 .game-card { display: flex; flex-direction: column; gap: 10px; }

@@ -43,6 +43,7 @@ const VIEWS = [
   { id: 'sites', label: 'Sites', icon: 'pin', title: 'Sites', sub: 'Site history, straight from the decision log.' },
   { id: 'security', label: 'Security', icon: 'shield', min: 'tech', title: 'Suspected injections', sub: 'Tickets whose text tried to instruct the agent, with who delivered them.' },
   { id: 'agent', label: 'Agent', icon: 'terminal', min: 'tech', title: 'Your agent', sub: 'A private terminal on the hub: your workspace, your session, your context.' },
+  { id: 'board', label: 'Board', icon: 'board', title: 'Board', sub: 'A shared whiteboard for one incident: what we learned, what we suspect, what we do next.' },
   { id: 'arcade', label: 'Arcade', icon: 'game', title: 'Arcade', sub: 'Three small games for between tickets. Scores are yours, nothing here is operational.' },
   { id: 'roster', label: 'Roster', icon: 'people', min: 'lead', title: 'Roster and tokens', sub: 'Who signs in as what, and the tokens their agents use.' },
 ];
@@ -69,6 +70,7 @@ const state = {
   securityQuery: '',
   securitySelected: null,
   arcade: null,
+  board: { list: [], board: null, id: null, stream: null, editing: null, pending: false },
   pane: { term: null, fit: null, ws: null, observer: null, info: null, opening: false, ended: false, everReady: false },
 };
 
@@ -107,6 +109,7 @@ const ICONS = {
   shield: 'M12 3.5l7 2.6v5.4c0 4.3-2.9 7.4-7 8.9-4.1-1.5-7-4.6-7-8.9V6.1zM9 12l2.2 2.2L15.5 10',
   terminal: 'M4 5h16v14H4zM7.5 10l2.5 2-2.5 2M12.5 14h4',
   game: 'M8 6h8a5 5 0 0 1 4.6 7l-1 2.4a2.4 2.4 0 0 1-4 .6L14 14h-4l-1.6 2a2.4 2.4 0 0 1-4-.6L3.4 13A5 5 0 0 1 8 6zM8.5 10v2M7.5 11h2M15 10.5h.01M16.5 12h.01',
+  board: 'M4 5h16v14H4zM4 9.5h16M9.5 9.5V19',
 };
 
 function icon(name) {
@@ -276,6 +279,8 @@ function setView(id, arg) {
   if (view.id === 'sites') renderSites(arg);
   if (view.id === 'security') renderSecurity(arg);
   if (view.id === 'agent') renderAgent();
+  if (view.id === 'board') renderBoard(arg);
+  else if (state.board.stream && state.view !== 'board') boardClose();
   if (view.id === 'arcade') renderArcade();
   if (view.id === 'roster') loadRoster();
 }
@@ -327,6 +332,7 @@ function signOut(message) {
   stopStream();
   paneTeardown();
   if (window.Arcade) Arcade.stop();
+  boardClose();
   state.token = '';
   state.who = null;
   try { sessionStorage.removeItem(TOKEN_KEY); } catch (_) { /* private mode */ }
@@ -1362,6 +1368,251 @@ function paneTeardown() {
 }
 
 // ---------------------------------------------------------------------------
+// Boards: shared cards for one incident, and a plan you can hand to your agent
+// ---------------------------------------------------------------------------
+
+function boardCanWrite() {
+  return !!state.who && (state.who.role === 'tech' || state.who.role === 'lead');
+}
+
+function boardClose() {
+  const stream = state.board.stream;
+  state.board.stream = null;
+  if (stream) {
+    try { stream.close(); } catch (_) { /* already closed */ }
+  }
+}
+
+async function renderBoard(boardId) {
+  if (boardId) state.board.id = String(boardId);
+  show($('board-new'), boardCanWrite());
+  try {
+    const data = await api('/api/v1/boards');
+    state.board.list = data.boards || [];
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    state.board.list = [];
+  }
+  if (!state.board.id && state.board.list.length) state.board.id = state.board.list[0].id;
+  if (state.board.id) await boardLoad();
+  paintBoardList();
+  paintBoard();
+  if (state.board.id) boardStream();
+}
+
+async function boardLoad() {
+  try {
+    const data = await api('/api/v1/boards/' + encodeURIComponent(state.board.id));
+    state.board.board = data.board || null;
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    if (err.message === 'not_found' || err.message === 'unknown_board') {
+      state.board.board = null;
+      state.board.id = null;
+    }
+  }
+}
+
+/** One event stream per board: anyone's change refetches the board, so two people see one truth. */
+function boardStream() {
+  boardClose();
+  if (!state.board.id || typeof EventSource === 'undefined') return;
+  const stream = new EventSource('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/stream');
+  state.board.stream = stream;
+  stream.addEventListener('board', async () => {
+    if (state.board.editing) { state.board.pending = true; return; }
+    await boardLoad();
+    paintBoardList();
+    paintBoard();
+  });
+  stream.addEventListener('error', () => { /* the browser reconnects on its own */ });
+}
+
+async function boardSelect(id) {
+  if (state.board.id === id) return;
+  state.board.id = id;
+  state.board.editing = null;
+  state.board.pending = false;
+  boardClose();
+  await boardLoad();
+  paintBoardList();
+  paintBoard();
+  boardStream();
+}
+
+function paintBoardList() {
+  const list = $('board-list');
+  if (!list) return;
+  clear(list);
+  show($('board-count'), false);
+  const count = $('board-count');
+  if (count) { count.textContent = state.board.list.length ? state.board.list.length + ' board' + (state.board.list.length === 1 ? '' : 's') : ''; show(count, state.board.list.length > 0); }
+  for (const item of state.board.list) {
+    list.append(el('button', {
+      type: 'button',
+      class: 'board-item' + (item.id === state.board.id ? ' active' : ''),
+      onclick: () => boardSelect(item.id),
+    }, el('span', { class: 'board-item-title', text: item.title }),
+      el('span', { class: 'muted small', text: (item.site ? item.site + ' · ' : '') + item.cards + (item.cards === 1 ? ' card' : ' cards') + ' · ' + timeAgo(item.updated_at) })));
+  }
+  show($('board-handoff-box'), !!state.board.board);
+}
+
+function paintBoard() {
+  const board = state.board.board;
+  const columns = $('board-columns');
+  if (!columns) return;
+  clear(columns);
+  show($('board-empty'), !state.board.list.length && !board);
+  if (!board) {
+    $('board-name').textContent = 'No board yet';
+    $('board-meta').textContent = 'Pick a board, or make one for the ticket you are working.';
+    return;
+  }
+  $('board-name').textContent = board.title;
+  $('board-meta').textContent = (board.site ? board.site + ' · ' : '') + 'started by ' + board.created_by + ' · edited ' + timeAgo(board.updated_at) + ' ago';
+  show($('board-handoff-box'), true);
+
+  for (const column of board.columns) {
+    const cards = board.cards.filter((card) => card.column === column.id);
+    const list = el('div', { class: 'board-cards' },
+      cards.length ? cards.map((card) => boardCard(card)) : el('p', { class: 'muted small board-none', text: 'Nothing here yet.' }));
+    const box = el('div', { class: 'board-column' },
+      el('div', { class: 'card-head' }, el('h3', null, column.name), el('span', { class: 'muted small', text: String(cards.length) })),
+      list);
+    if (boardCanWrite()) {
+      const input = el('textarea', { class: 'board-input', rows: '2', maxlength: '2000', placeholder: 'Add to "' + column.name.toLowerCase() + '"' });
+      const add = async () => {
+        const text = input.value.trim();
+        if (!text) return;
+        input.value = '';
+        await boardAddCard(column.id, text);
+      };
+      input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); add(); }
+      });
+      box.append(el('div', { class: 'board-add' }, input, el('button', { type: 'button', class: 'button small', onclick: add }, 'Add')));
+    }
+    columns.append(box);
+  }
+}
+
+function boardCard(card) {
+  const editing = state.board.editing === card.id;
+  if (editing) {
+    const text = el('textarea', { class: 'board-input', rows: '3', maxlength: '2000' });
+    text.value = card.text;
+    const save = async () => {
+      const value = text.value.trim();
+      state.board.editing = null;
+      if (!value || value === card.text) return boardRefresh();
+      await boardPatch(card, { text: value });
+    };
+    const cancel = () => { state.board.editing = null; boardRefresh(); };
+    text.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); save(); }
+      if (event.key === 'Escape') { event.preventDefault(); cancel(); }
+    });
+    setTimeout(() => text.focus(), 0);
+    return el('div', { class: 'board-card editing' }, text,
+      el('div', { class: 'board-card-actions' },
+        el('button', { type: 'button', class: 'button small', onclick: save }, 'Save'),
+        el('button', { type: 'button', class: 'button small ghost', onclick: cancel }, 'Cancel')));
+  }
+  const node = el('div', { class: 'board-card' },
+    el('p', { class: 'board-card-text', text: card.text }),
+    el('div', { class: 'board-card-meta' },
+      el('span', { class: 'muted small', text: card.author + ' · ' + timeAgo(card.updated_at) + ' ago' + (card.updated_by !== card.author ? ' · edited by ' + card.updated_by : '') })));
+  if (boardCanWrite()) {
+    node.append(el('div', { class: 'board-card-actions' },
+      el('button', { type: 'button', class: 'button small ghost', onclick: () => { state.board.editing = card.id; paintBoard(); } }, 'Edit'),
+      el('button', { type: 'button', class: 'button small ghost', onclick: () => boardDelete(card) }, 'Remove')));
+  }
+  return node;
+}
+
+async function boardRefresh() {
+  // The sidebar shows card counts and edit times, so a change has to refresh it too.
+  try {
+    const data = await api('/api/v1/boards');
+    state.board.list = data.boards || [];
+  } catch (_) { /* keep the last list */ }
+  await boardLoad();
+  paintBoardList();
+  paintBoard();
+  if (state.board.pending) {
+    state.board.pending = false;
+    await boardLoad();
+    paintBoard();
+  }
+}
+
+async function boardAddCard(column, text) {
+  try {
+    await api('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/cards', { method: 'POST', body: { column, text } });
+    await boardRefresh();
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    toast('Card not saved: ' + err.message);
+    await boardRefresh();
+  }
+}
+
+async function boardPatch(card, body) {
+  try {
+    await api('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/cards/' + encodeURIComponent(card.id), {
+      method: 'PATCH',
+      body: Object.assign({ rev: card.rev + 1 }, body),
+    });
+    await boardRefresh();
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    if (err.message === 'stale' || err.message === 'claimed') {
+      toast('Someone edited that card first; showing their version');
+    } else {
+      toast('Not saved: ' + err.message);
+    }
+    await boardRefresh();
+  }
+}
+
+async function boardDelete(card) {
+  try {
+    await api('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/cards/' + encodeURIComponent(card.id) + '?rev=' + (card.rev + 1), { method: 'DELETE' });
+    await boardRefresh();
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    toast('Not removed: ' + err.message);
+    await boardRefresh();
+  }
+}
+
+/** The plan file goes into this person's own pane workspace; the agent reads it from there. */
+async function boardHandoff(copyOnly) {
+  if (!state.board.id) return;
+  const note = $('board-handoff-note');
+  try {
+    const plan = await api('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/handoff', { method: 'POST' });
+    const text = plan.text || '';
+    if (!copyOnly && plan.path) {
+      if (note) note.textContent = 'Written to ' + plan.path + ' in your agent workspace. Open Agent and ask it to read that file.';
+      toast('Plan written to ' + plan.path);
+      return;
+    }
+    try { await navigator.clipboard.writeText(text); } catch (_) { /* clipboard may be blocked */ }
+    if (note) {
+      note.textContent = plan.path
+        ? 'Also copied. Your agent can read ' + plan.path + '.'
+        : 'Plan copied. Paste it into your agent, or ask a lead to turn on the agent pane.';
+    }
+    toast('Plan copied');
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    if (note) note.textContent = 'Could not build the plan: ' + err.message;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Arcade: three canvas games in the page, one leaderboard per game on the hub
 // ---------------------------------------------------------------------------
 
@@ -1517,6 +1768,24 @@ document.addEventListener('DOMContentLoaded', () => {
   show($('signin-token'), false);
   $('signin-button').addEventListener('click', signInWithToken);
   $('token').addEventListener('keydown', (event) => { if (event.key === 'Enter') signInWithToken(); });
+  $('board-new').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const title = $('board-title').value.trim();
+    if (!title) return;
+    try {
+      const made = await api('/api/v1/boards', { method: 'POST', body: { title, site: $('board-site').value.trim() } });
+      $('board-title').value = '';
+      $('board-site').value = '';
+      state.board.list.unshift(made.board);
+      await boardSelect(made.board.id);
+      toast('Board created');
+    } catch (err) {
+      if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+      toast('Board not created: ' + err.message);
+    }
+  });
+  $('board-handoff').addEventListener('click', () => boardHandoff(false));
+  $('board-copy').addEventListener('click', () => boardHandoff(true));
   $('refresh').addEventListener('click', refreshCurrent);
   $('signout').addEventListener('click', () => {
     if (state.mode === 'session') {
