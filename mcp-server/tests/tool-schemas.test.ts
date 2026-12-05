@@ -46,9 +46,10 @@ describe('P0 regression: every registered tool has an input schema', () => {
     expect(names).toEqual(noc.getToolDefinitions().map((t) => t.name));
     expect(names).toContain('routeros-write');
     expect(names).toContain('routeros-temp-access');
+    expect(names).toContain('temp-ospf-remove');
     expect(names).toContain('snmp-config');
     expect(names).toContain('librenms-add-device');
-    expect(names).toHaveLength(21);
+    expect(names).toHaveLength(22);
   });
 
   it('registerTools fails fast, naming the tool, when a schema is missing', () => {
@@ -73,9 +74,10 @@ describe('P0 regression: every registered tool has an input schema', () => {
       const listed = await client.listTools();
       expect(listed.tools.map((t) => t.name)).toContain('routeros-write');
       expect(listed.tools.map((t) => t.name)).toContain('routeros-temp-access');
+      expect(listed.tools.map((t) => t.name)).toContain('temp-ospf-remove');
       expect(listed.tools.map((t) => t.name)).toContain('snmp-config');
       expect(listed.tools.map((t) => t.name)).toContain('librenms-add-device');
-      expect(listed.tools).toHaveLength(21);
+      expect(listed.tools).toHaveLength(22);
 
       // Dry-run plan works through the transport (no gates, no network).
       const ok = await client.callTool({

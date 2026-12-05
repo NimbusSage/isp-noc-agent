@@ -33,9 +33,9 @@ import {
   type SnmpSettings,
 } from './writes/snmp-config.js';
 import { RouterOsTempAccessSchema, planRouterOsTempAccess, executeRouterOsTempAccess, checkTempAccessGates, type RouterOsTempAccess } from './writes/routeros-temp-access.js';
-import { planTempOspf } from './temp-site/ospf.js';
+import { planTempOspf, planTempOspfRemove, TempOspfRemoveInputSchema } from './temp-site/ospf.js';
 import { planTempRadio, checkExecuteGates, checkTransportGates, opToEdits, resolveStationPsk, redactCfgValues, readbackCommand } from './temp-site/radio.js';
-import { TempOspfApplySchema, applyOspfAdjacency, rollbackOspfAdjacency, checkRouterGates, TempMtFlipSchema, applyMtFlip, rollbackMtFlip, checkMtGates, TempApWdsSchema, applyApWds, TempMtBounceSchema, applyMtBounce, TempMtAliasSchema, applyMtAlias, removeMtAlias } from './temp-site/mikrotik.js';
+import { TempOspfApplySchema, applyOspfAdjacency, rollbackOspfAdjacency, removeOspfByAddress, checkRouterGates, TempMtFlipSchema, applyMtFlip, rollbackMtFlip, checkMtGates, TempApWdsSchema, applyApWds, TempMtBounceSchema, applyMtBounce, TempMtAliasSchema, applyMtAlias, removeMtAlias } from './temp-site/mikrotik.js';
 import { MikroTikClient } from './devices/mikrotik.js';
 import { Ssh2Runner, applyCfgEdits, restoreSnapshot } from './temp-site/airos-ssh.js';
 import { parseToolArgs, runDiagnosticsShape, runExactDeviceDiagnosticsShape, toolSchemas } from './tool-schemas.js';
@@ -300,6 +300,23 @@ export class NocMcpServer {
             routerOsVersion: { type: 'string', description: 'ros6 or ros7' },
           },
           required: ['incidentId', 'host', 'deviceId'],
+        },
+      },
+      {
+        name: 'temp-ospf-remove',
+        description: 'GATED RouterOS undo for OPERATOR-BUILT temp objects whose comments are not the TEMP-<incident> tag: removes exactly ONE /ip address entry matching the exact /30 and ONE ospf interface-template whose networks= equals the /30, each count==1 with a captured row .id, never by comment or a CIDR where-filter. ros7 only. Same gates as apply (TEMP_SITE_WRITE_ENABLED, transport verified, allowed hosts, exact-device binding, execute:true). execute:false returns the dry-run plan.',
+        inputSchema: {
+          type: 'object' as const,
+          properties: {
+            incidentId: { type: 'string', description: 'Undo/change ID for the audit trail (not used for matching; the object comment may be free-form)' },
+            host: { type: 'string', description: 'Target router management IP (must be allowlisted)' },
+            deviceId: { type: 'string', description: 'Stable inventory device ID (must match exactly one credential binding)' },
+            address: { type: 'string', description: 'Exact temp host address with prefix, e.g. 10.0.28.113/30' },
+            network: { type: 'string', description: 'Aligned /30 network, e.g. 10.0.28.112/30' },
+            routerOsVersion: { type: 'string', description: 'Must be ros7 (default); ros6 undo is not verified and is refused' },
+            execute: { type: 'boolean', description: 'Must be true; otherwise returns the dry-run plan' },
+          },
+          required: ['incidentId', 'host', 'deviceId', 'address', 'network', 'execute'],
         },
       },
       {
@@ -819,6 +836,8 @@ export class NocMcpServer {
           return await this.tempOspfApply(args);
         case 'temp-ospf-rollback':
           return await this.tempOspfRollback(args);
+        case 'temp-ospf-remove':
+          return await this.tempOspfRemove(args);
         case 'temp-mt-flip':
           return await this.tempMtFlip(args);
         case 'temp-mt-rollback':
@@ -1510,6 +1529,49 @@ export class NocMcpServer {
     } catch (e) {
       try { await client.disconnect(); } catch { /* noop */ }
       return { content: [{ type: 'text', text: `Rollback failed (${this.errText(e, credential)}). Inspect router state manually.` }], isError: true };
+    }
+  }
+
+  private async tempOspfRemove(args: Record<string, unknown>): Promise<{
+    content: Array<{ type: 'text'; text: string }>;
+    isError?: boolean;
+  }> {
+    const device = String((args as Record<string, unknown>).host ?? 'unknown');
+    const baseAudit = { timestamp: new Date().toISOString(), device, command: 'temp-ospf-remove', category: 'execution', redactions: 0, durationMs: 0 };
+    if ((args as Record<string, unknown>).execute !== true) {
+      const plan = planTempOspfRemove(args);
+      this.auditWith(args, { ...baseAudit, outcome: 'blocked', metadata: { reason: 'execute flag not set' } });
+      return { content: [{ type: 'text', text: JSON.stringify({ ...plan, note: 'execute was not true: plan only.' }, null, 2) }], isError: !plan.valid };
+    }
+    const parsed = TempOspfRemoveInputSchema.safeParse(args);
+    if (!parsed.success) {
+      return { content: [{ type: 'text', text: `Validation error: ${parsed.error.issues.map(i => i.message).join(', ')}` }], isError: true };
+    }
+    const gates = checkRouterGates(parsed.data.host);
+    if (!gates.ok) {
+      this.auditWith(args, { ...baseAudit, outcome: 'blocked', metadata: { reason: gates.error } });
+      return { content: [{ type: 'text', text: `Blocked: ${gates.error}` }], isError: true };
+    }
+    const resolver = new CredentialResolver(await this.getStoreData());
+    const credential = resolver.resolveExactDevice('mikrotik-ssh', parsed.data.deviceId, parsed.data.host);
+    if (!credential) {
+      this.auditWith(args, { ...baseAudit, outcome: 'blocked', metadata: { reason: 'no unique exact-device router binding' } });
+      return { content: [{ type: 'text', text: 'Blocked: no unique exact-device mikrotik-ssh credential is bound to this ID+host.' }], isError: true };
+    }
+    const startedAt = Date.now();
+    const hostPolicy = this.hostBlocked(args, parsed.data.host, 'temp-ospf-remove');
+    if (hostPolicy) return hostPolicy;
+    const client = createDeviceClient(parsed.data.host, credential, 'mikrotik-ssh', this.config.limits.commandTimeoutMs) as MikroTikClient;
+    try {
+      await client.connect();
+      const result = await removeOspfByAddress((cmd) => client.runRaw(cmd), parsed.data);
+      await client.disconnect().catch(() => { /* best effort */ });
+      this.auditWith(args, { ...baseAudit, outcome: result.applied ? 'success' : 'error', durationMs: Date.now() - startedAt, metadata: { incidentId: parsed.data.incidentId, address: parsed.data.address, network: parsed.data.network, removedAddressId: result.removedAddressId, removedTemplateId: result.removedTemplateId } });
+      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+    } catch (e) {
+      try { await client.disconnect(); } catch { /* noop */ }
+      this.auditWith(args, { ...baseAudit, outcome: 'error', durationMs: Date.now() - startedAt, metadata: { reason: this.errText(e, credential) } });
+      return { content: [{ type: 'text', text: `temp-ospf-remove failed (${this.errText(e, credential)}). No removal was applied unless the verify readback said otherwise; inspect router state before any retry.` }], isError: true };
     }
   }
 

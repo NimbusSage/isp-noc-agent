@@ -26,7 +26,7 @@ Never undo into an island. Before touching any temp object:
 
 From the incident record (`logs/temp-connect-<site>-<date>.md`) plus live state, list every temp object. A complete plan names, per incident:
 
-- **Routers:** each router host + deviceId + RouterOS version + temp interface + temp /30 + the ACTUAL comment string on its temp objects. The incident tag (`TEMP-<INCIDENT>-REMOVE-WHEN-REPAIRED`) is the convention, not a guarantee — operator-created objects may carry a different comment (in the worked example the backhaul-side objects used `temp papa-legacy via quebec24o`), and tag-filtered removal silently misses those. Read the live comment per router during planning; removal targets the recorded string, never an assumed tag.
+- **Routers:** each router host + deviceId + RouterOS version + temp interface + temp /30 + the ACTUAL comment string on its temp objects. The incident tag (`TEMP-<INCIDENT>-REMOVE-WHEN-REPAIRED`) is the convention, not a guarantee — operator-created objects may carry a different comment (in the worked example the backhaul-side objects used `temp papa-legacy via quebec24o`), and tag-filtered removal silently misses those. Read the live comment per router during planning; removal targets the recorded string, never an assumed tag. **Picker:** the live comment decides the tool — `temp-ospf-rollback` for objects carrying the incident tag, `temp-ospf-remove` for operator-built objects with a free-form comment (matched by the exact `/30`, never by comment).
 - **MikroTik radios:** each flipped radio host + deviceId + iface + the saved `previous` five fields (mode, ssid, frequency, wireless-protocol, rate-set). Sources in order: the flip result's `previous` in the incident record, MCP audit `temp-mt-flip` metadata, then live reconstruction with operator confirm for any gap. Never invent a previous value.
 - **MikroTik AP WDS:** any AP whose `wds-mode` was changed (audit `temp-ap-wds` metadata `previous`; default plant value is `disabled`).
 - **airOS radios:** each changed radio host + deviceId + op type (set-mode / set-frequency). Snapshot lives at `/tmp/noc-temp-site-snapshots/<sha256(incidentId:host)[0:24]>.cfg` on the MCP server host — check it exists BEFORE promising snapshot restore. `/tmp` is volatile across server restarts; a missing snapshot is expected, not an error.
@@ -37,11 +37,14 @@ Present the plan to the operator in one message and proceed only on explicit con
 
 ## Step 2: Remove temp OSPF from every router
 
-Per router, in any order (adjacency loss is intended — primary was verified in Step 0):
+Per router, in any order (adjacency loss is intended — primary was verified in Step 0). Use the tool the live comment picked in Step 1:
 
 ```
 temp-ospf-rollback { incidentId, host, deviceId, routerOsVersion }
+temp-ospf-remove  { incidentId, host, deviceId, address, network, routerOsVersion, execute:true }
 ```
+
+`temp-ospf-remove` is for operator-built objects whose comment is free-form: it removes exactly ONE `/ip address` matching the full `/30` and ONE interface-template whose `networks=` equals the `/30`, each count==1 with a captured row `.id`, never by comment, CIDR range or row number, and it refuses a template without the temp cost (`1000`/`10000`). It is ros7-only; ros6 undo stays operator-led. Report `removedAddressId`/`removedTemplateId`, and treat `applied:false` (verify readback still shows the entry) as uncertain — inspect manually, do not retry blindly.
 
 Verify per router: `/ip address print where comment="<tag>"` and the OSPF template/interface print show nothing tagged; the temp OSPF neighbor is gone; the primary neighbor(s) remain Full. If `rolledBack:false`, inspect manually — do not continue to radio restore while temp L3 objects are half-removed; a radio restored early while temp OSPF still points at it blackholes nothing (primary carries traffic) but leaves a confusing half-state.
 
@@ -100,8 +103,8 @@ node scripts/temp_ospf_sheet.mjs release --subnet <network/30> --incident-id <id
 Incident `INC-EX-01`, sheet `10.0.70.124/30` rows `<row-a>`/`<row-b>`, tag `TEMP-INC-EX-01-REMOVE-WHEN-REPAIRED`.
 
 1. Primary check: Papa native path repaired (operator confirms; temp adjacency no longer sole path).
-2. `temp-ospf-rollback { INC-EX-01, 10.0.71.1, papa pppoe, ros7 }` — removes `.125/30` on ether4 + template.
-3. `temp-ospf-rollback { INC-EX-01, 10.0.72.1, quebec switch, ros7 }` — removes `.126/30` on vlan100bridge + template (binding for `quebec switch` provisioned; objects carried the non-standard comment `temp papa-legacy via quebec24o`, recorded live during planning).
+2. `temp-ospf-rollback { INC-EX-01, 10.0.71.1, papa pppoe, ros7 }` — removes `.125/30` on ether4 + template (tagged objects).
+3. `temp-ospf-remove { INC-EX-01, 10.0.72.1, quebec switch, address:"10.0.72.126/30", network:"10.0.72.124/30", ros7, execute:true }` — objects carried the non-standard comment `temp papa-legacy via quebec24o`, recorded live during planning, so the tag rollback would silently miss them; the exact-`/30` remover takes `.126/30` on vlan100bridge + its template (binding for `quebec switch` provisioned).
 4. `temp-mt-rollback { INC-EX-01, 10.0.72.2, quebec24o, mode:"ap-bridge", ssid:"quebec24o", frequency:"2467", protocol:"nstreme", rateset:"<from incident record>" }` — verify AP broadcasting `quebec24o`, clients recover. (`papa24o` was never changed — verify-only, no write. Its `wds-mode` was already restored to `disabled` during testing — verify-only.)
 5. Radio TEMP addresses: already removed during testing — verify-only.
 6. `release --subnet 10.0.70.124/30 --incident-id INC-EX-01 --confirm-write true`.

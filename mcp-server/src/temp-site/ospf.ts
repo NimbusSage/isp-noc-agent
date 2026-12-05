@@ -1,5 +1,5 @@
 import { z } from 'zod/v3';
-import { HostArgSchema, IDENT_RE, IdentSchema, IncidentIdSchema, INCIDENT_ID_RE, Slash30Schema } from '../security/validators.js';
+import { DeviceIdSchema, HostArgSchema, IDENT_RE, IdentSchema, IncidentIdSchema, INCIDENT_ID_RE, Slash30Schema } from '../security/validators.js';
 
 export const TempOspfInputSchema = z.object({
   incidentId: IncidentIdSchema,
@@ -107,6 +107,71 @@ export function buildTempOspfCommands(input: TempOspfInput): { apply: string[]; 
       : `/routing ospf interface remove [find ${comment}]`,
   ];
   return { apply, rollback, tag };
+}
+
+/* Undo tailored to OPERATOR-BUILT temp links (temp-site-connection-undo):
+ * objects may carry a free-form comment (e.g. `temp <peer> via 24o`) instead
+ * of the TEMP-<incident>-REMOVE-WHEN-REPAIRED tag, so the tag-based
+ * rollback tool cannot see them. This undo removes ONE temp /30 by its exact
+ * address (and the matching interface-template/network), requiring a
+ * count==1 match and a row `.id` before any removal — it never matches on
+ * comment text and never removes by an unverified where-filter. ros6 only:
+ * interface-template rows have no `networks=` property and no verified
+ * removal recipe exists there; the undo refuses rather than improvise. */
+export const TempOspfRemoveInputSchema = z.object({
+  incidentId: IncidentIdSchema,
+  host: HostArgSchema,
+  deviceId: DeviceIdSchema,
+  // The temp /30 host address exactly as it appears in /ip address print
+  // (with its /30 prefix), e.g. 10.0.28.113/30.
+  address: Slash30Schema,
+  network: Slash30Schema,
+  // Unused on ros7 (networks= disambiguates); reserved for future ros6 undo.
+  interfaze: IdentSchema.optional(),
+  routerOsVersion: z.literal('ros7').default('ros7'),
+  execute: z.boolean().default(false),
+});
+export type TempOspfRemoveInput = z.infer<typeof TempOspfRemoveInputSchema>;
+
+export function validateTempOspfRemove(input: unknown): { ok: true; data: TempOspfRemoveInput } | { ok: false; error: string } {
+  const parsed = TempOspfRemoveInputSchema.safeParse(input);
+  if (!parsed.success) return { ok: false, error: parsed.error.issues.map((i) => i.message).join(', ') };
+  const v = parsed.data;
+  if (!octetCheck(v.address) || !octetCheck(v.network)) return { ok: false, error: 'Invalid IPv4 octets' };
+  const addrInt = ipToInt(v.address);
+  const netInt = ipToInt(v.network);
+  if ((netInt & 3) !== 0) return { ok: false, error: 'Network is not the aligned /30 network address' };
+  if ((addrInt & ~3) !== (netInt & ~3)) return { ok: false, error: 'Address is not a host within the given /30 network' };
+  if ((addrInt & 3) === 0 || (addrInt & 3) === 3) return { ok: false, error: 'Address is the network or broadcast of the /30; use a usable host' };
+  const first = Number(v.network.split('.')[0]);
+  if (first !== 10 && !v.network.startsWith('172.') && !v.network.startsWith('192.168.')) {
+    return { ok: false, error: 'Temporary OSPF /30 must be in RFC1918 private space' };
+  }
+  if (!INCIDENT_ID_RE.test(v.incidentId)) {
+    return { ok: false, error: 'Incident ID must use only letters, digits and _ . - (3-64 characters)' };
+  }
+  return { ok: true, data: parsed.data };
+}
+
+export function planTempOspfRemove(input: unknown): {
+  valid: boolean;
+  error?: string;
+  plan?: string[];
+} {
+  const check = validateTempOspfRemove(input);
+  if (!check.ok) return { valid: false, error: check.error };
+  return {
+    valid: true,
+    plan: [
+      'Snapshot: /ip address print detail (full table)',
+      `Match: exactly ONE address entry whose address= equals ${check.data.address}; refuse if 0 or >1`,
+      'Snapshot: /routing ospf interface-template print detail (full table)',
+      `Match: exactly ONE interface-template whose networks= equals ${check.data.network} (plus a temp cost 1000/10000); refuse if 0 or >1`,
+      `Remove both entries by exact-property find: address="${check.data.address}" (matching the single gated row) and networks="${check.data.network}" with a temp cost 1000/10000`,
+      'Verify: re-read both tables; the address and the template must be gone',
+      'Primary path must already be verified Full before running this undo (temp-site-connection-undo Step 0)',
+    ],
+  };
 }
 
 export function planTempOspf(input: unknown): {

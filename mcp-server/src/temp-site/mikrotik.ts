@@ -119,6 +119,133 @@ export async function rollbackOspfAdjacency(run: RouterRun, tag: string, routerO
   return { applied: false, rolledBack: gone, tag, detail: gone ? 'Temporary objects removed' : 'Removal uncertain; inspect manually' };
 }
 
+/* Undo by exact /30 for operator-built temp links (comments are free-form,
+ * not the TEMP-...-REMOVE-WHEN-REPAIRED tag). Matches are count==1 on the
+ * exact address / networks= string (full property values, boundary-safe);
+ * removal then targets the same discriminator with `remove [find where …]`.
+ * Row numbers from `print` shift between reads, and ROS7 over SSH does not
+ * print out internal row ids, so exact-property find is the deterministic
+ * removal primitive once the single-match gate has passed — it matches the
+ * identical set of entries the gate matched. Never by comment, never by a
+ * CIDR/range where-filter (verified live: those do not match). Fails closed
+ * on any ambiguity. */
+export interface OspfRemoveResult {
+  applied: boolean;
+  removedAddressId: string | null;
+  removedTemplateId: string | null;
+  detail: string;
+  auditNote: string;
+}
+
+interface DetailEntry {
+  id: string | null;
+  text: string;
+}
+
+/* Handles both entry-per-line (prop=value rows) and dotted multi-line
+ * wrapped rows.*/
+/** Split a ROS `print detail` output into one entry text per row, keyed on
+ * the leading line index (each entry starts `N D ...` or similar). */
+function splitDetailEntries(print: string): DetailEntry[] {
+  const lines = print.replace(/\r/g, '').split('\n');
+  const entries: DetailEntry[] = [];
+  let current: string[] = [];
+  const flush = () => {
+    if (current.length) {
+      const text = current.join(' ');
+      entries.push({ id: text.match(/\.id=(\*\S+)/)?.[1] ?? null, text });
+      current = [];
+    }
+  };
+  // Entry rows start with a line-number column; comment/caption rows start
+  // with spaces or ';;;'. Detail prints put every property on one row.
+  for (const line of lines) {
+    if (/^\s*\d+\s/.test(line)) {
+      flush();
+      current.push(line.replace(/^\s*\d+\s/, ''));
+    } else if (line.startsWith(';;; ')) {
+      // comment preview line belongs to the NEXT entry
+      current.push(line + ' ');
+    } else if (line.trim()) {
+      current.push(line.trim() + ' ');  // wrapped continuation (safe: joined text only)
+    }
+  }
+  flush();
+  return entries;
+}
+
+function matchEntry(entries: DetailEntry[], want: string): { id: string | null; text: string } | { count: number } {
+  const hits = entries.filter((e) => e.text.includes(want));
+  if (hits.length !== 1) return { count: hits.length };
+  return { id: hits[0].id, text: hits[0].text };
+}
+
+export async function removeOspfByAddress(run: RouterRun, input: {
+  incidentId: string;
+  host: string;
+  address: string;
+  network: string;
+  routerOsVersion?: string;
+}): Promise<OspfRemoveResult> {
+  if ((input.routerOsVersion ?? 'ros7') !== 'ros7') {
+    throw new Error('temp-ospf-remove is ros7-only: no verified undo exists for ros6; removal there stays operator-led (no plan emitted, nothing touched)');
+  }
+  // RFC1918 /30 shape and range are enforced by the validator gate in ospf.ts;
+  // here we only undo what matched the print exactly.
+  // --- Address entry: exact literal match on the full property value ---
+  const addrPrint = await run('/ip address print detail');
+  const addrEntries = splitDetailEntries(addrPrint);
+  const addrHit = matchEntry(addrEntries, `address=${input.address} `);
+  if ('count' in addrHit) {
+    throw new Error(`Address check ambiguous on ${input.host}: ${addrHit.count} entries mention ${input.address} in the detail print; no removal attempted. Inspect /ip address print detail manually.`);
+  }
+  // The /ip address entry's network= property is a BARE address (no /30
+  // prefix), so compare without the prefix and with a non-numeric boundary
+  // (10.0.28.11 must not match inside 10.0.28.113).
+  const bareNet = input.network.replace(/\/30$/, '');
+  if (!new RegExp(`network=${bareNet.replace(/\./g, '\\.')}([^\\d]|$)`).test(addrHit.text)) {
+    throw new Error(`Address ${input.address} on ${input.host} has annotations that disagree with an undo of ${input.network} (no matching network= on the entry); refusing`);
+  }
+  // --- OSPF interface-template entry ---
+  const tmplPrint = await run('/routing ospf interface-template print detail');
+  const tmplEntries = splitDetailEntries(tmplPrint);
+  const tmplHit = matchEntry(tmplEntries, `networks=${input.network} `);
+  if ('count' in tmplHit) {
+    throw new Error(`Interface-template check ambiguous on ${input.host}: ${tmplHit.count} entries mention networks=${input.network}; no removal attempted. Inspect the OSPF template table manually.`);
+  }
+  // Never remove a normal (mesh) template: temp templates carry the
+  // guaranteed cost lock of 1000 or 10000.
+  if (!tmplHit.text.includes('cost=1000') && !tmplHit.text.includes('cost=10000')) {
+    throw new Error(`Template ${tmplHit.id} on ${input.host} carries no temp cost (1000/10000); refusing — this looks like a production template, not a temp link`);
+  }
+  // --- Remove by exact property equality (same discriminator the count gate
+  // matched: full address / networks value, not a CIDR-range or row-number
+  // reference, whose values shift between print and remove). When the gate
+  // passed, exactly one such entry exists, so find is deterministic. ---
+  await run(`/ip address remove [find where address="${input.address}"]`);
+  await run(
+    `/routing ospf interface-template remove [find where networks="${input.network}" and (cost=1000 or cost=10000)]`,
+  );
+  // --- Verify removal by re-print ---
+  const addrAfter = await run('/ip address print detail');
+  const tmplAfter = await run('/routing ospf interface-template print detail');
+  const goneAddr = !addrAfter.includes(input.address);
+  const goneTmpl = !tmplAfter.includes(input.network);
+  const detail = goneAddr && goneTmpl
+    ? `Removed address ${input.address}`
+      + (addrHit.id ? ` (was ${addrHit.id})` : '')
+      + ` and interface-template networks=${input.network}`
+      + (tmplHit.id ? ` (was ${tmplHit.id})` : '')
+    : `Removal uncertain: address gone=${goneAddr}, template gone=${goneTmpl}; inspect both tables manually before any retry`;
+  return {
+    applied: goneAddr && goneTmpl,
+    removedAddressId: addrHit.id,
+    removedTemplateId: tmplHit.id,
+    detail,
+    auditNote: input.incidentId,
+  };
+}
+
 /* MikroTik wireless station flip (2.4/5GHz sectors and omnis).
  * Minimal diff: only mode + ssid change; frequency/band/security untouched.
  * Rollback restores the recorded previous mode + ssid (no secret handling:
