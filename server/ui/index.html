@@ -11,6 +11,7 @@
 <script src="vendor/xterm.js" defer></script>
 <script src="vendor/addon-canvas.js" defer></script>
 <script src="vendor/addon-fit.js" defer></script>
+<script src="arcade.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
@@ -299,6 +300,74 @@
           flags and the credential passphrase are never in a pane's environment — and the hub records when
           a session opened and closed, not what you typed.
         </p>
+      </section>
+
+      <!-- Three small games. Nothing here is operational; the only thing that leaves the page is a
+           score, and a leaderboard keeps one best run per person. -->
+      <section id="view-arcade" class="view" hidden>
+        <div class="arcade-grid">
+          <article class="card game-card">
+            <div class="card-head">
+              <h2>Fiber Splicer</h2>
+              <span class="muted small" data-best="splicer">no best yet</span>
+            </div>
+            <p class="muted small">Press <code>1</code> <code>2</code> <code>3</code> — or tap a lane — as a strand
+              reaches the slit. Consecutive splices build a combo.</p>
+            <canvas data-game="splicer" width="560" height="340" aria-label="Fiber Splicer"></canvas>
+            <div class="game-bar">
+              <button type="button" class="button small" data-play="splicer">Play</button>
+              <span class="muted small" data-played="splicer"></span>
+            </div>
+          </article>
+
+          <article class="card game-card">
+            <div class="card-head">
+              <h2>Spectrum Tuner</h2>
+              <span class="muted small" data-best="tuner">no best yet</span>
+            </div>
+            <p class="muted small">Keep the tuner on the carrier with <code>&larr;</code> <code>&rarr;</code> or the
+              pointer. The band narrows; the carrier drifts faster.</p>
+            <canvas data-game="tuner" width="560" height="340" aria-label="Spectrum Tuner"></canvas>
+            <div class="game-bar">
+              <button type="button" class="button small" data-play="tuner">Play</button>
+              <span class="muted small" data-played="tuner"></span>
+            </div>
+          </article>
+
+          <article class="card game-card">
+            <div class="card-head">
+              <h2>Rain Fade Defender</h2>
+              <span class="muted small" data-best="fade">no best yet</span>
+            </div>
+            <p class="muted small">Evaporate the rain before it reaches the dish: click a cell, or press
+              <code>space</code> for the lowest one. Every hit costs link margin.</p>
+            <canvas data-game="fade" width="560" height="340" aria-label="Rain Fade Defender"></canvas>
+            <div class="game-bar">
+              <button type="button" class="button small" data-play="fade">Play</button>
+              <span class="muted small" data-played="fade"></span>
+            </div>
+          </article>
+        </div>
+
+        <div class="split">
+          <article class="card">
+            <div class="card-head">
+              <h2>Leaderboard</h2>
+              <span class="muted small">best run per person, per game</span>
+            </div>
+            <div id="arcade-boards" class="arcade-boards"></div>
+            <p id="arcade-empty" class="muted empty" hidden>No scores yet. Play something.</p>
+          </article>
+          <article class="card">
+            <div class="card-head"><h2>House rules</h2></div>
+            <ul class="muted small arcade-rules">
+              <li>Scores are yours: one best run per game is kept against your handle.</li>
+              <li>Forty-five seconds a round, no power-ups, no accounts.</li>
+              <li>Nothing here touches tickets, devices or the agent. It is a break room.</li>
+              <li>Keyboard first: every game plays without a mouse.</li>
+            </ul>
+          </article>
+        </div>
       </section>
 
       <section id="view-roster" class="view" hidden>

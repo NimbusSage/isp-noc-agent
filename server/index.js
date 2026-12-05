@@ -22,6 +22,7 @@ const os = require('os');
 const net = require('net');
 
 const { createPane, PANE_PATH } = require('./pane');
+const { createArcade } = require('./arcade');
 
 const REPO_ROOT = path.join(__dirname, '..');
 const UI_DIR = path.join(__dirname, 'ui');
@@ -521,6 +522,10 @@ function collectChecks(env, opts = {}) {
     ? path.resolve(REPO_ROOT, envStr(env, 'PANE_DIR'))
     : path.join(cfg.stateDir, 'pane');
   cfg.paneAuditFile = path.join(cfg.logDir, 'pane_audit.jsonl');
+  // The arcade's scoreboard: one best score per person per game, nothing operational in it.
+  cfg.arcadeFile = envStr(env, 'ARCADE_FILE')
+    ? path.resolve(REPO_ROOT, envStr(env, 'ARCADE_FILE'))
+    : path.join(cfg.stateDir, 'arcade.json');
   // The sandbox: one mount namespace per pane, an unprivileged user, a read-only checkout with the
   // secrets in it masked, and this person's directory as the only writable place. deploy/pane-sandbox.sh
   // does the work; these are the paths it is given and the account it drops to.
@@ -793,6 +798,7 @@ let shuttingDown = false;
 // an SSE response is never an idle connection for httpServer.closeIdleConnections().
 const eventStreams = new Set();
 let pane = null; // the agent pane (server/pane.js), created in startServer() and never before
+let arcade = null; // the arcade scoreboard (server/arcade.js), same
 let startedAt = Date.now();
 let lastBatchAt = null;
 // Counters for GET /metrics (in memory; they reset when the service restarts).
@@ -3057,6 +3063,23 @@ function createApp() {
       sandboxed: Boolean(CFG.paneSandbox && CFG.paneSandboxUid != null),
     });
   });
+  // The arcade: three small games in the page, one leaderboard per game here. Every signed-in role may
+  // play; nothing it stores is operational, and a score never leaves this file.
+  app.get('/api/v1/arcade', (req, res) => {
+    if (!arcade) return res.status(503).json({ error: 'unavailable' });
+    return res.json({ ok: true, generated_at: new Date().toISOString(), ...arcade.view(req.broker.handle) });
+  });
+  app.post('/api/v1/arcade/score', jsonParser, (req, res) => {
+    if (!arcade) return res.status(503).json({ error: 'unavailable' });
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const game = typeof body.game === 'string' ? body.game : '';
+    const score = Math.trunc(Number(body.score));
+    if (!Number.isFinite(score)) return res.status(400).json({ error: 'score must be a number' });
+    const result = arcade.submit(req.broker.handle, game, score);
+    if (result.ok) return res.json(result);
+    return res.status(result.status).json({ error: result.error, detail: result.detail });
+  });
+
   app.post('/api/v1/pane/close', (req, res) => {
     if (!paneRoleOk(req, res)) return undefined;
     if (!pane) return res.status(503).json({ error: 'unavailable' });
@@ -3836,6 +3859,8 @@ function startServer() {
     if (ENV_DENY_RE.test(name)) log('WARNING: AGENT_ENV_PASSTHROUGH forwards a secret-looking variable to the agent process', { name });
   }
   if (CFG.fetchLoopbackOnly) log('NOC_FETCH_LOOPBACK_ONLY=1: outbound fetch is limited to loopback addresses');
+
+  arcade = createArcade({ file: CFG.arcadeFile, log });
 
   pane = createPane({
     cfg: {

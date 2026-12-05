@@ -43,6 +43,7 @@ const VIEWS = [
   { id: 'sites', label: 'Sites', icon: 'pin', title: 'Sites', sub: 'Site history, straight from the decision log.' },
   { id: 'security', label: 'Security', icon: 'shield', min: 'tech', title: 'Suspected injections', sub: 'Tickets whose text tried to instruct the agent, with who delivered them.' },
   { id: 'agent', label: 'Agent', icon: 'terminal', min: 'tech', title: 'Your agent', sub: 'A private terminal on the hub: your workspace, your session, your context.' },
+  { id: 'arcade', label: 'Arcade', icon: 'game', title: 'Arcade', sub: 'Three small games for between tickets. Scores are yours, nothing here is operational.' },
   { id: 'roster', label: 'Roster', icon: 'people', min: 'lead', title: 'Roster and tokens', sub: 'Who signs in as what, and the tokens their agents use.' },
 ];
 
@@ -67,6 +68,7 @@ const state = {
   security: [],
   securityQuery: '',
   securitySelected: null,
+  arcade: null,
   pane: { term: null, fit: null, ws: null, observer: null, info: null, opening: false, ended: false, everReady: false },
 };
 
@@ -104,6 +106,7 @@ const ICONS = {
   people: 'M9 19v-1.5A3.5 3.5 0 0 1 12.5 14h-1A3.5 3.5 0 0 1 15 17.5V19M13.5 10.5a3 3 0 1 0-3-3 3 3 0 0 0 3 3M20 19v-1a3.5 3.5 0 0 0-2.5-3.35',
   shield: 'M12 3.5l7 2.6v5.4c0 4.3-2.9 7.4-7 8.9-4.1-1.5-7-4.6-7-8.9V6.1zM9 12l2.2 2.2L15.5 10',
   terminal: 'M4 5h16v14H4zM7.5 10l2.5 2-2.5 2M12.5 14h4',
+  game: 'M8 6h8a5 5 0 0 1 4.6 7l-1 2.4a2.4 2.4 0 0 1-4 .6L14 14h-4l-1.6 2a2.4 2.4 0 0 1-4-.6L3.4 13A5 5 0 0 1 8 6zM8.5 10v2M7.5 11h2M15 10.5h.01M16.5 12h.01',
 };
 
 function icon(name) {
@@ -253,6 +256,8 @@ function updateNavCount() {
 
 function setView(id, arg) {
   const view = navViews().find((v) => v.id === id) || VIEWS[0];
+  // Leaving the arcade stops its round rather than scoring half a game in the background.
+  if (state.view === 'arcade' && view.id !== 'arcade' && window.Arcade) Arcade.stop();
   state.view = view.id;
   for (const section of document.querySelectorAll('.view')) {
     section.hidden = section.id !== 'view-' + view.id;
@@ -271,6 +276,7 @@ function setView(id, arg) {
   if (view.id === 'sites') renderSites(arg);
   if (view.id === 'security') renderSecurity(arg);
   if (view.id === 'agent') renderAgent();
+  if (view.id === 'arcade') renderArcade();
   if (view.id === 'roster') loadRoster();
 }
 
@@ -320,6 +326,7 @@ function signInAgain() {
 function signOut(message) {
   stopStream();
   paneTeardown();
+  if (window.Arcade) Arcade.stop();
   state.token = '';
   state.who = null;
   try { sessionStorage.removeItem(TOKEN_KEY); } catch (_) { /* private mode */ }
@@ -383,6 +390,7 @@ function refreshCurrent() {
   if (state.view === 'inbox') return renderInbox();
   if (state.view === 'sites') return renderSites();
   if (state.view === 'security') return renderSecurity();
+  if (state.view === 'arcade') return loadArcade().then(paintArcade);
   if (state.view === 'roster') return loadRoster();
   return Promise.resolve();
 }
@@ -1351,6 +1359,74 @@ function paneTeardown() {
   if (state.pane.term) { try { state.pane.term.dispose(); } catch (_) { /* gone */ } }
   state.pane = { term: null, fit: null, ws: null, observer: null, info: null, opening: false };
   $('pane-term').replaceChildren();
+}
+
+// ---------------------------------------------------------------------------
+// Arcade: three canvas games in the page, one leaderboard per game on the hub
+// ---------------------------------------------------------------------------
+
+async function renderArcade() {
+  if (typeof Arcade === 'undefined') return;
+  Arcade.start($('view-arcade'), arcadeSubmit);
+  if (!state.arcade) await loadArcade();
+  paintArcade();
+}
+
+async function loadArcade() {
+  try {
+    state.arcade = await api('/api/v1/arcade');
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    state.arcade = { games: [] };
+  }
+}
+
+async function arcadeSubmit(game, score) {
+  try {
+    const res = await api('/api/v1/arcade/score', { method: 'POST', body: { game, score } });
+    if (!res || !res.ok || !state.arcade) return;
+    const row = state.arcade.games.find((entry) => entry.id === game);
+    if (row) {
+      row.my_best = res.best;
+      row.my_plays = res.plays;
+      row.leaderboard = res.leaderboard || row.leaderboard;
+      row.top = row.leaderboard.length ? row.leaderboard[0].best : null;
+    }
+    paintArcade();
+    toast(res.improved ? 'New best: ' + res.best : 'Round logged: ' + score);
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    toast('Score not saved: ' + err.message);
+  }
+}
+
+function paintArcade() {
+  const data = state.arcade;
+  if (!data) return;
+  const me = (state.who && state.who.handle) || '';
+  for (const game of data.games) {
+    const best = document.querySelector('[data-best="' + game.id + '"]');
+    if (best) best.textContent = game.my_best === null ? 'no best yet' : 'your best ' + game.my_best;
+    const played = document.querySelector('[data-played="' + game.id + '"]');
+    if (played) played.textContent = game.my_plays ? game.my_plays + (game.my_plays === 1 ? ' round played' : ' rounds played') : '';
+  }
+  const boards = $('arcade-boards');
+  if (!boards) return;
+  clear(boards);
+  let any = false;
+  for (const game of data.games) {
+    if (!game.leaderboard || !game.leaderboard.length) continue;
+    any = true;
+    boards.append(el('h3', null, game.name));
+    boards.append(el('table', { class: 'table arcade-table' },
+      el('thead', null, el('tr', null, el('th', null, '#'), el('th', null, 'Who'), el('th', null, 'Best'), el('th', null, 'Runs'))),
+      el('tbody', null, game.leaderboard.map((row, index) => el('tr', { class: row.handle === me ? 'mine' : null },
+        el('td', null, String(index + 1)),
+        el('td', null, row.handle),
+        el('td', null, String(row.best)),
+        el('td', null, String(row.plays)))))));
+  }
+  show($('arcade-empty'), !any);
 }
 
 // ---------------------------------------------------------------------------

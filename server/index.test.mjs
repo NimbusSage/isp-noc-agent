@@ -2053,3 +2053,38 @@ test('the pane opens a real terminal for a tech and refuses a viewer, a stranger
   assert.equal(closedRows[0].reason, 'closed');
   assert.ok(!JSON.stringify(audit).includes('hello pane'), 'the audit never carries terminal content');
 });
+
+// ---------------------------------------------------------------------------
+// 18. The arcade: every role plays, only sane scores land
+// ---------------------------------------------------------------------------
+
+test('the arcade takes scores from any signed-in role and refuses nonsense', async () => {
+  const { d, pack, tokens } = teamCase();
+  const s = await startServer({ NOC_SITE_PACK_DIR: pack }, { d });
+
+  const empty = await api(s, 'GET', '/api/v1/arcade', { token: tokens.vic.token });
+  assert.equal(empty.status, 200);
+  const view = await empty.json();
+  assert.equal(view.games.length, 3, 'the three games');
+  for (const game of view.games) assert.ok(Array.isArray(game.leaderboard));
+
+  const send = (token, body) => api(s, 'POST', '/api/v1/arcade/score', { token, body });
+  const first = await send(tokens.tom.token, { game: 'splicer', score: 120 });
+  assert.equal(first.status, 200);
+  const saved = await first.json();
+  assert.equal(saved.best, 120);
+  assert.equal(saved.improved, true);
+  assert.equal(saved.rank, 1);
+
+  assert.equal((await send(tokens.tom.token, { game: 'splicer', score: -1 })).status, 400);
+  assert.equal((await send(tokens.tom.token, { game: 'nope', score: 10 })).status, 400);
+  assert.equal((await send(tokens.tom.token, { game: 'splicer' })).status, 400, 'a score is required');
+  assert.equal((await send(tokens.vic.token, { game: 'tuner', score: 30 })).status, 200, 'a viewer may play');
+
+  assert.equal((await api(s, 'GET', '/api/v1/arcade')).status, 401, 'no token, no board');
+
+  const after = await (await api(s, 'GET', '/api/v1/arcade', { token: tokens.tom.token })).json();
+  const splicer = after.games.find((game) => game.id === 'splicer');
+  assert.equal(splicer.my_best, 120);
+  assert.equal(splicer.leaderboard[0].handle, 'tom');
+});
