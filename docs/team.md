@@ -123,13 +123,13 @@ This creates `~/.config/nocagent/pack_deploy_key` (mode 0600), pins GitHub's pub
 5. Add a colleague, then share the roster:
 
    ```bash
-   python3 scripts/team.py add <handle> --name "<Full Name>"
+   python3 scripts/team.py add <handle> --name "<Full Name>" --email <address>
    python3 scripts/pack.py git add team.json
    python3 scripts/pack.py git commit -m "chore: add <handle>"
    python3 scripts/pack.py git push
    ```
 
-   Send them the repository URL and their handle. Neither is a secret. Promote them later with `python3 scripts/team.py set-role <handle> tech`.
+   Send them the repository URL and their handle. Neither is a secret. Promote them later with `python3 scripts/team.py set-role <handle> tech`. The `--email` is what the hub's Google sign-in matches, so add it now if the hub has sign-in on; without one, that person's dashboard is the guest page. `team.py set-email <handle> ""` removes a link.
 
 `team.py` refuses to remove the last active lead, and only a lead can change the roster.
 
@@ -300,12 +300,28 @@ At the end of a shift, `python3 scripts/handoff.py draft` prints what is claimed
 
 ## The dashboard (on the hub)
 
-The hub serves a page at `/ui/` (the bare host name redirects to it): who is on, what is claimed, the queue, the breaker, and a shift handoff drafted on demand. It is the browser view of the same team state the scripts write, and it is the only place where a person's token is typed into a browser.
+The hub serves a page at `/ui/` (the bare host name redirects to it): who is on, what is claimed, the queue, the breaker, a shift handoff drafted on demand, and — for a lead — the roster and its broker tokens. It is the browser view of the same team state the scripts write.
 
-- **Signing in.** Paste your own token — the one `python3 scripts/team.py token issue <handle>` printed. The page keeps it in `sessionStorage`, which is this tab only and gone when the tab closes; it is sent to `/api/v1` as a bearer credential and never appears in a URL, a cookie or the page source.
-- **What it can do.** Reading needs any role; claiming, releasing, feedback and handoff notes need `tech`, and only a lead can force-release somebody else's claim. Every one of those calls goes through the same token check as the API, so the page cannot do more than your role.
-- **Why the page itself is served without a credential.** It is a static shell with no data and no secret in it; every value arrives from `/api/v1` after the token is in. It ships with a strict `Content-Security-Policy` (own script and stylesheet, no other origin), `Referrer-Policy: no-referrer` and framing denied.
-- **Serve it over TLS.** Put the page behind the hub's certificate ([central-hub.md](central-hub.md) step 6b). On plain HTTP the bearer token is readable by anyone on the path.
+**Sign-in is Google, and it is opt-in.** With every `HUB_OAUTH_*`/`HUB_PUBLIC_URL`/`HUB_SESSION_SECRET` value set ([config.md](config.md)), `/ui/` asks for a company Google account and the server keeps the session; unset, the page asks for a pasted team token exactly as it did before. A partly configured group refuses to start rather than fall back to the weaker way in. Client setup and the redirect URI are [central-hub.md](central-hub.md) step 8c.
+
+| Who | Sees |
+|---|---|
+| Not signed in | the sign-in page; `/ui/` and `/` redirect there and `/api/v1` answers 401 |
+| Signed in, company domain, **not on the roster** | their own address, whether the service is up, and "ask a lead". No claims, no queue, no ticket ids |
+| `viewer` | service, queue, breaker and the claims table, read-only |
+| `tech` | the above, plus claiming and releasing, feedback and the handoff draft |
+| `lead` | the above, plus force-releasing someone else's claim, the roster, and issuing or revoking broker tokens |
+
+- **Linking a Google account to a handle.** A lead runs `python3 scripts/team.py set-email <handle> <address>` (or `add … --email`). One address maps to one member and the person cannot claim their own; the role is re-read from the roster on every request, so a demotion or a `disable` lands on their next click.
+- **Sessions.** A signed cookie (`__Host-noc_session`, HttpOnly, Secure, SameSite=Lax, 8 hours by default, `HUB_SESSION_TTL_HOURS`) with the verified address inside and nothing else: no OAuth token and no ID token ever reaches the browser, and the client secret is only used in the server-to-server code exchange.
+- **Writes from the page** also need the `X-NOC-Session` header the page adds and, when the browser sends one, an `Origin` that is this hub, so another site cannot ride the cookie. Refusals are `403 csrf`.
+- **Tokens for agents stay separate.** They are bearer credentials on laptops (`NOC_BROKER_TOKEN`); the page never holds one. A lead issues them in the Roster card, which shows the value once and logs only its id; `team.py token issue|list|revoke` still works and needs no browser.
+
+**Without sign-in, or from a script,** the same API takes `Authorization: Bearer noc_…` and the page asks for that token: it lives in `sessionStorage` for the tab, is sent to `/api/v1` as a bearer credential, and never appears in a URL, a cookie or the page source.
+
+**Why the shell itself is public.** It holds no data and no secret; every value arrives from `/api/v1` as the reader. It ships with a strict `Content-Security-Policy` (own script and stylesheet, no other origin), `Referrer-Policy: no-referrer` and framing denied, and renders every value with `textContent`.
+
+- **Serve it over TLS.** Sign-in needs the certificate's host name ([central-hub.md](central-hub.md) steps 6b and 8c): the `__Host-` cookie is Secure-only, and a pasted token on plain HTTP is readable by anyone on the path.
 - **Polling budget.** A tab refreshes every 30 seconds. `/api/v1` has its own rate limit (`WEBHOOK_TEAM_RATE_LIMIT`, default 300 per window) so several open dashboards cannot exhaust the much smaller governance limit that operator tooling needs.
 
 Nothing about a page changes the privacy rule: the dashboard shows claims, queue and breaker state. It never shows a model context, a transcript or a colleague's session, because none of those exist anywhere shared.

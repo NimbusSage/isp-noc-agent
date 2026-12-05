@@ -73,6 +73,14 @@ All secrets live in `.env` at the repo root. This file is gitignored and never c
 | `HUB_TLS_STAGING` | No | `false` | Use the staging CA; the certificate it issues is not trusted by browsers |
 | `HUB_TLS_STATE_DIR` | No | `/etc/nocagent/lego` | lego state and certificate directory |
 | `HUB_TLS_UPSTREAM` | No | `127.0.0.1:8080` | Address the rendered Caddy site block proxies to |
+| `HUB_OAUTH_CLIENT_ID` | Only for dashboard Google sign-in | — | Client id of the internal **Web application** OAuth client. Set it and the four values below and `/ui/` + `/api/v1` require a signed-in company account; leave all five unset and the dashboard keeps asking for a pasted team token. A partial group refuses to start |
+| `HUB_OAUTH_CLIENT_SECRET` | with `HUB_OAUTH_CLIENT_ID` | — | Its client secret; a secret, set with `python3 scripts/env_set.py`. Only used in the server-to-server code exchange, never sent to the browser |
+| `HUB_OAUTH_ALLOWED_DOMAIN` | with `HUB_OAUTH_CLIENT_ID` | — | Bare work domain (`example.com`, no `@`, no path). Both the `hd` and the email claim must match it; the GCP client's *Internal* audience is the other check |
+| `HUB_SESSION_SECRET` | with `HUB_OAUTH_CLIENT_ID` | — | At least 32 random characters that sign the session cookie; set with `env_set.py`, never reuse another secret. Rotating it signs everyone out |
+| `HUB_PUBLIC_URL` | with `HUB_OAUTH_CLIENT_ID` | — | The hub as people reach it: `https://<hub host>` with no path. The OAuth redirect URI must be `<HUB_PUBLIC_URL>/auth/callback` |
+| `HUB_SESSION_TTL_HOURS` | No | `8` | Session lifetime in hours (1–720) |
+| `HUB_OAUTH_AUTHORIZE_URL` | No | Google's endpoint | Authorization endpoint; only for a different identity provider or the test stub |
+| `HUB_OAUTH_TOKEN_URL` | No | Google's endpoint | Token endpoint; same |
 | `DNSUPDATE_NAMESERVER` | Only for `dnsupdate` | — | DNS server that accepts dynamic updates, `host` or `host:port` |
 | `DNSUPDATE_TSIG_KEY` | Only for `dnsupdate` | — | TSIG key name as configured in the DNS server |
 | `DNSUPDATE_TSIG_SECRET` | Only for `dnsupdate` | — | TSIG shared secret; set with `python3 scripts/env_set.py`, never in `.env` by hand |

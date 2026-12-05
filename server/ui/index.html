@@ -19,22 +19,42 @@
 </header>
 
 <main>
-  <!-- Nothing on this page is data until a token arrives: the shell is static, every
-       value below is fetched from /api/v1 with the token you paste. -->
-  <section id="signin" class="card">
+  <!-- Nothing on this page is data until a session (or, without sign-in, a token) arrives: the
+       shell is static, every value below is fetched from /api/v1 as the signed-in person. -->
+  <section id="signin" class="card" hidden>
     <h2>Sign in</h2>
-    <p class="muted">
-      Paste your own team token (<code>python3 scripts/team.py token issue &lt;handle&gt;</code>).
-      It stays in this tab only, is never written to this page or its URL, and is sent to
-      <code>/api/v1</code> as a bearer credential. Closing the tab forgets it.
-    </p>
-    <div class="row">
-      <input id="token" type="password" autocomplete="off" spellcheck="false"
-             placeholder="noc_&hellip;" aria-label="Team token">
-      <button id="signin-button" type="button">Sign in</button>
+    <div id="signin-google" hidden>
+      <p class="muted">
+        Use your company Google account. The hub keeps the sign-in on its own side and gives this
+        tab a session cookie; no token is typed here and nothing is stored in the page.
+      </p>
+      <p><a id="google-button" class="button" href="/auth/login?next=%2Fui%2F">Sign in with Google</a></p>
+    </div>
+    <div id="signin-token" hidden>
+      <p class="muted">
+        Paste your own team token (<code>python3 scripts/team.py token issue &lt;handle&gt;</code>).
+        It stays in this tab only, is never written to this page or its URL, and is sent to
+        <code>/api/v1</code> as a bearer credential. Closing the tab forgets it.
+      </p>
+      <div class="row">
+        <input id="token" type="password" autocomplete="off" spellcheck="false"
+               placeholder="noc_&hellip;" aria-label="Team token">
+        <button id="signin-button" type="button">Sign in</button>
+      </div>
     </div>
     <p id="signin-error" class="error" role="alert" hidden></p>
     <noscript><p class="error">This page needs JavaScript; it is served from this host only.</p></noscript>
+  </section>
+
+  <!-- A verified company account that is not on the roster gets this and nothing else. -->
+  <section id="guest" class="card" hidden>
+    <h2>Signed in, not on the roster</h2>
+    <dl id="guest-facts" class="facts"></dl>
+    <p class="muted">
+      This account is not on the NOC roster, so the hub shows it no team state: no claims, no
+      queue, no ticket ids. Ask a lead to add you (<code>python3 scripts/team.py add &lt;handle&gt;
+      --name "Your Name" --role tech</code>, then <code>team.py set-email</code>), and reload.
+    </p>
   </section>
 
   <section id="dash" hidden>
@@ -57,7 +77,7 @@
       <h2>Claimed tickets</h2>
       <p class="muted">One holder per ticket. A claim is advisory to Sonar: it stops a colleague
         or the batch from working the same ticket, and it expires on its own.</p>
-      <div class="row">
+      <div id="claim-row" class="row" hidden>
         <input id="claim-ticket" type="text" autocomplete="off" spellcheck="false"
                placeholder="ticket id" aria-label="Ticket id" size="18">
         <input id="claim-note" type="text" autocomplete="off" spellcheck="false"
@@ -74,7 +94,7 @@
       <p id="claims-empty" class="muted" hidden>Nothing claimed right now.</p>
     </article>
 
-    <article class="card">
+    <article id="handoff-card" class="card" hidden>
       <h2>Shift handoff</h2>
       <p class="muted">A draft only: nothing is posted anywhere and the record is unchanged.</p>
       <div class="row">
@@ -90,6 +110,38 @@
         <h3>Queued for the peak window</h3>
         <ul id="handoff-peak"></ul>
       </div>
+    </article>
+
+    <!-- Lead only: the roster and its broker tokens, so onboarding never needs a shell. -->
+    <article id="lead-card" class="card" hidden>
+      <h2>Roster</h2>
+      <p class="muted">Who a Google account signs in as. Linking an address to a handle is what
+        turns a verified account into a role; a member without one is only a guest.</p>
+      <table id="members">
+        <thead><tr><th>Handle</th><th>Name</th><th>Role</th><th>Email</th><th>Status</th></tr></thead>
+        <tbody id="members-body"></tbody>
+      </table>
+
+      <h2 class="spaced">Broker tokens</h2>
+      <p class="muted">A token lets that person's agent reach the hub. It is shown once, here, and
+        the hub stores only its SHA-256; revoking one takes effect on the next call.</p>
+      <div class="row">
+        <input id="token-handle" type="text" autocomplete="off" spellcheck="false"
+               placeholder="handle" aria-label="Handle" size="14">
+        <input id="token-label" type="text" autocomplete="off" spellcheck="false"
+               placeholder="which machine (optional)" aria-label="Token label" size="28">
+        <button id="token-button" type="button">Issue token</button>
+      </div>
+      <p id="token-error" class="error" role="alert" hidden></p>
+      <div id="token-once" class="card inset" hidden>
+        <p class="muted">Copy it now. It is not shown again.</p>
+        <p><code id="token-value"></code></p>
+      </div>
+      <table id="tokens">
+        <thead><tr><th>Id</th><th>Handle</th><th>State</th><th>Expires</th><th>Label</th><th></th></tr></thead>
+        <tbody id="tokens-body"></tbody>
+      </table>
+      <p id="tokens-empty" class="muted" hidden>No tokens issued yet.</p>
     </article>
   </section>
 </main>

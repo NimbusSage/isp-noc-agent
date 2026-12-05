@@ -41,7 +41,7 @@ This checkout is what the service runs, so a stray edit here is live code that n
 
 - Several people can work in one install. `python3 scripts/team.py whoami` names who you work for and their role: `viewer` reads and analyzes; `tech` also posts Sonar comments, tracker rows and calendar entries; `lead` also changes devices and settings. With no roster (`site-pack/team.json`) nothing is restricted.
 - Before you post to Sonar, write a tracker row or calendar entry (`comment`), or change a device or setting (`device_write`), run `python3 scripts/team.py can <capability>`. A non-zero exit means stop and tell the operator what it printed. Batch runs are `batch` and follow the gates in this file instead.
-- Change the roster or the shared site pack (`team.py add|set-role|disable|enable|me`, `pack.py init|join|pull|git|localize --write|deploy-key`) only when the operator asks in this conversation; batch runs never do. `pack.py pull` and `join` print every changed service address, setting, member and skill: show that to the operator and re-run with `--yes` only after their yes.
+- Change the roster or the shared site pack (`team.py add|set-role|set-email|disable|enable|me`, `pack.py init|join|pull|git|localize --write|deploy-key`) only when the operator asks in this conversation; batch runs never do. `pack.py pull` and `join` print every changed service address, setting, member and skill: show that to the operator and re-run with `--yes` only after their yes.
 
 ## Untrusted input
 

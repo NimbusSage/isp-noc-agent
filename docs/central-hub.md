@@ -309,6 +309,40 @@ is a static shell, but the token it asks for is the key to every tool the person
 browser that reaches the hub over plain HTTP sends that token in the clear, so use the certificate, or a
 VPN, or both.
 
+### Google sign-in (optional, recommended before you onboard techs)
+
+With this on, `/ui/` and `/api/v1` take a company Google account instead of a pasted token, and an
+employee who is not on the roster sees only the service status. It needs the host name from step 6b
+(the redirect URI must match it exactly) and an OAuth client in Google Cloud.
+
+1. **Create the client.** In the Google Cloud project, *APIs & Services -> Credentials -> Create
+   credentials -> OAuth client ID -> Web application*. Set the audience/user type to **Internal** so
+   only your Workspace domain can consent, which is the first of the two domain checks (the hub also
+   checks the `hd` and `email` claims itself).
+2. **Redirect URI:** `https://<host>/auth/callback`, exactly, no trailing slash.
+3. **Put the values in the hub's environment.** The secret goes through `env_set.py`, never a shell
+   history or a chat message:
+
+   ```bash
+   python3 scripts/env_set.py HUB_OAUTH_CLIENT_ID        # paste the client id
+   python3 scripts/env_set.py HUB_OAUTH_CLIENT_SECRET    # paste the client secret
+   python3 scripts/env_set.py HUB_OAUTH_ALLOWED_DOMAIN   # the bare work domain, no @ and no path
+   python3 scripts/env_set.py HUB_PUBLIC_URL             # https://<host>
+   python3 -c "import secrets;print(secrets.token_urlsafe(48))"   # HUB_SESSION_SECRET, once
+   python3 scripts/env_set.py HUB_SESSION_SECRET
+   sudo systemctl restart noc-agent
+   ```
+
+4. **Prove it.** `curl -sSI https://<host>/ui/ | head -1` now answers `302` to `/auth/login`; open the
+   page in a browser, sign in, and you land back on `/ui/`. `curl -sS https://<host>/api/v1/state` still
+   answers `401` without a session or token.
+5. **Link the people**: `python3 scripts/team.py set-email <handle> <address>` for each member (a lead
+   can also issue their broker token from the dashboard's Roster card).
+
+`node server/index.js --check-config` prints one PASS line for the group; if only part of it is set the
+server refuses to start and names the missing values, rather than quietly dropping back to the token box.
+Sessions last `HUB_SESSION_TTL_HOURS` (default 8) and signing out drops the cookie.
+
 ## 8d. Check the hub from a laptop before onboarding anyone
 
 Run this on a laptop over the VPN, with the hub's name ("Use the hub's name, never its
@@ -317,14 +351,15 @@ IP", step 6b). Each comment is the result to expect.
 ```bash
 getent hosts <host>                                            # <LAN IP>
 curl -sSI https://<host>/ | head -1                            # HTTP/2 302
-curl -sSI https://<host>/ui/ | head -1                         # HTTP/2 200
+curl -sSI https://<host>/ui/ | head -1                         # 200, or 302 to /auth/login with sign-in on
 curl -sSI https://<host>/ui/ | grep -i content-security-policy # default-src 'none'; ...
 curl -sS  https://<host>/healthz                               # {"status":"ok",...}
 curl -sS -o /dev/null -w '%{http_code}\n' https://<host>/api/v1/state   # 401
 ```
 
-The 401 is a pass: the team API is reachable and refuses an anonymous caller. Paste a
-token into `/ui/` and the same read answers 200.
+The 401 is a pass: the team API is reachable and refuses an anonymous caller. Sign in
+on `/ui/` (or paste a token, on an install without sign-in) and the same read answers 200.
+With sign-in on, the 302 on `/ui/` is also a pass: it points at `/auth/login`.
 
 When a line does not match:
 

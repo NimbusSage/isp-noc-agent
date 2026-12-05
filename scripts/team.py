@@ -5,21 +5,28 @@
     python3 scripts/team.py can comment          # exit 0 when the current operator may, 1 when not
     python3 scripts/team.py list                 # the roster
     python3 scripts/team.py me <handle>          # remember your handle on this machine
-    python3 scripts/team.py add <handle> --name "Full Name" [--role viewer|tech|lead]
+    python3 scripts/team.py add <handle> --name "Full Name" [--role viewer|tech|lead] [--email a@b.c]
     python3 scripts/team.py set-role <handle> <viewer|tech|lead>
+    python3 scripts/team.py set-email <handle> <email>   # "" removes the link
     python3 scripts/team.py disable <handle>     # and: enable <handle>
     python3 scripts/team.py check                # validate the roster
-    python3 scripts/team.py token issue <handle> [--label laptop] [--ttl-days 30]
-    python3 scripts/team.py token list
+    python3 scripts/team.py members [--json]     # the roster, including linked emails
+    python3 scripts/team.py resolve --email a@b.c  # which handle that address is (the hub's sign-in)
+    python3 scripts/team.py token issue <handle> [--label laptop] [--ttl-days 30] [--json]
+    python3 scripts/team.py token list [--json]
     python3 scripts/team.py token revoke <id>
     python3 scripts/team.py token verify         # token on stdin, prints {handle, role, name}
 
 The roster is site-pack/team.json (non-secret; it travels with the site pack, see scripts/pack.py):
 
     {"version": 1,
-     "members": {"<handle>": {"name": "...", "role": "viewer|tech|lead", "active": true}},
+     "members": {"<handle>": {"name": "...", "role": "viewer|tech|lead", "active": true,
+                           "email": "name@example.com"}},
      "pools": {"<deviceType>": {"scope": "shared|personal"}},
      "approved_models": ["<provider>/<model>"]}
+
+`email` is the work address the hub's Google sign-in matches on: a lead sets it, the person never
+links their own account. It grants nothing by itself; the role stays the only permission.
 
 Roles: viewer reads and analyses. tech also posts Sonar comments, tracker rows and calendar entries
 as themselves. lead also changes devices and settings. Batch runs (the webhook server) are
@@ -70,12 +77,29 @@ CAPABILITIES: Dict[str, Tuple[str, ...]] = {
     "admin": ("lead",),
 }
 HANDLE_RE = re.compile(r"^[a-z][a-z0-9._-]{1,30}$")
+EMAIL_RE = re.compile(r"^[a-z0-9._%+-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$")
 RESERVED = ("batch",)
 
 
 def norm(handle: str) -> str:
     """Handles are case-insensitive and stored in lowercase, so EthanL and ethanl are the same person."""
     return (handle or "").strip().lower()
+
+
+def norm_email(value: str) -> str:
+    """The hub compares sign-in addresses exactly, so they are stored lowercase and trimmed."""
+    return (value or "").strip().lower()
+
+
+def email_problem(email: str) -> Optional[str]:
+    """None when the address can be stored, else what is wrong with it."""
+    if not email:
+        return "email is empty"
+    if len(email) > 254:
+        return "email is longer than 254 characters"
+    if not EMAIL_RE.match(email):
+        return "email must look like name@example.com"
+    return None
 
 
 class TeamError(Exception):
@@ -237,6 +261,20 @@ def problems(roster: dict) -> Tuple[List[str], List[str]]:
             bad.append("%s: name is required" % handle)
         if "active" in m and not isinstance(m["active"], bool):
             bad.append("%s: active must be true or false" % handle)
+        if "email" in m and m["email"] not in (None, ""):
+            email = norm_email(str(m["email"]))
+            problem = email_problem(email)
+            if problem:
+                bad.append("%s: %s" % (handle, problem))
+            if email != m["email"]:
+                warn.append("%s: email is not lowercase; the hub matches it exactly" % handle)
+    seen: Dict[str, List[str]] = {}
+    for handle, m in members.items():
+        if isinstance(m, dict) and m.get("email"):
+            seen.setdefault(norm_email(str(m["email"])), []).append(handle)
+    for email, handles in seen.items():
+        if len(handles) > 1:
+            bad.append("email %s is linked to more than one member: %s" % (email, ", ".join(sorted(handles))))
     if not any(isinstance(m, dict) and m.get("role") == "lead" and m.get("active", True) is not False
                for m in members.values()):
         warn.append("no active lead: nobody can change the roster or use device writes")
@@ -373,6 +411,13 @@ def cmd_add(args: argparse.Namespace) -> int:
         for key in ("chat", "calendar"):
             if getattr(args, key):
                 entry[key] = getattr(args, key)
+        if getattr(args, "email", ""):
+            email = norm_email(args.email)
+            problem = email_problem(email)
+            if problem:
+                raise TeamError(problem)
+            _refuse_duplicate_email(roster, email, args.handle)
+            entry["email"] = email
         roster["members"][args.handle] = entry
         _write_json(roster_path(), roster)
     except TeamError as e:
@@ -409,8 +454,100 @@ def _change(args: argparse.Namespace, action: str, mutate) -> int:
     return 0
 
 
+def _refuse_duplicate_email(roster: dict, email: str, handle: str) -> None:
+    """One address signs in as one person, so a link already held by someone else is an error."""
+    for other, member in roster.get("members", {}).items():
+        if other == handle or not isinstance(member, dict):
+            continue
+        if norm_email(str(member.get("email") or "")) == email:
+            raise TeamError("%s already signs in as %s" % (email, other))
+
+
 def cmd_set_role(args: argparse.Namespace) -> int:
     return _change(args, "set-role " + args.role, lambda m: m.__setitem__("role", args.role))
+
+
+def cmd_set_email(args: argparse.Namespace) -> int:
+    email = norm_email(args.email)
+    if email:
+        problem = email_problem(email)
+        if problem:
+            print("error: " + problem, file=sys.stderr)
+            return 2
+        try:
+            roster = _load_for_edit()
+            _refuse_duplicate_email(roster, email, norm(args.handle))
+        except TeamError as e:
+            print("error: %s" % e, file=sys.stderr)
+            return 2
+
+    def mutate(member: dict) -> None:
+        if email:
+            member["email"] = email
+        else:
+            member.pop("email", None)
+
+    return _change(args, "set-email %s" % (email or "(none)"), mutate)
+
+
+def cmd_members(args: argparse.Namespace) -> int:
+    """The roster as data: read-only, and emails are included because a lead links them here."""
+    roster, problem = load_roster()
+    if problem:
+        print("error: " + problem, file=sys.stderr)
+        return 2
+    members = (roster or {}).get("members", {})
+    rows = []
+    for handle in sorted(members):
+        m = members[handle] if isinstance(members[handle], dict) else {}
+        rows.append({
+            "handle": handle,
+            "name": str(m.get("name", "")),
+            "role": str(m.get("role", "")),
+            "active": m.get("active", True) is not False,
+            "email": norm_email(str(m.get("email") or "")),
+        })
+    if getattr(args, "json", False):
+        print(json.dumps({"members": rows, "roster": roster is not None}))
+        return 0
+    if not rows:
+        print("no members (%s)" % roster_path())
+        return 0
+    for row in rows:
+        flags = "" if row["active"] else " disabled"
+        mail = " " + row["email"] if row["email"] else " (no email)"
+        print("%-16s %-7s %s%s%s" % (row["handle"], row["role"], row["name"], mail, flags))
+    return 0
+
+
+def cmd_resolve(args: argparse.Namespace) -> int:
+    """Address -> {handle, role, name} for the hub's sign-in; 0 found, 3 not on the roster."""
+    email = norm_email(args.email)
+    problem = email_problem(email)
+    if problem:
+        print("error: " + problem, file=sys.stderr)
+        return 2
+    roster, load_problem = load_roster()
+    if load_problem:
+        print("error: " + load_problem, file=sys.stderr)
+        return 2
+    members = (roster or {}).get("members", {})
+    for handle, member in members.items():
+        if not isinstance(member, dict):
+            continue
+        if norm_email(str(member.get("email") or "")) != email:
+            continue
+        role = str(member.get("role", ""))
+        if member.get("active") is False:
+            role = "disabled"
+        elif role not in ROLES:
+            role = "unknown"
+        print(json.dumps({"handle": handle, "role": role, "name": str(member.get("name", "")),
+                          "email": email}))
+        return 0
+    print("error: %s is not linked to any member; ask a lead to run team.py set-email" % email,
+          file=sys.stderr)
+    return 3
 
 
 def cmd_disable(args: argparse.Namespace) -> int:
@@ -582,6 +719,11 @@ def cmd_token(args: argparse.Namespace) -> int:
                 "revoked_at": None,
             })
             _save_tokens(data)
+            if getattr(args, "json", False):
+                # The hub hands this straight to a lead's browser and logs only the id, never the token.
+                print(json.dumps({"id": token_id, "handle": handle, "token": token, "label": (args.label or "").strip(),
+                                  "expires_at": expires.replace(microsecond=0).isoformat()}))
+                return 0
             print("issued a broker token for %s (expires %s, id %s)" % (handle, expires.date().isoformat(), token_id))
             print("")
             print("  %s" % token)
@@ -593,6 +735,14 @@ def cmd_token(args: argparse.Namespace) -> int:
 
         if args.token_action == "list":
             records = [t for t in data["tokens"] if isinstance(t, dict)]
+            if getattr(args, "json", False):
+                print(json.dumps({"tokens": [{
+                    "id": str(r.get("id", "")), "handle": str(r.get("handle", "")),
+                    "state": _token_state(r, now), "expires_at": str(r.get("expires_at", "")),
+                    "created_at": str(r.get("created_at", "")), "label": str(r.get("label") or ""),
+                    "revoked_at": r.get("revoked_at"),
+                } for r in sorted(records, key=lambda r: str(r.get("created_at", "")))]}))
+                return 0
             if not records:
                 print("no broker tokens (%s)" % tokens_file())
                 print("issue one with: python3 scripts/team.py token issue <handle>")
@@ -645,11 +795,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--role", choices=ROLES, default="viewer")
     p.add_argument("--chat", default="", help="chat handle, for mentions")
     p.add_argument("--calendar", default="", help="calendar name, for dispatch")
+    p.add_argument("--email", default="", help="work address the hub's Google sign-in matches")
     p.set_defaults(fn=cmd_add)
     p = sub.add_parser("set-role", help="change a member's role (a lead does this)")
     p.add_argument("handle")
     p.add_argument("role", choices=ROLES)
     p.set_defaults(fn=cmd_set_role)
+    p = sub.add_parser("set-email", help="link a work address to a member (a lead does this)")
+    p.add_argument("handle")
+    p.add_argument("email", help="the address, or \"\" to remove the link")
+    p.set_defaults(fn=cmd_set_email)
+    p = sub.add_parser("members", help="the roster as data, with linked emails")
+    p.add_argument("--json", action="store_true", help="print one JSON object")
+    p.set_defaults(fn=cmd_members)
+    p = sub.add_parser("resolve", help="which member an address signs in as")
+    p.add_argument("--email", required=True)
+    p.set_defaults(fn=cmd_resolve)
     for name, fn in (("disable", cmd_disable), ("enable", cmd_enable)):
         p = sub.add_parser(name, help=name + " a member (a lead does this)")
         p.add_argument("handle")
@@ -661,8 +822,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     q.add_argument("handle")
     q.add_argument("--label", default="", help="which machine it is for")
     q.add_argument("--ttl-days", type=int, default=None, help="expiry in days (default 30, or NOC_BROKER_TOKEN_TTL_DAYS)")
+    q.add_argument("--json", action="store_true", help="print one JSON object (the token is included once)")
     q.set_defaults(fn=cmd_token)
-    tok.add_parser("list", help="issued tokens (hashes are never shown)").set_defaults(fn=cmd_token)
+    q = tok.add_parser("list", help="issued tokens (hashes are never shown)")
+    q.add_argument("--json", action="store_true", help="print one JSON object")
+    q.set_defaults(fn=cmd_token)
     q = tok.add_parser("revoke", help="revoke a token by id")
     q.add_argument("id")
     q.set_defaults(fn=cmd_token)
