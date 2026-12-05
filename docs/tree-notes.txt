@@ -45,6 +45,7 @@ scripts/ :: Deterministic ops scripts in Python, Node and shell, plus their test
 scripts/demo/ :: Fixtures and files for the zero-credential demo
 scripts/hooks/ :: Claude Code hook that blocks edits writing secrets
 server/ :: Node.js/Express webhook server and its batch prompt template
+server/ui/ :: Browser dashboard shell (HTML, JS, CSS) the webhook serves at /ui/
 site-pack/ :: Your organization's own data; only the README and examples are tracked
 site-pack/example/ :: Fictional example data files to copy and fill in
 +.env :: Your settings and secrets; created from .env.example, never committed

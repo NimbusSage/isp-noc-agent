@@ -147,6 +147,18 @@ python3 scripts/doctor.py --only team,resources
 
 After joining, create your own tokens (`python3 scripts/env_set.py SONAR_TOKEN`, and the Google OAuth files if you use the sheets and calendar). Do not ask a colleague for theirs and do not copy their `.env`. Ask a lead how the team provides device logins.
 
+Then register the harness you actually use, so your agent has the NOC tools. Build the server once, write that harness's config, and read the report:
+
+```bash
+cd mcp-server && npm ci && npm run build && cd ..
+python3 scripts/harness_setup.py --harness <name> --write --skills
+python3 scripts/harness_setup.py --check --harness <name>
+```
+
+`--list` names the harnesses and [harnesses.md](harnesses.md) is the per-harness detail. `--skills` links the shared skills folder for the harnesses that scan one (Codex, Freebuff) and only prints a note for the others, so it is safe to pass anywhere. The file it writes is machine-local: `.codex/`, `.gemini/`, `.agents/` and `.vscode/mcp.json` are all in `.gitignore`. `--check` exits non-zero on anything it cannot verify, so run it again after a checkout moves.
+
+That local entry runs the server from this checkout with this machine's credentials, which covers tickets, comments and the pack. Device work goes through the hub's broker instead: see the next section.
+
 ## Keeping the pack current
 
 ```bash
@@ -189,7 +201,77 @@ python3 scripts/team.py token list
 python3 scripts/team.py token revoke <id>
 ```
 
-The token file `<state dir>/tokens.json` holds SHA-256 hashes only, mode 0600; a copy of it is worth nothing. The plaintext goes to that person once and belongs in their own `.env` as `NOC_BROKER_TOKEN`, never in a tracked file, a commit or chat. Issuing and revoking need `admin` (a lead) and refuse to run for a batch agent.
+The token file `<state dir>/tokens.json` holds SHA-256 hashes only, mode 0600; a copy of it is worth nothing. The plaintext goes to that person once and belongs in their own `.env` as `NOC_BROKER_TOKEN` (`python3 scripts/env_set.py NOC_BROKER_TOKEN` stores it without echoing it), never in a tracked file, a commit or chat. Issuing and revoking need `admin` (a lead) and refuse to run for a batch agent.
+
+### Point an agent at the broker (once per laptop)
+
+The broker's address is **not** `NOC_BROKER_URL`. That setting only tells
+`scripts/claims.py` where the hub's claim record is, and it is the webhook's base URL. The
+agent speaks MCP to the broker's TLS listener: the hub's certificate name, the broker's
+port, and the path `/mcp`.
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "network-troubleshooter": {
+        "type": "remote",
+        "url": "https://<host>:<NOC_BROKER_TLS_PORT>/mcp",
+        "oauth": false,
+        "headers": { "Authorization": "Bearer {env:NOC_BROKER_TOKEN}" }
+      }
+    }
+  }
+}
+```
+
+That file is `opencode.json` for OpenCode, which groups servers under `mcp.servers` in 2.x
+and directly under `mcp` in 1.x (both layouts load: checked on 2.1.3 and 2.3.2). The name
+`network-troubleshooter` is the one `scripts/harness_setup.py` writes, so the tools keep
+that name whichever harness you use. The token stays in that laptop's
+`.env` as `NOC_BROKER_TOKEN` and `{env:NOC_BROKER_TOKEN}` is substituted when the harness
+starts the server, so the token is never typed into the JSON, a shell history or a chat.
+
+Freebuff takes the same two values in `.agents/mcp.json`, and reads it from your home
+directory (`~/.agents/mcp.json`) as well, so one copy can serve every checkout:
+
+```json
+{
+  "mcpServers": {
+    "network-troubleshooter": {
+      "type": "http",
+      "url": "https://<host>:<NOC_BROKER_TLS_PORT>/mcp",
+      "headers": { "Authorization": "Bearer <NOC_BROKER_TOKEN>" }
+    }
+  }
+}
+```
+
+Here `<NOC_BROKER_TOKEN>` is the token itself, not a variable name: Freebuff substitutes
+environment variables only in a local entry's `env`, never in `headers`. So this file holds a
+secret, which is exactly why it belongs under `.agents/` — `.gitignore` covers that folder,
+and `git check-ignore -v .agents/mcp.json` proves it for your checkout. Keep the file at mode
+600 (`chmod 600 .agents/mcp.json`), and do not paste it into a chat, a commit or a ticket.
+Everything else in this section is the same for both harnesses.
+
+`python3 scripts/harness_setup.py --check --harness <name>` reads either shape: a local
+entry is checked against the checkout it launches, a broker entry against its address and
+its `Authorization` header, and the report says whether the token comes from the environment
+or sits in the file. It never prints the token.
+
+The local entry that `harness_setup.py --write` generates is the alternative, and the only
+one documented for the other harnesses so far: it runs the server from this checkout, so it
+needs the repo's own credentials and cannot reach devices on its own.
+
+Check the address before blaming the agent:
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' https://<host>:<NOC_BROKER_TLS_PORT>/health
+# 200: the broker is up and the certificate is the hub's
+curl -sS -o /dev/null -w '%{http_code}\n' -H 'Authorization: Bearer not-a-token' \
+  https://<host>:<NOC_BROKER_TLS_PORT>/mcp
+# 401: something is listening and it demands a real token
+```
 
 What the broker enforces, which no file on a laptop can:
 

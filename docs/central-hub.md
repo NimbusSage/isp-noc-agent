@@ -167,6 +167,36 @@ curl -sSI https://<host>/ | head -3
 The name still appears in public Certificate Transparency logs, so it is not secret; the
 hub itself remains reachable only from your network.
 
+### Use the hub's name, never its IP
+
+The certificate covers one DNS name and Caddy picks the site from the name the client
+sends in the TLS handshake (SNI). `https://<LAN IP>/` sends the IP, matches no site, and
+the handshake is aborted before any HTTP is served: curl reports
+`tlsv1 alert internal error` and `%{http_code}` is `000`. No CA issues a certificate for
+a private address, so there is nothing to fix on the hub; this is what the name is for.
+Its A record points at the LAN address, so a machine on the VPN resolves it to the hub
+with no hosts file:
+
+```bash
+getent hosts <host>                       # <LAN IP>, a private address
+curl -sSI https://<host>/ui/ | head -1    # HTTP/2 200
+```
+
+If one machine's split DNS does not resolve the name, aim that curl at the hub without
+changing anything on the hub:
+
+```bash
+curl -sSI --resolve <host>:443:<LAN IP> https://<host>/ui/ | head -1
+```
+
+Two addresses that look right and are not:
+
+- The bare IP in a browser. `http://<LAN IP>/` is redirected to `https://<LAN IP>/` and
+  stops at the handshake above. Type the name.
+- The webhook's own port. It speaks plain HTTP and only Caddy holds the certificate, so
+  `https://<host>:<WEBHOOK_PORT>` (for example `:8080`) is never the address. Every check
+  in these docs goes through 443 with the name.
+
 ## 7. Check everything before it takes tickets
 
 ```bash
@@ -206,13 +236,25 @@ cd <repo>/mcp-server && npm run build
 python3 scripts/team.py token issue <handle> --label <machine>   # one per person, printed once
 ```
 
-In the hub's `.env`:
+In the hub's `.env` (`python3 scripts/env_set.py` prompts for each value, so nothing lands in your
+shell history):
 
 ```
 NOC_BROKER_TLS_PORT=<port>
-NOC_BROKER_TLS_CERT=<certificate path from scripts/hub_tls.py>
-NOC_BROKER_TLS_KEY=<key path from scripts/hub_tls.py>
-NOC_BROKER_BIND=127.0.0.1
+NOC_BROKER_TLS_CERT=<HUB_TLS_STATE_DIR>/certificates/<host>.crt
+NOC_BROKER_TLS_KEY=<HUB_TLS_STATE_DIR>/certificates/<host>.key
+NOC_BROKER_BIND=<LAN IP>
+```
+
+The two certificate paths are the pair `scripts/hub_tls.py` renews. `python3 scripts/hub_tls.py
+--check` prints the state directory and the certificate (`.../certificates/<host>.crt`); the key is
+the same name with `.key`. Both are readable only by root, which is the user the unit runs as. `NOC_BROKER_BIND` is the address the TLS listener
+listens on, and **loopback (`127.0.0.1`, the default) means no laptop can reach it**: set it to
+the hub's LAN address — the same one `WEBHOOK_BIND` uses — or leave the TLS port unset and serve
+only the socket. Confirm what it actually holds once it runs:
+
+```bash
+ss -ltn 'sport = :<NOC_BROKER_TLS_PORT>'     # <LAN IP>:<port>, not 127.0.0.1
 ```
 
 Then run it as a service: `sudo bash scripts/install.sh --enable-broker` installs and enables
@@ -223,8 +265,15 @@ the token file, and `GET /health` answers on both listeners. Check it with a tok
 tokens out:
 
 ```bash
-curl --unix-socket <state dir>/broker.sock https://localhost/health
+curl -s --unix-socket <state dir>/broker.sock http://localhost/health
+curl -s https://<host>:<NOC_BROKER_TLS_PORT>/health
 ```
+
+The socket speaks plain HTTP; `https://` there makes curl exit 35 with no certificate
+available. The TLS listener answers the same path without a token, so the same check
+works from a laptop over `https://<host>:<NOC_BROKER_TLS_PORT>/health`. The second line must be
+run on the hub first and then from a laptop over the VPN: if it works here and not there, the
+listener is bound to loopback (`NOC_BROKER_BIND`) or a firewall on the hub drops the port.
 
 Each person then sets `NOC_BROKER_URL` and `NOC_BROKER_TOKEN` in their own `.env`. Never publish a token in
 the pack, a commit or chat; `python3 scripts/team.py token revoke <id>` ends one immediately.
@@ -239,9 +288,15 @@ To use it over the hub's name, point the certificate's proxy at the webhook port
 upstream, then re-render the Caddy block:
 
 ```bash
-# .env: the page is served by noc-agent, so the proxy must reach that port
-HUB_TLS_UPSTREAM=127.0.0.1:<WEBHOOK_PORT>
+# .env: the page is served by noc-agent, so the proxy must reach the address and port
+# the webhook is actually listening on. A hub that serves the LAN has WEBHOOK_BIND on
+# its LAN address, where 127.0.0.1 is not listening: the certificate would be valid and
+# Caddy would answer 502.
+HUB_TLS_UPSTREAM=<WEBHOOK_BIND>:<WEBHOOK_PORT>
 ```
+
+Confirm the binding before you write it: `ss -ltn 'sport = :<WEBHOOK_PORT>'` prints the
+address in its first column.
 
 ```bash
 sudo python3 scripts/hub_tls.py --write-caddy
@@ -253,6 +308,33 @@ Keep the port bound to loopback or the hub's LAN address (`WEBHOOK_BIND`) and do
 is a static shell, but the token it asks for is the key to every tool the person's role can reach. A
 browser that reaches the hub over plain HTTP sends that token in the clear, so use the certificate, or a
 VPN, or both.
+
+## 8d. Check the hub from a laptop before onboarding anyone
+
+Run this on a laptop over the VPN, with the hub's name ("Use the hub's name, never its
+IP", step 6b). Each comment is the result to expect.
+
+```bash
+getent hosts <host>                                            # <LAN IP>
+curl -sSI https://<host>/ | head -1                            # HTTP/2 302
+curl -sSI https://<host>/ui/ | head -1                         # HTTP/2 200
+curl -sSI https://<host>/ui/ | grep -i content-security-policy # default-src 'none'; ...
+curl -sS  https://<host>/healthz                               # {"status":"ok",...}
+curl -sS -o /dev/null -w '%{http_code}\n' https://<host>/api/v1/state   # 401
+```
+
+The 401 is a pass: the team API is reachable and refuses an anonymous caller. Paste a
+token into `/ui/` and the same read answers 200.
+
+When a line does not match:
+
+| What you see | What it means |
+|---|---|
+| `tlsv1 alert internal error`, `000`, on the name | the name resolves somewhere else (split DNS); compare `getent hosts <host>` with the hub's A record |
+| the same on the bare IP | expected: the certificate is for the name |
+| `Connection refused` on 443 | `caddy` is not running, or a firewall on the hub blocks 443 |
+| a valid certificate and `502` | `HUB_TLS_UPSTREAM` names an address the webhook is not bound to (8c) |
+| `404` from Caddy | the `Host` header is not the certificate's name |
 
 ## 9. Cut over
 
