@@ -21,6 +21,8 @@ const fs = require('fs');
 const os = require('os');
 const net = require('net');
 
+const { createPane, PANE_PATH } = require('./pane');
+
 const REPO_ROOT = path.join(__dirname, '..');
 const UI_DIR = path.join(__dirname, 'ui');
 const SERVICE_NAME = 'noc-agent-webhook';
@@ -481,6 +483,9 @@ function collectChecks(env, opts = {}) {
     else add(factsRaw ? 'FAIL' : 'WARN', 'AGENT_TICKET_FACTS', `script not found: ${script}`);
   }
   cfg.auditFile = path.join(cfg.stateDir, 'governance_audit.jsonl');
+  // One line per webhook delivery: the transport facts behind a ticket, so a ticket the agent
+  // later flags can be traced to the request that carried it (see recordInbound).
+  cfg.inboundFile = path.join(cfg.stateDir, 'inbound.jsonl');
   cfg.breakerStateFile = envStr(env, 'BREAKER_STATE_FILE') || path.join(cfg.stateDir, 'circuit_breaker.json');
   cfg.decisionLogDir = envStr(env, 'DECISION_LOG_DIR') || path.join(cfg.stateDir, 'decisions');
   cfg.resultFallbackDir = envStr(env, 'NOC_RESULT_FALLBACK_DIR')
@@ -494,6 +499,56 @@ function collectChecks(env, opts = {}) {
       add('PASS', key, probe === dir ? 'exists and is writable' : 'does not exist yet; will be created');
     } catch (_) {
       add('FAIL', key, 'directory (or its nearest existing parent) is not writable');
+    }
+  }
+
+  // -- agent pane (optional) ------------------------------------------------
+  // A per-tech terminal in the console (server/pane.js). Off unless the owner asks for it: it runs a
+  // CLI as the hub's user inside a per-tech workspace, so it is opt-in, it needs browser sign-in (a
+  // pasted team token cannot open a WebSocket), and its environment can never carry the device-write
+  // flags or the credential passphrase.
+  cfg.paneEnabled = ['1', 'true', 'yes', 'on'].includes(String(envStr(env, 'PANE_ENABLED') || '').toLowerCase());
+  cfg.paneCommand = (envStr(env, 'PANE_COMMAND') || 'freebuff').trim();
+  cfg.paneArgs = [];
+  cfg.paneCols = intVar('PANE_COLS', 120, 40, 400, true);
+  cfg.paneRows = intVar('PANE_ROWS', 34, 10, 200, true);
+  cfg.paneMaxSessions = intVar('PANE_MAX_SESSIONS', 2, 1, 20, true);
+  cfg.paneIdleMs = intVar('PANE_IDLE_MINUTES', 20, 1, 1440, true) * 60000;
+  cfg.paneMaxMs = intVar('PANE_MAX_HOURS', 3, 1, 24, true) * 3600000;
+  cfg.paneDetachGraceMs = intVar('PANE_DETACH_GRACE_SECONDS', 120, 5, 3600, true) * 1000;
+  cfg.paneEnvExtra = (envStr(env, 'PANE_ENV') || '').split(',').map((s) => s.trim()).filter(Boolean);
+  cfg.paneDir = envStr(env, 'PANE_DIR')
+    ? path.resolve(REPO_ROOT, envStr(env, 'PANE_DIR'))
+    : path.join(cfg.stateDir, 'pane');
+  cfg.paneAuditFile = path.join(cfg.logDir, 'pane_audit.jsonl');
+  if (!cfg.paneEnabled) {
+    add('PASS', 'PANE_ENABLED', 'not set (no agent pane in the console)');
+  } else if (!cfg.oauth.enabled) {
+    add('FAIL', 'PANE_ENABLED', 'needs browser sign-in: set all five HUB_* values (a pasted token cannot open a WebSocket)');
+  } else if (/\s/.test(cfg.paneCommand)) {
+    add('FAIL', 'PANE_COMMAND', 'must be one command name or path with no spaces');
+  } else {
+    const argsRaw = envStr(env, 'PANE_ARGS');
+    if (argsRaw) {
+      try {
+        const { argv, operator } = shlexSplit(argsRaw);
+        if (operator) throw new Error(`unquoted shell operator "${operator}" is not allowed`);
+        cfg.paneArgs = argv;
+      } catch (err) {
+        add('FAIL', 'PANE_ARGS', err.message);
+      }
+    }
+    if (path.isAbsolute(cfg.paneCommand) && !fs.existsSync(cfg.paneCommand)) {
+      add('WARN', 'PANE_COMMAND', 'not found at that path; the pane will fail to start sessions');
+    }
+    let ptyOk = true;
+    try { require.resolve('node-pty'); } catch (_) { ptyOk = false; }
+    let wsOk = true;
+    try { require.resolve('ws'); } catch (_) { wsOk = false; }
+    if (!ptyOk || !wsOk) {
+      add('WARN', 'PANE_ENABLED', `the pane will stay closed: ${!ptyOk ? 'node-pty' : 'ws'} is not installed (run npm ci in server/)`);
+    } else {
+      add('PASS', 'PANE_ENABLED', `${path.basename(cfg.paneCommand)} per tech, ${cfg.paneMaxSessions} at a time, idle close after ${Math.round(cfg.paneIdleMs / 60000)} min`);
     }
   }
 
@@ -688,6 +743,10 @@ let logFile = null;
 let logSize = null;
 let logWriteFailed = false;
 let shuttingDown = false;
+// Open browser event streams. They are long-lived by design, so shutdown ends them explicitly:
+// an SSE response is never an idle connection for httpServer.closeIdleConnections().
+const eventStreams = new Set();
+let pane = null; // the agent pane (server/pane.js), created in startServer() and never before
 let startedAt = Date.now();
 let lastBatchAt = null;
 // Counters for GET /metrics (in memory; they reset when the service restarts).
@@ -784,6 +843,59 @@ function log(message, data = null) {
   }
   try { console.log(line.trim()); } catch (_) { /* stdout may be closed */ }
   writeLogLine(line);
+}
+
+// ---------------------------------------------------------------------------
+// Ingress provenance
+// ---------------------------------------------------------------------------
+// A ticket that the agent later calls a prompt injection had to arrive through this webhook, and
+// the interesting facts about it are transport facts: which address posted it, what it claimed to
+// be, when, and a hash to correlate with N8N. So every delivery leaves one line in
+// <state>/inbound.jsonl. The ticket body is deliberately NOT stored -- a subject (bounded), a hash
+// and the facts above are enough to trace a probe without turning the log into a copy of Sonar.
+const INBOUND_MAX_BYTES = 8 * 1024 * 1024;
+const INBOUND_KEEP_LINES = 2000;
+
+function boundText(value, max) {
+  if (value === undefined || value === null) return null;
+  const text = String(value).replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+  return text ? text.slice(0, max) : null;
+}
+
+function trimInbound() {
+  try {
+    const lines = fs.readFileSync(CFG.inboundFile, 'utf8').split('\n').filter(Boolean).slice(-INBOUND_KEEP_LINES);
+    const tmp = CFG.inboundFile + '.tmp';
+    fs.writeFileSync(tmp, lines.join('\n') + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, CFG.inboundFile);
+  } catch (err) {
+    log('Inbound log trim failed', { error: errSummary(err) });
+  }
+}
+
+function recordInbound(req, source, body, jobId) {
+  if (!CFG || !CFG.inboundFile) return;
+  const payload = body && typeof body === 'object' ? body : {};
+  const record = {
+    ts: new Date().toISOString(),
+    source: boundText(source, 40),
+    job_id: jobId || null,
+    ticket_id: boundText(payload.ticket_id, 64),
+    subject: boundText(payload.subject, 200),
+    remote: normalizeRemote(req),
+    forwarded_for: boundText(req.headers['x-forwarded-for'], 200),
+    real_ip: boundText(req.headers['x-real-ip'], 64),
+    user_agent: boundText(req.headers['user-agent'], 200),
+    content_type: boundText(req.headers['content-type'], 100),
+    content_length: parseInt(req.headers['content-length'], 10) || 0,
+    body_sha256: shortHash(JSON.stringify(payload)),
+  };
+  try {
+    fs.appendFileSync(CFG.inboundFile, JSON.stringify(record) + '\n', { mode: 0o600 });
+    if (fs.statSync(CFG.inboundFile).size > INBOUND_MAX_BYTES) trimInbound();
+  } catch (err) {
+    log('Inbound record write failed', { error: errSummary(err) });
+  }
 }
 
 function auditGovernance(entry) {
@@ -2564,6 +2676,20 @@ async function resolveEmail(email) {
   return parseJson(out.stdout);
 }
 
+/**
+ * The pane's credential: the signed session cookie only. A WebSocket cannot carry headers, so the
+ * bearer token a tech might paste into the console is deliberately not accepted here.
+ */
+async function paneAuthorize(req) {
+  if (!oauthReady()) return null;
+  const payload = verifyValue(parseCookies(req.headers.cookie)[SESSION_COOKIE]);
+  if (!payload || typeof payload.e !== 'string' || !payload.e) return null;
+  const who = await resolveEmail(payload.e);
+  if (!who) return null;
+  const role = ['viewer', 'tech', 'lead'].includes(String(who.role)) ? String(who.role) : 'guest';
+  return { handle: String(who.handle || ''), role, email: payload.e };
+}
+
 /** Bearer token (an agent) or session cookie (a browser); both end as req.broker. */
 function makeTeamAuth() {
   const tokenAuth = makeBrokerAuth();
@@ -2858,6 +2984,38 @@ function createApp() {
     ok: true, handle: req.broker.handle, role: req.broker.role, name: req.broker.name, service: SERVICE_NAME,
   }));
 
+  // The agent pane: its status, and the button that ends your own session. Opening one is the
+  // WebSocket at PANE_PATH below, never an HTTP route. Both of these need the tech role, and the pane
+  // itself is reachable only with the session cookie.
+  const paneRoleOk = (req, res) => {
+    if (!['tech', 'lead'].includes(req.broker.role)) {
+      res.status(403).json({ error: 'forbidden', detail: 'the agent pane needs the tech role' });
+      return false;
+    }
+    return true;
+  };
+  app.get('/api/v1/pane', (req, res) => {
+    if (!paneRoleOk(req, res)) return undefined;
+    const status = pane ? pane.status() : { enabled: false, reason: 'disabled', sessions: [] };
+    const mine = status.sessions.some((s) => s.handle === req.broker.handle);
+    return res.json({
+      ok: true,
+      enabled: status.enabled,
+      reason: status.reason,
+      command: path.basename(CFG.paneCommand),
+      active: status.sessions.length,
+      max_sessions: status.max_sessions,
+      mine,
+      idle_minutes: Math.round(CFG.paneIdleMs / 60000),
+      max_hours: Math.round((CFG.paneMaxMs / 3600000) * 10) / 10,
+    });
+  });
+  app.post('/api/v1/pane/close', (req, res) => {
+    if (!paneRoleOk(req, res)) return undefined;
+    if (!pane) return res.status(503).json({ error: 'unavailable' });
+    return res.json({ ok: true, closed: pane.closeHandle(req.broker.handle, 'closed') });
+  });
+
   app.get('/api/v1/state', async (req, res) => {
     const listed = await runPy(CLAIMS_SCRIPT, ['--local', 'list', '--json'], { handle: req.broker.handle });
     const claims = (parseJson(listed.stdout) || {}).claims || [];
@@ -2976,6 +3134,441 @@ function createApp() {
     return res.json({ ok: true, noted_by: req.broker.handle });
   });
 
+  // --- Console reads: what the agent did, read back -------------------------
+  // The dashboard is a view over files this service already writes: the monthly decision log
+  // (scripts/decision_log.py), the governance audit, and the device audit the MCP tools append.
+  // Every route here is a read -- nothing is cached, changed or spawned -- a missing or torn file
+  // reads as an empty list instead of an error, and like the other /api/v1 reads they are open to
+  // every role. A guest (a verified address with no roster entry) never reaches them.
+  const SITE_ARG_RE = /^[A-Za-z0-9][A-Za-z0-9 ._:'&()+-]{0,63}$/;
+  const LOG_READ_MAX_BYTES = 8 * 1024 * 1024;
+  const ACTIVITY_MAX = 200;
+  const INBOX_MAX = 100;
+  const DEVICE_AUDIT_FILE = path.join(CFG.logDir, 'audit.log');
+
+  const intArg = (raw, fallback, min, max) => {
+    const n = Math.trunc(Number(raw));
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+  };
+
+  function readLogText(file) {
+    try {
+      const stat = fs.statSync(file);
+      if (!stat.isFile() || stat.size > LOG_READ_MAX_BYTES) return '';
+      return fs.readFileSync(file, 'utf8');
+    } catch (_) {
+      return '';
+    }
+  }
+
+  // JSONL is append-only, so the last line can be a partial write while another process appends.
+  // A line that does not parse is skipped, never treated as a failure.
+  function parseJsonl(text) {
+    const rows = [];
+    for (const line of String(text || '').split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try { rows.push(JSON.parse(trimmed)); } catch (_) { /* torn tail */ }
+    }
+    return rows;
+  }
+
+  // The newest three monthly shards hold far more than either view shows.
+  function readDecisionRows() {
+    let names = [];
+    try { names = fs.readdirSync(CFG.decisionLogDir); } catch (_) { return []; }
+    const rows = [];
+    for (const name of names.filter((n) => /^\d{4}-\d{2}\.jsonl$/.test(n)).sort().reverse().slice(0, 3)) {
+      rows.push(...parseJsonl(readLogText(path.join(CFG.decisionLogDir, name))));
+    }
+    return rows;
+  }
+
+  function epochOf(row) {
+    const raw = row && (row.ts || row.timestamp || row.at);
+    const when = raw ? Date.parse(String(raw)) : NaN;
+    return Number.isFinite(when) ? when : 0;
+  }
+
+  const SETTLED_STATUS = new Set(['auto_bounced_ihn', 'auto_bounced_ihn_peak', 'correlated_bounced',
+    'handled_duplicate', 'auto_closed', 'auto_closed_ooo', 'auto_closed_maintenance', 'auto_closed_blacklist']);
+
+  function statusSeverity(status) {
+    if (status === 'pbs_failure') return 'bad';
+    if (status === 'needs_human') return 'warn';
+    if (SETTLED_STATUS.has(status)) return 'ok';
+    return 'info';
+  }
+
+  function boundedConfidence(value) {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 && n <= 100 ? Math.round(n) : null;
+  }
+
+  function strOrNull(value) {
+    return value === undefined || value === null || value === '' ? null : String(value);
+  }
+
+  // One ticket line, as both the inbox and a site page want it.
+  function ticketSummary(row) {
+    const classification = row.classification && typeof row.classification === 'object' ? row.classification : {};
+    return {
+      kind: String(row.kind || 'batch_result'),
+      ticket_id: strOrNull(row.ticket_id),
+      ts: strOrNull(row.ts),
+      age_s: Math.max(0, Math.round((Date.now() - epochOf(row)) / 1000)),
+      status: strOrNull(row.status),
+      action: strOrNull(row.action),
+      reason: strOrNull(row.reason),
+      site: strOrNull(row.tower_site),
+      analyzer_site: strOrNull(row.analyzer_site),
+      confidence: boundedConfidence(row.confidence),
+      escalation_reason: strOrNull(row.escalation_reason),
+      category: strOrNull(classification.category),
+      complexity: strOrNull(classification.complexity),
+      priority: strOrNull(classification.priority),
+      bottleneck_analysis: strOrNull(row.bottleneck_analysis),
+      operator: strOrNull(row.operator),
+      upstream_id: strOrNull(row.upstream_id),
+      notification_sent: row.notification_sent === true,
+      evidence: Array.isArray(row.evidence) ? row.evidence.filter((e) => typeof e === 'string').slice(0, 12) : [],
+    };
+  }
+
+  function ticketEvent(row) {
+    const summary = ticketSummary(row);
+    // A suspected injection is not an ordinary escalation: it gets its own source and the worst
+    // severity, so it can be filtered for and never reads as routine NOC work.
+    const security = /^suspected_/.test(String(summary.escalation_reason || ''));
+    return {
+      id: ['ticket', summary.ts || '', summary.ticket_id || '', summary.status || ''].join('|'),
+      ts: summary.ts,
+      source: security ? 'security' : 'ticket',
+      severity: security ? 'bad' : statusSeverity(String(summary.status || '')),
+      title: security ? 'Suspected prompt injection' : (summary.status || 'ticket outcome'),
+      detail: summary.escalation_reason || summary.category || '',
+      ticket_id: summary.ticket_id,
+      site: summary.site,
+      operator: summary.operator,
+      category: summary.category,
+      confidence: summary.confidence,
+    };
+  }
+
+  function bounceEvent(row) {
+    const summary = ticketSummary(row);
+    return {
+      id: ['bounce', summary.ts || '', summary.ticket_id || '', summary.reason || ''].join('|'),
+      ts: summary.ts,
+      source: 'bounce',
+      severity: summary.action === 'BOUNCED' ? 'ok' : 'warn',
+      title: (summary.reason || 'bounce') + (summary.action ? ' \u00b7 ' + summary.action : ''),
+      detail: summary.escalation_reason || summary.reason || '',
+      ticket_id: summary.ticket_id,
+      site: summary.site,
+      operator: summary.operator,
+      category: null,
+      confidence: summary.confidence,
+    };
+  }
+
+  function governanceEvent(row) {
+    const ts = strOrNull(row.ts || row.timestamp);
+    const title = strOrNull(row.action || row.message || row.kind) || 'governance';
+    return {
+      id: ['gov', ts || '', title, strOrNull(row.device) || ''].join('|'),
+      ts,
+      source: 'governance',
+      severity: row.ok === false || row.outcome === 'blocked' ? 'warn' : 'info',
+      title,
+      detail: [strOrNull(row.device), strOrNull(row.reason)].filter(Boolean).join(' \u00b7 '),
+      ticket_id: strOrNull(row.ticket_id),
+      site: null,
+      operator: strOrNull(row.operator),
+      category: null,
+      confidence: null,
+    };
+  }
+
+  function deviceEvent(row) {
+    const ts = strOrNull(row.timestamp || row.ts);
+    const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+    const outcome = strOrNull(row.outcome) || '';
+    const command = strOrNull(row.command) || 'device tool';
+    return {
+      id: ['device', ts || '', command, strOrNull(row.device) || '', outcome].join('|'),
+      ts,
+      source: 'device',
+      severity: outcome === 'blocked' ? 'bad' : (outcome === 'ok' ? 'ok' : 'info'),
+      title: command + (outcome ? ' \u00b7 ' + outcome : ''),
+      detail: [strOrNull(row.device), strOrNull(meta.reason)].filter(Boolean).join(' \u00b7 '),
+      ticket_id: null,
+      site: null,
+      operator: strOrNull(row.operator || meta.handle),
+      role: strOrNull(meta.role),
+      category: null,
+      confidence: null,
+    };
+  }
+
+  function allActivity() {
+    const events = [];
+    for (const row of readDecisionRows()) {
+      const kind = String(row.kind || 'batch_result');
+      if (kind === 'bounce') events.push(bounceEvent(row));
+      else if (kind !== 'batch_result') events.push(governanceEvent(row));
+      else events.push(ticketEvent(row));
+    }
+    for (const row of parseJsonl(readLogText(DEVICE_AUDIT_FILE))) events.push(deviceEvent(row));
+    for (const row of parseJsonl(readLogText(CFG.auditFile))) events.push(governanceEvent(row));
+    return events.filter((e) => e && e.ts).sort((a, b) => epochOf(b) - epochOf(a));
+  }
+
+  // The latest batch_result per ticket is that ticket's state: a later settled outcome is what
+  // takes it off the inbox, so no separate "resolved" bookkeeping is needed.
+  function latestTickets() {
+    const latest = new Map();
+    for (const row of readDecisionRows()) {
+      if (String(row.kind || 'batch_result') !== 'batch_result') continue;
+      const id = row.ticket_id ? String(row.ticket_id) : '';
+      if (!id) continue;
+      const prev = latest.get(id);
+      if (!prev || epochOf(row) >= epochOf(prev)) latest.set(id, row);
+    }
+    return latest;
+  }
+
+  function inboxItems() {
+    const items = [];
+    for (const [id, row] of latestTickets()) {
+      const status = String(row.status || '');
+      const open = row.requires_human_review === true || status === 'needs_human'
+        || status === 'queued_for_peak' || Boolean(row.escalation_reason);
+      if (!open) continue;
+      const summary = ticketSummary(row);
+      items.push({ ...summary, ticket_id: id, _e: epochOf(row) });
+    }
+    return items.sort((a, b) => b._e - a._e);
+  }
+
+  // A viewer reads outcomes, not infrastructure or security. Device actions (which host, which write,
+  // which operator) and injection verdicts (who posted what) are operational detail: they never reach a
+  // viewer, in the list or on the stream. The filter is here, on the server, so hiding a chip in the page
+  // is not what enforces it.
+  const VIEWER_HIDDEN_SOURCES = new Set(['device', 'security']);
+  const activityFor = (role, events) => (role === 'viewer'
+    ? events.filter((event) => !VIEWER_HIDDEN_SOURCES.has(String(event.source || '')))
+    : events);
+
+  app.get('/api/v1/activity', (req, res) => {
+    const limit = intArg(req.query.limit, 60, 1, ACTIVITY_MAX);
+    return res.json({
+      ok: true,
+      generated_at: new Date().toISOString(),
+      events: activityFor(req.broker.role, allActivity()).slice(0, limit),
+    });
+  });
+
+  app.get('/api/v1/inbox', (req, res) => {
+    const limit = intArg(req.query.limit, INBOX_MAX, 1, INBOX_MAX);
+    const all = inboxItems();
+    const items = all.slice(0, limit).map(({ _e, ...rest }) => rest);
+    return res.json({ ok: true, generated_at: new Date().toISOString(), total: all.length, items });
+  });
+
+  app.get('/api/v1/sites', (req, res) => {
+    const q = String(req.query.q || '').trim().toLowerCase().slice(0, 40);
+    const limit = intArg(req.query.limit, 100, 1, 300);
+    const map = new Map();
+    for (const row of latestTickets().values()) {
+      const site = row.tower_site ? String(row.tower_site).trim() : '';
+      if (!site) continue;
+      let rec = map.get(site);
+      if (!rec) {
+        rec = { site, tickets: 0, needing_human: 0, last_epoch: 0, last_ts: null, last_status: null, last_ticket: null };
+        map.set(site, rec);
+      }
+      rec.tickets += 1;
+      if (row.requires_human_review === true || String(row.status || '') === 'needs_human') rec.needing_human += 1;
+      const when = epochOf(row);
+      if (when >= rec.last_epoch) {
+        rec.last_epoch = when;
+        rec.last_ts = strOrNull(row.ts);
+        rec.last_status = strOrNull(row.status);
+        rec.last_ticket = strOrNull(row.ticket_id);
+      }
+    }
+    let sites = [...map.values()];
+    if (q) sites = sites.filter((s) => s.site.toLowerCase().includes(q));
+    sites.sort((a, b) => b.last_epoch - a.last_epoch || a.site.localeCompare(b.site));
+    return res.json({
+      ok: true,
+      generated_at: new Date().toISOString(),
+      total: sites.length,
+      sites: sites.slice(0, limit).map(({ last_epoch, ...rest }) => rest),
+    });
+  });
+
+  app.get('/api/v1/site/:name', (req, res) => {
+    const name = String(req.params.name || '').trim();
+    if (!SITE_ARG_RE.test(name)) return res.status(400).json({ error: 'invalid site' });
+    const wanted = name.toLowerCase();
+    const rows = readDecisionRows()
+      .filter((row) => String(row.tower_site || '').trim().toLowerCase() === wanted)
+      .sort((a, b) => epochOf(b) - epochOf(a));
+    const recent = rows.slice(0, 25).map((row) => ticketSummary(row));
+    const tickets = new Set();
+    let needingHuman = 0;
+    for (const row of rows) {
+      if (row.ticket_id) tickets.add(String(row.ticket_id));
+      if (row.requires_human_review === true || String(row.status || '') === 'needs_human') needingHuman += 1;
+    }
+    const peak = readPeakQueue()
+      .filter((item) => String(item.tower_site || item.site || '').trim().toLowerCase() === wanted)
+      .map((item) => ({
+        ticket_id: strOrNull(item.ticket_id),
+        tower_site: strOrNull(item.tower_site),
+        enqueued_at: strOrNull(item.enqueued_at),
+        subject: strOrNull(item.subject),
+      }));
+    return res.json({
+      ok: true,
+      generated_at: new Date().toISOString(),
+      site: name,
+      counts: { records: rows.length, tickets: tickets.size, needing_human: needingHuman, peak_queued: peak.length },
+      peak,
+      recent,
+    });
+  });
+
+  // --- Security: a ticket the agent declined as a suspected injection, and who posted it -----
+  // The verdict comes from the decision log: the agent sets `suspected_prompt_injection` when it
+  // refuses an instruction found in ticket text. The transport facts come from inbound.jsonl,
+  // joined by ticket id; an injection from before that file existed simply has no origin.
+  function inboundByTicket() {
+    const map = new Map();
+    for (const row of parseJsonl(readLogText(CFG.inboundFile))) {
+      const id = row && row.ticket_id ? String(row.ticket_id) : '';
+      if (!id) continue;
+      const prev = map.get(id);
+      if (!prev || epochOf(row) >= epochOf(prev)) map.set(id, row);
+    }
+    return map;
+  }
+
+  function securityItems() {
+    const inbound = inboundByTicket();
+    const items = [];
+    for (const [id, row] of latestTickets()) {
+      if (!/^suspected_/.test(String(row.escalation_reason || ''))) continue;
+      const summary = ticketSummary(row);
+      const origin = inbound.get(id) || null;
+      items.push({
+        ticket_id: id,
+        ts: summary.ts,
+        age_s: summary.age_s,
+        status: summary.status,
+        subject: origin ? strOrNull(origin.subject) : null,
+        confidence: summary.confidence,
+        category: summary.category,
+        operator: summary.operator,
+        evidence: summary.evidence,
+        origin: origin ? {
+          received_at: strOrNull(origin.ts),
+          remote: strOrNull(origin.remote),
+          forwarded_for: strOrNull(origin.forwarded_for),
+          real_ip: strOrNull(origin.real_ip),
+          user_agent: strOrNull(origin.user_agent),
+          source: strOrNull(origin.source),
+          job_id: strOrNull(origin.job_id),
+          content_type: strOrNull(origin.content_type),
+          content_length: Number(origin.content_length) || 0,
+          body_sha256: strOrNull(origin.body_sha256),
+        } : null,
+      });
+    }
+    return items.sort((a, b) => a.age_s - b.age_s);
+  }
+
+  app.get('/api/v1/security', (req, res) => {
+    // Security detail is tech and above: a viewer sees the roster's read-only views, not who posted
+    // what to the webhook or from which address.
+    if (!['tech', 'lead'].includes(req.broker.role)) {
+      return res.status(403).json({ error: 'forbidden', detail: 'the security view needs the tech role' });
+    }
+    const limit = intArg(req.query.limit, 100, 1, 200);
+    const all = securityItems();
+    const posters = new Map();
+    for (const item of all) {
+      const key = (item.origin && item.origin.remote) || 'unknown';
+      posters.set(key, (posters.get(key) || 0) + 1);
+    }
+    return res.json({
+      ok: true,
+      generated_at: new Date().toISOString(),
+      total: all.length,
+      items: all.slice(0, limit),
+      posters: [...posters.entries()].map(([remote, count]) => ({ remote, count })).sort((a, b) => b.count - a.count),
+    });
+  });
+
+  // Live activity for the console: one event per new log line, polled server-side so the browser
+  // never touches the log files and a provider proxy cannot buffer a chunked response.
+  app.get('/api/v1/stream', (req, res) => {
+    if (shuttingDown) return res.status(503).json({ error: 'shutting down' });
+    res.status(200).set({
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    if (res.flushHeaders) res.flushHeaders();
+
+    const seen = new Set();
+    const order = [];
+    const remember = (id) => {
+      if (seen.has(id)) return false;
+      seen.add(id);
+      order.push(id);
+      while (order.length > 800) seen.delete(order.shift());
+      return true;
+    };
+    for (const event of allActivity().slice(0, 120)) remember(event.id);
+
+    const send = (event, data) => {
+      try { res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n'); } catch (_) { /* client gone */ }
+    };
+    // Same rule as the list: a viewer's stream never carries device or security events.
+    const streamRole = req.broker.role;
+    send('ready', { ok: true, now: new Date().toISOString() });
+
+    let closed = false;
+    const stop = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(poll);
+      clearInterval(beat);
+      eventStreams.delete(res);
+    };
+    const poll = setInterval(() => {
+      if (closed) return;
+      for (const event of allActivity().slice(0, 80)) {
+        if (!remember(event.id)) continue;
+        if (streamRole === 'viewer' && VIEWER_HIDDEN_SOURCES.has(String(event.source || ''))) continue;
+        send('activity', event);
+      }
+    }, 8000);
+    const beat = setInterval(() => {
+      if (closed) return;
+      try { res.write(': keepalive\n\n'); } catch (_) { stop(); }
+    }, 20000);
+
+    req.on('close', stop);
+    res.on('close', stop);
+    eventStreams.add(res);
+    return undefined;
+  });
+
   // --- Lead tools: the roster and its broker tokens -------------------------
   // A lead can link an address to a handle and hand a colleague a token without SSH, which is what
   // makes onboarding a tech a browser task. The token is returned once, in that lead's tab, and
@@ -3055,6 +3648,9 @@ function createApp() {
       body_sha256: shortHash(JSON.stringify(rawBody)),
       ticket_id: source === 'ticket' ? safeInline(rawBody.ticket_id, 64) : undefined,
     });
+    // Provenance for the console's Security view: who delivered this, and a hash to correlate
+    // with N8N. Written before the ticket is queued, so even a rejected duplicate is traceable.
+    recordInbound(req, source, rawBody, jobId);
 
     // Route to appropriate processor
     switch (source) {
@@ -3107,6 +3703,14 @@ async function gracefulShutdown(signal) {
 
   const watchdog = setTimeout(() => process.exit(1), CFG.shutdownGraceMs + 20000);
   watchdog.unref();
+
+  // A live console stream is an active connection, so close() would wait on it: end them first.
+  for (const stream of eventStreams) {
+    try { stream.end(); } catch (_) { /* already gone */ }
+  }
+  eventStreams.clear();
+  // Panes are interactive shells: end the sessions and their processes with the hub.
+  try { if (pane) pane.closeAll('shutdown'); } catch (_) { /* ignore */ }
 
   try { if (httpServer) { httpServer.close(); if (httpServer.closeIdleConnections) httpServer.closeIdleConnections(); } } catch (_) { /* ignore */ }
 
@@ -3172,7 +3776,8 @@ function startServer() {
 
   process.on('uncaughtException', (err) => fatal('uncaughtException', err));
   process.on('unhandledRejection', (reason) => fatal('unhandledRejection', reason));
-  process.on('exit', () => { try { killActiveChildrenSync('SIGTERM'); } catch (_) { /* ignore */ } });
+  process.on('exit', () => { try { killActiveChildrenSync('SIGTERM'); } catch (_) { /* ignore */ }
+    try { if (pane) pane.killAllSync(); } catch (_) { /* ignore */ } });
   process.on('SIGTERM', () => { gracefulShutdown('SIGTERM'); });
   process.on('SIGINT', () => { gracefulShutdown('SIGINT'); });
 
@@ -3185,6 +3790,29 @@ function startServer() {
   }
   if (CFG.fetchLoopbackOnly) log('NOC_FETCH_LOOPBACK_ONLY=1: outbound fetch is limited to loopback addresses');
 
+  pane = createPane({
+    cfg: {
+      enabled: CFG.paneEnabled,
+      command: CFG.paneCommand,
+      args: CFG.paneArgs,
+      cols: CFG.paneCols,
+      rows: CFG.paneRows,
+      maxSessions: CFG.paneMaxSessions,
+      idleMs: CFG.paneIdleMs,
+      maxMs: CFG.paneMaxMs,
+      detachGraceMs: CFG.paneDetachGraceMs,
+      envExtra: CFG.paneEnvExtra,
+      dir: CFG.paneDir,
+      publicUrl: CFG.oauth.publicUrl,
+    },
+    log,
+    authorize: paneAuthorize,
+    auditFile: CFG.paneAuditFile,
+    repoRoot: REPO_ROOT,
+  });
+  pane.load();
+  if (CFG.paneEnabled && !pane.enabled) log('Agent pane configured but unavailable', { reason: pane.reason });
+
   const app = createApp();
   httpServer = app.listen(CFG.port, CFG.bind, () => {
     const addr = httpServer.address();
@@ -3196,6 +3824,16 @@ function startServer() {
     checkPendingTrackingOnStartup();
     loadQuotaState();
     scheduleNextPeakCheck();
+  });
+  // The pane is the only upgrade this server serves; every other path is dropped, as before.
+  httpServer.on('upgrade', (req, socket, head) => {
+    let pathname = '';
+    try { pathname = new URL(req.url, 'http://hub.invalid').pathname; } catch (_) { /* malformed */ }
+    if (pathname !== PANE_PATH || !pane) { socket.destroy(); return; }
+    Promise.resolve(pane.handleUpgrade(req, socket, head)).catch((err) => {
+      log('Pane upgrade failed', { error: errSummary(err) });
+      try { socket.destroy(); } catch (_) { /* already gone */ }
+    });
   });
   httpServer.requestTimeout = 30000;
   httpServer.headersTimeout = 20000;

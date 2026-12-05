@@ -280,9 +280,12 @@ the pack, a commit or chat; `python3 scripts/team.py token revoke <id>` ends one
 
 ## 8c. The browser dashboard
 
-The hub also serves a team page at `/ui/` from the webhook server itself: claims, queue, breaker and a
-handoff draft, with the reader's own token pasted into the page (see [team.md](team.md)). Nothing extra
-has to be installed for it, and it is off the public internet like everything else here.
+The hub also serves the team console at `/ui/` from the webhook server itself: Overview, Inbox (the
+tickets the agent escalated, with its evidence), Activity (a live feed of every decision), Sites,
+Security (any ticket whose text tried to instruct the agent, traced back to the delivery that carried
+it), claims, queue, breaker, a handoff draft, and the roster for a lead (see [team.md](team.md)). With
+sign-in off it takes the reader's own token pasted into the page. Nothing extra has to be installed for
+it, it adds no model quota, and it is off the public internet like everything else here.
 
 To use it over the hub's name, point the certificate's proxy at the webhook port instead of the default
 upstream, then re-render the Caddy block:
@@ -308,6 +311,47 @@ Keep the port bound to loopback or the hub's LAN address (`WEBHOOK_BIND`) and do
 is a static shell, but the token it asks for is the key to every tool the person's role can reach. A
 browser that reaches the hub over plain HTTP sends that token in the clear, so use the certificate, or a
 VPN, or both.
+
+### The agent pane (optional)
+
+**Agent** in the rail gives each tech and lead a private terminal on the hub running the team's own
+agent CLI — the answer to "the ticket agent has free quota, but I want my own session" without
+inventing a second agent. It needs two things this hub does not install by default:
+
+```bash
+(cd server && npm ci)            # adds node-pty and ws; node-pty compiles, so build-essential + python3
+# .env:
+# PANE_ENABLED=1
+# PANE_COMMAND=freebuff           # or the harness you want a tech to have
+sudo systemctl restart noc-agent
+```
+
+It also requires the Google sign-in below: the pane is a WebSocket, and a browser cannot put a header
+on one, so the signed session cookie is the only credential it accepts. Without sign-in the check
+refuses to start with `PANE_ENABLED` set, rather than fall back to the token box.
+
+What the pane is and is not, before you turn it on:
+
+- **Private per person.** Each handle gets `<NOC_STATE_DIR>/pane/<handle>/` with its own `HOME` and
+  `TMPDIR`, created 0700. The relay pipes bytes and stores no transcript; the ring buffer that replays
+  the screen after a reload lives in memory and dies with the session.
+- **It cannot change a device.** The pane environment is an allowlist that always refuses
+  `NOC_WRITE_*`, the credential passphrase, hub secrets and anything secret-looking, even when
+  `PANE_ENV` names it. Device work stays with the batch agent and the gated executors.
+- **The CLI runs as the hub's user.** `PANE_COMMAND` is the seam for OS-level separation: point it at
+  your own wrapper (for example `systemd-run --uid=<pane user> --pipe …`) if you want the pane in a
+  different account, and own that unit yourself.
+- **Limits are the point.** One session per person (a second tab takes the first over), `PANE_MAX_SESSIONS`
+  at once across the hub, `PANE_IDLE_MINUTES` (20) without input, `PANE_MAX_HOURS` (3) per session, and
+  `PANE_DETACH_GRACE_SECONDS` (120) for a closed tab. Every open, refusal and close is a line in
+  `<NOC_LOG_DIR>/pane_audit.jsonl`; a refusal names its reason (`unauthenticated`, `role`, `origin`,
+  `capacity`).
+- **Restart behaviour.** Panes end with the service. A tech mid-thought loses the session, not the
+  files they saved in their directory.
+
+The page bundles its terminal renderer (`server/ui/vendor/`, xterm.js + canvas and fit addons, MIT). A
+hub updating an existing install must re-run `npm ci` in `server/` or the check reports the pane closed
+for a missing module, and the view says so instead of failing silently.
 
 ### Google sign-in (optional, recommended before you onboard techs)
 

@@ -4,25 +4,28 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>NOC Agent — Team</title>
+<meta name="color-scheme" content="dark">
+<title>NOC Agent — Console</title>
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="vendor/xterm.css">
+<script src="vendor/xterm.js" defer></script>
+<script src="vendor/addon-canvas.js" defer></script>
+<script src="vendor/addon-fit.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
-<header class="bar">
-  <h1>NOC Agent <span class="sub">team state</span></h1>
-  <div class="bar-right">
-    <span id="identity" class="identity" hidden></span>
-    <button id="refresh" type="button" class="ghost" hidden>Refresh</button>
-    <button id="signout" type="button" class="ghost" hidden>Sign out</button>
-  </div>
-</header>
+<a class="skip" href="#main">Skip to content</a>
 
-<main>
-  <!-- Nothing on this page is data until a session (or, without sign-in, a token) arrives: the
-       shell is static, every value below is fetched from /api/v1 as the signed-in person. -->
-  <section id="signin" class="card" hidden>
-    <h2>Sign in</h2>
+<!-- Nothing on this page is data until a session (or, without sign-in, a token) arrives: the shell
+     is static, every value is fetched from /api/v1 as the signed-in person, and no value is ever
+     rendered as HTML. -->
+<section id="signin" class="gate" hidden>
+  <div class="gate-card">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">NOC Agent</span>
+    </div>
+    <h1>Sign in</h1>
     <div id="signin-google" hidden>
       <p class="muted">
         Use your company Google account. The hub keeps the sign-in on its own side and gives this
@@ -39,115 +42,311 @@
       <div class="row">
         <input id="token" type="password" autocomplete="off" spellcheck="false"
                placeholder="noc_&hellip;" aria-label="Team token">
-        <button id="signin-button" type="button">Sign in</button>
+        <button id="signin-button" type="button" class="button">Sign in</button>
       </div>
     </div>
     <p id="signin-error" class="error" role="alert" hidden></p>
     <noscript><p class="error">This page needs JavaScript; it is served from this host only.</p></noscript>
-  </section>
+  </div>
+</section>
 
-  <!-- A verified company account that is not on the roster gets this and nothing else. -->
-  <section id="guest" class="card" hidden>
-    <h2>Signed in, not on the roster</h2>
+<!-- A verified company account that is not on the roster gets this and nothing else. -->
+<section id="guest" class="gate" hidden>
+  <div class="gate-card">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">NOC Agent</span>
+    </div>
+    <h1>Signed in, not on the roster</h1>
     <dl id="guest-facts" class="facts"></dl>
     <p class="muted">
       This account is not on the NOC roster, so the hub shows it no team state: no claims, no
-      queue, no ticket ids. Ask a lead to add you (<code>python3 scripts/team.py add &lt;handle&gt;
-      --name "Your Name" --role tech</code>, then <code>team.py set-email</code>), and reload.
+      queue, no ticket ids. Ask a lead to add you
+      (<code>python3 scripts/team.py add &lt;handle&gt; --name "Your Name" --role tech</code>, then
+      <code>team.py set-email</code>), and reload.
     </p>
-  </section>
+    <button id="guest-signout" type="button" class="button ghost">Sign out</button>
+  </div>
+</section>
 
-  <section id="dash" hidden>
-    <div class="grid">
-      <article class="card">
-        <h2>Service</h2>
-        <dl id="service-facts" class="facts"></dl>
-      </article>
-      <article class="card">
-        <h2>Queue</h2>
-        <dl id="queue-facts" class="facts"></dl>
-      </article>
-      <article class="card">
-        <h2>Autonomy</h2>
-        <dl id="autonomy-facts" class="facts"></dl>
-      </article>
+<div id="app" class="app" hidden>
+  <aside class="rail">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">NOC Agent</span>
     </div>
+    <nav id="nav" class="nav" aria-label="Sections"></nav>
+    <div class="rail-foot">
+      <div id="identity" class="identity" hidden></div>
+      <button id="signout" type="button" class="ghost small" hidden>Sign out</button>
+    </div>
+  </aside>
 
-    <article class="card">
-      <h2>Claimed tickets</h2>
-      <p class="muted">One holder per ticket. A claim is advisory to Sonar: it stops a colleague
-        or the batch from working the same ticket, and it expires on its own.</p>
-      <div id="claim-row" class="row" hidden>
-        <input id="claim-ticket" type="text" autocomplete="off" spellcheck="false"
-               placeholder="ticket id" aria-label="Ticket id" size="18">
-        <input id="claim-note" type="text" autocomplete="off" spellcheck="false"
-               placeholder="what you are doing (optional)" aria-label="Claim note" size="36">
-        <button id="claim-button" type="button">Claim</button>
+  <div class="shell">
+    <header class="topbar">
+      <div class="topbar-title">
+        <h1 id="view-title">Overview</h1>
+        <p id="view-sub" class="muted">What the agent is doing right now.</p>
       </div>
-      <p id="claim-error" class="error" role="alert" hidden></p>
-      <table id="claims">
-        <thead>
-          <tr><th>Ticket</th><th>Holder</th><th>Until</th><th>Note</th><th></th></tr>
-        </thead>
-        <tbody id="claims-body"></tbody>
-      </table>
-      <p id="claims-empty" class="muted" hidden>Nothing claimed right now.</p>
-    </article>
+      <div class="topbar-tools">
+        <span id="live" class="live" hidden><span class="live-dot"></span>live</span>
+        <button id="refresh" type="button" class="ghost small" hidden>Refresh</button>
+      </div>
+    </header>
 
-    <article id="handoff-card" class="card" hidden>
-      <h2>Shift handoff</h2>
-      <p class="muted">A draft only: nothing is posted anywhere and the record is unchanged.</p>
-      <div class="row">
-        <button id="handoff-button" type="button">Draft the handoff</button>
-      </div>
-      <div id="handoff" hidden>
-        <h3>In progress</h3>
-        <ul id="handoff-claims"></ul>
-        <h3>Ticket outcomes</h3>
-        <p id="handoff-statuses" class="facts"></p>
-        <h3>Worth reading</h3>
-        <ul id="handoff-decisions"></ul>
-        <h3>Queued for the peak window</h3>
-        <ul id="handoff-peak"></ul>
-      </div>
-    </article>
+    <main id="main">
+      <section id="view-overview" class="view" hidden>
+        <div class="tiles">
+          <article class="tile">
+            <p class="tile-label">Tickets waiting</p>
+            <p id="tile-pending" class="tile-value">—</p>
+            <p id="tile-pending-sub" class="tile-sub">queue</p>
+          </article>
+          <article class="tile">
+            <p class="tile-label">Agent</p>
+            <p id="tile-agent" class="tile-value">—</p>
+            <p id="tile-agent-sub" class="tile-sub">idle</p>
+          </article>
+          <article class="tile">
+            <p class="tile-label">Needs a human</p>
+            <p id="tile-inbox" class="tile-value">—</p>
+            <p id="tile-inbox-sub" class="tile-sub">open items</p>
+          </article>
+          <article class="tile">
+            <p class="tile-label">Circuit breaker</p>
+            <p id="tile-breaker" class="tile-value">—</p>
+            <p id="tile-breaker-sub" class="tile-sub">autonomy</p>
+          </article>
+        </div>
 
-    <!-- Lead only: the roster and its broker tokens, so onboarding never needs a shell. -->
-    <article id="lead-card" class="card" hidden>
-      <h2>Roster</h2>
-      <p class="muted">Who a Google account signs in as. Linking an address to a handle is what
-        turns a verified account into a role; a member without one is only a guest.</p>
-      <table id="members">
-        <thead><tr><th>Handle</th><th>Name</th><th>Role</th><th>Email</th><th>Status</th></tr></thead>
-        <tbody id="members-body"></tbody>
-      </table>
+        <div class="cols">
+          <article class="card">
+            <div class="card-head">
+              <h2>Needs a human</h2>
+              <button type="button" class="link" data-goto="inbox">open inbox</button>
+            </div>
+            <ul id="overview-inbox" class="feed"></ul>
+            <p id="overview-inbox-empty" class="muted empty" hidden>Nothing waiting on a person.</p>
+          </article>
+          <article class="card">
+            <div class="card-head">
+              <h2>Latest activity</h2>
+              <button type="button" class="link" data-goto="activity">full feed</button>
+            </div>
+            <ul id="overview-activity" class="feed"></ul>
+            <p id="overview-activity-empty" class="muted empty" hidden>No decisions logged yet.</p>
+          </article>
+        </div>
 
-      <h2 class="spaced">Broker tokens</h2>
-      <p class="muted">A token lets that person's agent reach the hub. It is shown once, here, and
-        the hub stores only its SHA-256; revoking one takes effect on the next call.</p>
-      <div class="row">
-        <input id="token-handle" type="text" autocomplete="off" spellcheck="false"
-               placeholder="handle" aria-label="Handle" size="14">
-        <input id="token-label" type="text" autocomplete="off" spellcheck="false"
-               placeholder="which machine (optional)" aria-label="Token label" size="28">
-        <button id="token-button" type="button">Issue token</button>
-      </div>
-      <p id="token-error" class="error" role="alert" hidden></p>
-      <div id="token-once" class="card inset" hidden>
-        <p class="muted">Copy it now. It is not shown again.</p>
-        <p><code id="token-value"></code></p>
-      </div>
-      <table id="tokens">
-        <thead><tr><th>Id</th><th>Handle</th><th>State</th><th>Expires</th><th>Label</th><th></th></tr></thead>
-        <tbody id="tokens-body"></tbody>
-      </table>
-      <p id="tokens-empty" class="muted" hidden>No tokens issued yet.</p>
-    </article>
-  </section>
-</main>
+        <article class="card">
+          <div class="card-head">
+            <h2>Claimed tickets</h2>
+            <span class="muted small">one holder per ticket; a claim expires on its own</span>
+          </div>
+          <div id="claim-row" class="row" hidden>
+            <input id="claim-ticket" type="text" autocomplete="off" spellcheck="false"
+                   placeholder="ticket id" aria-label="Ticket id" size="18">
+            <input id="claim-note" type="text" autocomplete="off" spellcheck="false"
+                   placeholder="what you are doing (optional)" aria-label="Claim note" size="36">
+            <button id="claim-button" type="button" class="button">Claim</button>
+          </div>
+          <p id="claim-error" class="error" role="alert" hidden></p>
+          <table class="table" id="claims">
+            <thead><tr><th>Ticket</th><th>Holder</th><th>Until</th><th>Note</th><th></th></tr></thead>
+            <tbody id="claims-body"></tbody>
+          </table>
+          <p id="claims-empty" class="muted empty" hidden>Nothing claimed right now.</p>
+        </article>
 
-<footer class="bar">
-  <span id="status" class="muted" aria-live="polite"></span>
-</footer>
+        <article id="handoff-card" class="card" hidden>
+          <div class="card-head">
+            <h2>Shift handoff</h2>
+            <button id="handoff-button" type="button" class="button ghost small">Draft the handoff</button>
+          </div>
+          <p class="muted small">A draft only: nothing is posted anywhere and the record is unchanged.</p>
+          <div id="handoff" class="handoff" hidden>
+            <h3>In progress</h3>
+            <ul id="handoff-claims"></ul>
+            <h3>Ticket outcomes</h3>
+            <p id="handoff-statuses" class="facts"></p>
+            <h3>Worth reading</h3>
+            <ul id="handoff-decisions"></ul>
+            <h3>Queued for the peak window</h3>
+            <ul id="handoff-peak"></ul>
+          </div>
+        </article>
+      </section>
+
+      <section id="view-inbox" class="view" hidden>
+        <div class="toolbar">
+          <input id="inbox-q" type="search" autocomplete="off" spellcheck="false"
+                 placeholder="Filter by ticket, site, reason or category" aria-label="Filter the inbox">
+          <div class="chips" id="inbox-chips" role="group" aria-label="Filter">
+            <button type="button" class="chip on" data-inbox-filter="all">All</button>
+            <button type="button" class="chip" data-inbox-filter="needs_human">Needs review</button>
+            <button type="button" class="chip" data-inbox-filter="queued_for_peak">Peak queue</button>
+          </div>
+          <span id="inbox-count" class="muted small"></span>
+        </div>
+        <div class="split">
+          <ul id="inbox-list" class="list"></ul>
+          <article id="inbox-detail" class="card detail" hidden></article>
+        </div>
+        <p id="inbox-empty" class="muted empty" hidden>Nothing waiting on a person. The agent is handling it.</p>
+      </section>
+
+      <section id="view-activity" class="view" hidden>
+        <div class="toolbar">
+          <input id="activity-q" type="search" autocomplete="off" spellcheck="false"
+                 placeholder="Filter the feed" aria-label="Filter the feed">
+          <div class="chips" id="activity-chips" role="group" aria-label="Source">
+            <button type="button" class="chip on" data-source="all">Everything</button>
+            <button type="button" class="chip" data-source="ticket">Tickets</button>
+            <button type="button" class="chip" data-source="device" data-min-role="tech">Devices</button>
+            <button type="button" class="chip" data-source="security" data-min-role="tech">Security</button>
+            <button type="button" class="chip" data-source="governance">Governance</button>
+          </div>
+          <span id="activity-count" class="muted small"></span>
+        </div>
+        <ul id="activity-list" class="feed big"></ul>
+        <p id="activity-empty" class="muted empty" hidden>No decisions logged yet.</p>
+      </section>
+
+      <section id="view-sites" class="view" hidden>
+        <div class="toolbar">
+          <input id="sites-q" type="search" autocomplete="off" spellcheck="false"
+                 placeholder="Search a tower site" aria-label="Search a tower site">
+          <span id="sites-count" class="muted small"></span>
+        </div>
+        <div class="split">
+          <table class="table" id="sites">
+            <thead><tr><th>Site</th><th>Tickets</th><th>Needs a human</th><th>Last outcome</th><th>Last seen</th></tr></thead>
+            <tbody id="sites-body"></tbody>
+          </table>
+          <article id="site-detail" class="card detail" hidden></article>
+        </div>
+        <p id="sites-empty" class="muted empty" hidden>No site history yet.</p>
+      </section>
+
+      <section id="view-security" class="view" hidden>
+        <div class="tiles">
+          <article class="tile">
+            <p class="tile-label">Suspected injections</p>
+            <p id="sec-total" class="tile-value">—</p>
+            <p class="tile-sub">declined by the agent</p>
+          </article>
+          <article class="tile">
+            <p class="tile-label">Distinct posters</p>
+            <p id="sec-posters" class="tile-value">—</p>
+            <p class="tile-sub">addresses that delivered them</p>
+          </article>
+          <article class="tile">
+            <p class="tile-label">Last seen</p>
+            <p id="sec-last" class="tile-value">—</p>
+            <p class="tile-sub">most recent attempt</p>
+          </article>
+          <article class="tile">
+            <p class="tile-label">Traceable</p>
+            <p id="sec-origin" class="tile-value">—</p>
+            <p class="tile-sub">matched to a webhook delivery</p>
+          </article>
+        </div>
+        <div class="split">
+          <div class="stack">
+            <div class="toolbar">
+              <input id="security-q" type="search" autocomplete="off" spellcheck="false"
+                     placeholder="Filter by ticket, subject, poster or address" aria-label="Filter the security list">
+              <span id="security-count" class="muted small"></span>
+            </div>
+            <table class="table" id="security-table">
+              <thead><tr><th>Ticket</th><th>Subject</th><th>Poster</th><th>In</th></tr></thead>
+              <tbody id="security-body"></tbody>
+            </table>
+            <p id="security-empty" class="muted empty" hidden>No injection attempts on record.</p>
+          </div>
+          <article id="security-detail" class="card detail" hidden></article>
+        </div>
+      </section>
+
+      <!-- Your own agent, in your own session. The terminal is a real pty on the hub; nothing on this
+           page stores what it shows, and nobody else's session is reachable from here. -->
+      <section id="view-agent" class="view" hidden>
+        <div class="pane-bar">
+          <div class="pane-meta">
+            <span id="pane-dot" class="pane-dot" aria-hidden="true"></span>
+            <strong id="pane-state">Not connected</strong>
+            <span id="pane-where" class="muted small"></span>
+          </div>
+          <div class="pane-actions">
+            <span id="pane-limits" class="muted small"></span>
+            <button id="pane-end" type="button" class="button ghost small" hidden>End session</button>
+          </div>
+        </div>
+        <div class="pane-frame">
+          <div id="pane-term" class="pane-term" role="application" aria-label="Your agent session"></div>
+          <div id="pane-cover" class="pane-cover">
+            <h2 id="pane-cover-title">Your own agent, your own session</h2>
+            <p id="pane-cover-text" class="muted">
+              A private terminal on the hub, running the team's agent CLI in a directory only you can see.
+              Nothing it shows is stored on the hub and no other tech can attach to it.
+            </p>
+            <button id="pane-open" type="button" class="button">Open a session</button>
+            <p id="pane-cover-note" class="muted small" hidden></p>
+          </div>
+        </div>
+        <p class="muted small pane-foot">
+          Runs as you: your home, your workspace, your model context. It cannot change devices — the write
+          flags and the credential passphrase are never in a pane's environment — and the hub records when
+          a session opened and closed, not what you typed.
+        </p>
+      </section>
+
+      <section id="view-roster" class="view" hidden>
+        <article class="card">
+          <div class="card-head">
+            <h2>Roster</h2>
+            <span class="muted small">who a Google account signs in as</span>
+          </div>
+          <p class="muted small">Linking an address to a handle is what turns a verified account into
+            a role; a member without one is only a guest.</p>
+          <table class="table" id="members">
+            <thead><tr><th>Handle</th><th>Name</th><th>Role</th><th>Email</th><th>Status</th></tr></thead>
+            <tbody id="members-body"></tbody>
+          </table>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h2>Broker tokens</h2>
+            <span class="muted small">shown once, stored as a SHA-256</span>
+          </div>
+          <p class="muted small">A token lets that person's agent reach the hub. Revoking one takes
+            effect on the next call.</p>
+          <div class="row">
+            <input id="token-handle" type="text" autocomplete="off" spellcheck="false"
+                   placeholder="handle" aria-label="Handle" size="14">
+            <input id="token-label" type="text" autocomplete="off" spellcheck="false"
+                   placeholder="which machine (optional)" aria-label="Token label" size="28">
+            <button id="token-button" type="button" class="button">Issue token</button>
+          </div>
+          <p id="token-error" class="error" role="alert" hidden></p>
+          <div id="token-once" class="card inset" hidden>
+            <p class="muted small">Copy it now. It is not shown again.</p>
+            <p><code id="token-value"></code></p>
+          </div>
+          <table class="table" id="tokens">
+            <thead><tr><th>Id</th><th>Handle</th><th>State</th><th>Expires</th><th>Label</th><th></th></tr></thead>
+            <tbody id="tokens-body"></tbody>
+          </table>
+          <p id="tokens-empty" class="muted empty" hidden>No tokens issued yet.</p>
+        </article>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <span id="status" class="muted small" aria-live="polite"></span>
+    </footer>
+  </div>
+</div>
 </body>
 </html>

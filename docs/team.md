@@ -300,7 +300,7 @@ At the end of a shift, `python3 scripts/handoff.py draft` prints what is claimed
 
 ## The dashboard (on the hub)
 
-The hub serves a page at `/ui/` (the bare host name redirects to it): who is on, what is claimed, the queue, the breaker, a shift handoff drafted on demand, and — for a lead — the roster and its broker tokens. It is the browser view of the same team state the scripts write.
+The hub serves a console at `/ui/` (the bare host name redirects to it): Overview, Inbox, Activity, Sites and — for a lead — Roster. It is the browser view of the same team state and decision log the scripts write: the queue and breaker, what is claimed, the tickets the agent escalated with the evidence behind them, a live feed of every decision, device action and governance event, site history, and a shift handoff drafted on demand.
 
 **Sign-in is Google, and it is opt-in.** With every `HUB_OAUTH_*`/`HUB_PUBLIC_URL`/`HUB_SESSION_SECRET` value set ([config.md](config.md)), `/ui/` asks for a company Google account and the server keeps the session; unset, the page asks for a pasted team token exactly as it did before. A partly configured group refuses to start rather than fall back to the weaker way in. Client setup and the redirect URI are [central-hub.md](central-hub.md) step 8c.
 
@@ -308,9 +308,28 @@ The hub serves a page at `/ui/` (the bare host name redirects to it): who is on,
 |---|---|
 | Not signed in | the sign-in page; `/ui/` and `/` redirect there and `/api/v1` answers 401 |
 | Signed in, company domain, **not on the roster** | their own address, whether the service is up, and "ask a lead". No claims, no queue, no ticket ids |
-| `viewer` | service, queue, breaker and the claims table, read-only |
-| `tech` | the above, plus claiming and releasing, feedback and the handoff draft |
+| `viewer` | the read-only views: overview, inbox, activity and sites — outcomes only, with device actions and security detail filtered out |
+| `tech` | the above, plus claiming and releasing, feedback, the handoff draft and **Agent** (their own pane) |
 | `lead` | the above, plus force-releasing someone else's claim, the roster, and issuing or revoking broker tokens |
+
+**What each view reads.** Every view is a read of files the service already writes, so the console adds no bookkeeping of its own and no minute of model quota:
+
+| View | Endpoint | Source |
+|---|---|---|
+| Overview | `/api/v1/state`, `/api/v1/inbox`, `/api/v1/activity` | claims, queue, breaker, decision log |
+| Inbox | `/api/v1/inbox` | the newest outcome per ticket, while that outcome still needs a person |
+| Activity | `/api/v1/activity`, `/api/v1/stream` | decision log, governance audit, device audit |
+| Sites | `/api/v1/sites`, `/api/v1/site/<name>` | decision log and the peak queue |
+| Security | `/api/v1/security` | decision log, joined to `inbound.jsonl` by ticket id |
+| Agent | `/api/v1/pane`, `/ws/pane` | a live pty per person (not a file): the only view that runs something |
+| Roster | `/api/v1/members`, `/api/v1/tokens` | the roster file and the token records |
+
+- **A ticket leaves the inbox by itself.** Its latest `batch_result` is its state, so a later settled outcome (a bounce, a close, a category) drops it without a separate resolved flag. Evidence lines come along, and **Copy agent brief** turns one item into a ready prompt for your own agent.
+- **The feed is a stream, not a poll.** `/api/v1/stream` is server-sent events; the server rebuilds the feed from the log every 8 seconds and pushes only what is new, so the browser never reads a file. If the stream drops, the page still refreshes on its own.
+- **Links carry the selection.** `#inbox/<ticket>`, `#sites/<site>` and `#security/<ticket>` open that item, so a tech can paste a link to a colleague instead of describing it.
+- **Your own agent (the pane).** With `PANE_ENABLED=1` a tech or lead gets **Agent** in the rail: a real terminal on the hub running the team's agent CLI, in a directory of their own (`<state dir>/pane/<handle>/`, 0700, with its own `HOME`), so their conversation, session files and credentials never cross with anyone else's. Walking into the view opens a session; a reload inside two minutes reattaches the same one and replays the screen. `NOC_WRITE_*` and the credential passphrase are never in a pane's environment, so no device change can be planned from inside one; the hub records when a session opened, who opened it and why it closed (`pane_audit.jsonl`), never what was typed. Closing the tab is not ending the session, so **End session** is the button that stops it; idle sessions close themselves after 20 minutes and every session after 3 hours. It is the one thing on this hub that spends model quota, and it spends the person's own.
+- **Security detail is tech and above.** The Security view and `/api/v1/security` answer 403 below `tech`, and a viewer's activity feed and stream carry no `device` or `security` events (which host, which write, which operator, who posted what), filtered on the server rather than hidden in the page. A viewer sees what the NOC decided, not the infrastructure it was decided about.
+- **A suspected injection is traceable.** When the agent declines an instruction found in ticket text it records `escalation_reason: suspected_prompt_injection`; the Security view joins that verdict to the delivery that carried it — posting address, `X-Forwarded-For` / `X-Real-IP` when the poster sends them, user agent, webhook source, job id, byte count, payload hash and the subject. Every webhook delivery leaves one line in `<state>/inbound.jsonl` for exactly this. The ticket body is never stored there (see below), so the panel shows the facts plus whatever the agent quoted in its evidence, and **Copy incident** turns one attempt into plain text for whoever owns security.
 
 - **Linking a Google account to a handle.** A lead runs `python3 scripts/team.py set-email <handle> <address>` (or `add … --email`). One address maps to one member and the person cannot claim their own; the role is re-read from the roster on every request, so a demotion or a `disable` lands on their next click.
 - **Sessions.** A signed cookie (`__Host-noc_session`, HttpOnly, Secure, SameSite=Lax, 8 hours by default, `HUB_SESSION_TTL_HOURS`) with the verified address inside and nothing else: no OAuth token and no ID token ever reaches the browser, and the client secret is only used in the server-to-server code exchange.
@@ -330,5 +349,6 @@ Nothing about a page changes the privacy rule: the dashboard shows claims, queue
 
 - A claim is advisory to a person editing Sonar directly; it cannot stop that.
 - Two machines with no hub (`NOC_BROKER_URL` unset) each keep their own claim file, so claims are shared on the hub and on a single box, not between two laptops.
-- The dashboard reads and changes team state only. It is not a ticket console: tickets are still read, categorised and commented in Sonar, and the page has no view of ticket bodies.
+- The console shows what the agent decided about a ticket — status, site, confidence, evidence — not the ticket itself. Subjects, descriptions and comments are still read in Sonar, and the page never fetches a ticket body.
+- The Security view traces a delivery, not a person. The poster address is whoever opened the webhook connection — N8N, or a proxy in front of it — and only a forwarded header moves that further back. Correlating a ticket to a human still means asking N8N and Sonar, and `inbound.jsonl` keeps 2000 lines after 8 MB rather than growing without limit.
 - Broker tokens are bearer tokens. Revoking one is immediate, but a token copied off a machine works until it expires or is revoked; there is no per-request hardware binding.
