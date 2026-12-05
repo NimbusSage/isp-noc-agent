@@ -139,6 +139,17 @@ export const toolSchemas: Record<string, ToolShape> = {
     deviceId: DeviceIdSchema,
     routerOsVersion: z.enum(['ros6', 'ros7']).optional(),
   },
+  // Operator-built temp objects have free-form comments, so the tag-based
+  // rollback cannot see them. This undo matches the exact /30 instead.
+  'temp-ospf-remove': {
+    incidentId: IncidentIdSchema,
+    host: Ipv4Schema,
+    deviceId: DeviceIdSchema,
+    address: Slash30Schema,
+    network: Slash30Schema,
+    routerOsVersion: z.literal('ros7').optional(),
+    execute: z.boolean().default(false),
+  },
   'temp-mt-flip': {
     incidentId: IncidentIdSchema,
     host: Ipv4Schema,

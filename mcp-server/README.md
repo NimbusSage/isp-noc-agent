@@ -221,7 +221,7 @@ The temporary-site executor is live-proven end to end.
 
 The read-only planners are `temp-ospf-plan` and `temp-radio-plan`.
 
-The gated executors are `temp-radio-apply` and `temp-radio-rollback` (airOS over SSH), `temp-ospf-apply` and `temp-ospf-rollback` (RouterOS), and `temp-mt-flip`, `temp-mt-rollback`, `temp-mt-bounce`, `temp-mt-alias`, `temp-mt-alias-remove`, and `temp-ap-wds`.
+The gated executors are `temp-radio-apply` and `temp-radio-rollback` (airOS over SSH), `temp-ospf-apply`, `temp-ospf-rollback` and `temp-ospf-remove` (RouterOS), and `temp-mt-flip`, `temp-mt-rollback`, `temp-mt-bounce`, `temp-mt-alias`, `temp-mt-alias-remove`, and `temp-ap-wds`.
 
 Every write is off by default. All five of the following are required: `execute: true` in the call; `TEMP_SITE_WRITE_ENABLED` in the environment; the transport flag for the device family (`TEMP_SITE_AIROS_TRANSPORT`, `TEMP_SITE_ROUTEROS_TRANSPORT`, or `TEMP_SITE_MT_TRANSPORT`); `TEMP_SITE_ALLOWED_HOSTS` listing the target host; and an exact-device credential binding for the ID and host.
 
