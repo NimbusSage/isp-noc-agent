@@ -302,6 +302,38 @@
         </p>
       </section>
 
+      <!-- Shared cards for one incident, and a plan you can hand to your own agent. -->
+      <section id="view-board" class="view" hidden>
+        <div class="board-layout">
+          <aside class="card board-side">
+            <div class="card-head">
+              <h2>Boards</h2>
+              <span class="muted small" id="board-count"></span>
+            </div>
+            <div id="board-list" class="board-items"></div>
+            <form id="board-new" class="board-new" data-role="tech">
+              <input id="board-title" type="text" maxlength="80" placeholder="New board: TWR-012 at night" autocomplete="off">
+              <input id="board-site" type="text" maxlength="60" placeholder="Site, if any" autocomplete="off">
+              <button class="button small" type="submit">Create</button>
+            </form>
+            <div class="board-handoff" id="board-handoff-box" hidden>
+              <button class="button small" id="board-handoff" type="button">Hand to my agent</button>
+              <button class="button small ghost" id="board-copy" type="button">Copy plan</button>
+              <p class="muted small" id="board-handoff-note"></p>
+            </div>
+          </aside>
+
+          <div class="board-main">
+            <div class="card-head board-main-head">
+              <h2 id="board-name">No board yet</h2>
+              <span class="muted small" id="board-meta">Pick a board, or make one for the ticket you are working.</span>
+            </div>
+            <div class="board-columns" id="board-columns"></div>
+            <p class="muted empty" id="board-empty" hidden>No boards yet. A board is a whiteboard for one incident: what you learned, what you suspect, what you do next.</p>
+          </div>
+        </div>
+      </section>
+
       <!-- Three small games. Nothing here is operational; the only thing that leaves the page is a
            score, and a leaderboard keeps one best run per person. -->
       <section id="view-arcade" class="view" hidden>

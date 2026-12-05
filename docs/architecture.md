@@ -308,11 +308,12 @@ NocAgent/
 │   │   └── style.css
 │   ├── arcade.js
 │   ├── batch_prompt_template.md
+│   ├── boards.js
 │   ├── index.js
 │   ├── package-lock.json
 │   ├── package.json
 │   ├── pane.js
-│   └── (3 test files)                        # matching *.test.mjs
+│   └── (4 test files)                        # matching *.test.mjs
 ├── site-pack/                                # Your organization's own data; only the README and examples are tracked
 │   ├── example/                              # Fictional example data files to copy and fill in
 │   │   ├── bgp-rr-map.example.json

@@ -23,6 +23,7 @@ const net = require('net');
 
 const { createPane, PANE_PATH } = require('./pane');
 const { createArcade } = require('./arcade');
+const { createBoards, writePlanFile } = require('./boards');
 
 const REPO_ROOT = path.join(__dirname, '..');
 const UI_DIR = path.join(__dirname, 'ui');
@@ -526,6 +527,10 @@ function collectChecks(env, opts = {}) {
   cfg.arcadeFile = envStr(env, 'ARCADE_FILE')
     ? path.resolve(REPO_ROOT, envStr(env, 'ARCADE_FILE'))
     : path.join(cfg.stateDir, 'arcade.json');
+  // Collaboration boards: shared cards for a ticket or an incident, and the plan handed to an agent.
+  cfg.boardsFile = envStr(env, 'BOARDS_FILE')
+    ? path.resolve(REPO_ROOT, envStr(env, 'BOARDS_FILE'))
+    : path.join(cfg.stateDir, 'boards.json');
   // The sandbox: one mount namespace per pane, an unprivileged user, a read-only checkout with the
   // secrets in it masked, and this person's directory as the only writable place. deploy/pane-sandbox.sh
   // does the work; these are the paths it is given and the account it drops to.
@@ -799,6 +804,8 @@ let shuttingDown = false;
 const eventStreams = new Set();
 let pane = null; // the agent pane (server/pane.js), created in startServer() and never before
 let arcade = null; // the arcade scoreboard (server/arcade.js), same
+let boards = null; // collaboration boards (server/boards.js), same
+const boardStreams = new Map(); // board id -> Set of SSE responses watching it
 let startedAt = Date.now();
 let lastBatchAt = null;
 // Counters for GET /metrics (in memory; they reset when the service restarts).
@@ -3080,6 +3087,93 @@ function createApp() {
     return res.status(result.status).json({ error: result.error, detail: result.detail });
   });
 
+  // Collaboration boards: shared cards for one incident, and a plan handed to a tech's own agent.
+  const boardError = (res, out) => res.status(out.status).json({ error: out.error, detail: out.detail, card: out.card });
+  app.get('/api/v1/boards', (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    return res.json({ ok: true, columns: boards.columns, boards: boards.list() });
+  });
+  app.post('/api/v1/boards', jsonParser, (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    if (!requireBrokerRole(req, res, 'tech')) return;
+    const out = boards.create(req.broker.handle, req.body || {});
+    if (!out.ok) return boardError(res, out);
+    return res.status(201).json(out);
+  });
+  app.get('/api/v1/boards/:id', (req, res) => {
+    const board = boards && boards.get(String(req.params.id));
+    if (!board) return res.status(404).json({ error: 'unknown_board' });
+    return res.json({ ok: true, board });
+  });
+  app.post('/api/v1/boards/:id/cards', jsonParser, (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    if (!requireBrokerRole(req, res, 'tech')) return;
+    const out = boards.putCard(req.broker.handle, String(req.params.id), req.body || {});
+    if (!out.ok) return boardError(res, out);
+    return res.json(out);
+  });
+  app.patch('/api/v1/boards/:id/cards/:card', jsonParser, (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    if (!requireBrokerRole(req, res, 'tech')) return;
+    const body = Object.assign({}, req.body && typeof req.body === 'object' ? req.body : {}, { card_id: String(req.params.card) });
+    const out = boards.putCard(req.broker.handle, String(req.params.id), body);
+    if (!out.ok) return boardError(res, out);
+    return res.json(out);
+  });
+  app.delete('/api/v1/boards/:id/cards/:card', (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    if (!requireBrokerRole(req, res, 'tech')) return;
+    const out = boards.removeCard(req.broker.handle, String(req.params.id), String(req.params.card), req.query && req.query.rev);
+    if (!out.ok) return boardError(res, out);
+    return res.json(out);
+  });
+  // Who is on the board right now: one event stream per board, refetched on any change.
+  app.get('/api/v1/boards/:id/stream', (req, res) => {
+    const id = String(req.params.id);
+    if (!boards || !boards.get(id)) return res.status(404).json({ error: 'unknown_board' });
+    res.status(200).set({
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    if (res.flushHeaders) res.flushHeaders();
+    const send = (event, data) => { try { res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n'); } catch (_) { /* client gone */ } };
+    send('ready', { board: id, at: new Date().toISOString() });
+    if (!boardStreams.has(id)) boardStreams.set(id, new Set());
+    boardStreams.get(id).add(res);
+    const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch (_) { /* gone */ } }, 25000);
+    req.on('close', () => {
+      clearInterval(ping);
+      const set = boardStreams.get(id);
+      if (set) {
+        set.delete(res);
+        if (!set.size) boardStreams.delete(id);
+      }
+    });
+  });
+  // The board as a plan file in the caller's own pane workspace. The hub writes it; the agent reads it.
+  app.post('/api/v1/boards/:id/handoff', (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    if (!requireBrokerRole(req, res, 'tech')) return;
+    const id = String(req.params.id);
+    const text = boards.planText(id, req.broker.handle);
+    if (!text) return res.status(404).json({ error: 'unknown_board' });
+    const out = { ok: true, id, bytes: Buffer.byteLength(text), path: null, text };
+    if (CFG.paneEnabled) {
+      try {
+        out.path = writePlanFile(
+          { dir: CFG.paneDir, handle: req.broker.handle, sandboxUid: CFG.paneSandboxUid, sandboxGid: CFG.paneSandboxGid },
+          id,
+          text,
+        );
+      } catch (err) {
+        log('Board plan could not be written to the pane workspace', { error: err && err.message });
+      }
+    }
+    return res.json(out);
+  });
+
   app.post('/api/v1/pane/close', (req, res) => {
     if (!paneRoleOk(req, res)) return undefined;
     if (!pane) return res.status(503).json({ error: 'unavailable' });
@@ -3779,6 +3873,12 @@ async function gracefulShutdown(signal) {
     try { stream.end(); } catch (_) { /* already gone */ }
   }
   eventStreams.clear();
+  for (const set of boardStreams.values()) {
+    for (const stream of set) {
+      try { stream.end(); } catch (_) { /* already gone */ }
+    }
+  }
+  boardStreams.clear();
   // Panes are interactive shells: end the sessions and their processes with the hub.
   try { if (pane) pane.closeAll('shutdown'); } catch (_) { /* ignore */ }
 
@@ -3861,6 +3961,17 @@ function startServer() {
   if (CFG.fetchLoopbackOnly) log('NOC_FETCH_LOOPBACK_ONLY=1: outbound fetch is limited to loopback addresses');
 
   arcade = createArcade({ file: CFG.arcadeFile, log });
+  boards = createBoards({
+    file: CFG.boardsFile,
+    log,
+    onEvent: (boardId, event) => {
+      const set = boardStreams.get(boardId);
+      if (!set) return;
+      for (const res of set) {
+        try { res.write('event: board\ndata: ' + JSON.stringify(event) + '\n\n'); } catch (_) { /* client gone */ }
+      }
+    },
+  });
 
   pane = createPane({
     cfg: {

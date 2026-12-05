@@ -34,6 +34,7 @@ All secrets live in `.env` at the repo root. This file is gitignored and never c
 | `PANE_SANDBOX_SCRIPT` | No | `deploy/pane-sandbox.sh` | The sandbox wrapper (must be executable) |
 | `PANE_REPO_DIR` | No | install root | The checkout a pane sees read-only at `<mount>/repo`, and where `PANE_COMMAND` is run from |
 | `ARCADE_FILE` | No | `<state dir>/arcade.json` | Arcade scoreboard: one best score per handle per game, written 0600 |
+| `BOARDS_FILE` | No | `<state dir>/boards.json` | Collaboration boards: shared cards with a revision per card, written 0600 |
 | `PANE_DIR` | No | `<state dir>/pane`, or `PANE_SANDBOX_ROOT` when the sandbox is on | Per-person pane directory (workspace, private `HOME`, `TMPDIR`), created 0700 on first use |
 | `OPENCODE_PATH` | No | `~/.opencode/bin/opencode` | Path to the OpenCode CLI binary |
 | `AGENT_WORKSPACE` (or legacy `OPENCODE_WORKSPACE`) | No | install root | Workspace path passed to the agent harness via spawn `cwd` |

@@ -2088,3 +2088,47 @@ test('the arcade takes scores from any signed-in role and refuses nonsense', asy
   assert.equal(splicer.my_best, 120);
   assert.equal(splicer.leaderboard[0].handle, 'tom');
 });
+
+// ---------------------------------------------------------------------------
+// 19. Collaboration boards: shared cards, last write wins, and the plan handoff
+// ---------------------------------------------------------------------------
+
+test('a board is shared, the newer revision wins, and the plan lands in the pane workspace', async () => {
+  const { d, pack, tokens } = teamCase();
+  const s = await startServer({ NOC_SITE_PACK_DIR: pack }, { d });
+  const asTech = (method, route, body) => api(s, method, route, { token: tokens.tom.token, body });
+
+  const created = await asTech('POST', '/api/v1/boards', { title: '  TWR-012 at night  ', site: 'TWR-012' });
+  assert.equal(created.status, 201);
+  const { board } = await created.json();
+  assert.equal(board.title, 'TWR-012 at night');
+
+  const added = await asTech('POST', `/api/v1/boards/${board.id}/cards`, { text: 'btest to the fiber router is clean', column: 'learned' });
+  assert.equal(added.status, 200);
+  const card = (await added.json()).card;
+
+  const patched = await asTech('PATCH', `/api/v1/boards/${board.id}/cards/${card.id}`, { text: 'btest 480/480', rev: 2 });
+  assert.equal(patched.status, 200);
+  assert.equal((await patched.json()).card.text, 'btest 480/480');
+
+  const stale = await asTech('PATCH', `/api/v1/boards/${board.id}/cards/${card.id}`, { text: 'clobber', rev: 2 });
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json()).card.text, 'btest 480/480', 'a stale write gets the winner back');
+
+  // A viewer reads the board and cannot write to it.
+  assert.equal((await api(s, 'GET', `/api/v1/boards/${board.id}`, { token: tokens.vic.token })).status, 200);
+  assert.equal((await api(s, 'POST', `/api/v1/boards/${board.id}/cards`, { token: tokens.vic.token, body: { text: 'no' } })).status, 403);
+  assert.equal((await api(s, 'GET', '/api/v1/boards')).status, 401, 'no token, no board');
+
+  // With no pane on this hub the handoff still returns the plan, and says where it is not.
+  const handoff = await asTech('POST', `/api/v1/boards/${board.id}/handoff`);
+  assert.equal(handoff.status, 200);
+  const plan = await handoff.json();
+  assert.equal(plan.path, null);
+  assert.match(plan.text, /^# TWR-012 at night/);
+  assert.match(plan.text, /480\/480/);
+  assert.ok(plan.bytes > 20);
+
+  assert.equal((await asTech('GET', '/api/v1/boards/doesnotexist')).status, 404);
+  assert.equal((await asTech('POST', '/api/v1/boards/nope/handoff')).status, 404);
+});
