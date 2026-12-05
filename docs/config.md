@@ -27,7 +27,13 @@ All secrets live in `.env` at the repo root. This file is gitignored and never c
 | `PANE_MAX_HOURS` | No | `3` | Hard cap on one pane session (1-24), whatever the person is doing |
 | `PANE_DETACH_GRACE_SECONDS` | No | `120` | How long a closed tab may stay away before its session ends; a reload inside this window reattaches the same pty and replays the screen |
 | `PANE_ENV` | No | — | Extra variable names from the hub's environment to pass into a pane, comma separated. A name that looks like a secret, a write flag or a hub credential is refused even when listed |
-| `PANE_DIR` | No | `<state dir>/pane` | Per-person pane directory (workspace, private `HOME`, `TMPDIR`), created 0700 on first use |
+| `PANE_SANDBOX` | No | off | `1` runs every pane through `deploy/pane-sandbox.sh`: its own mount namespace, the unprivileged `PANE_SANDBOX_USER`, the checkout read-only with `.env`, `mcp-server/config`, `.secrets`, `backups` and `logs/pane` masked, a private `/tmp`, and every capability set emptied. Without it a pane runs as the hub's user and the separation is the per-directory one only |
+| `PANE_SANDBOX_USER` | No | `nocpane` | The account a sandboxed pane runs as; the hub refuses to start if it does not exist (`useradd --system --home /srv/noc/home --shell /usr/sbin/nologin nocpane`) |
+| `PANE_SANDBOX_ROOT` | No | `/srv/noc/home` | Where pane directories live on the host; a pane directory outside it is refused, because the pane user cannot reach into the hub's state directory |
+| `PANE_SANDBOX_MOUNT` | No | `/srv/noc/mnt` | The empty mount point the wrapper hangs the namespace's tmpfs and binds on |
+| `PANE_SANDBOX_SCRIPT` | No | `deploy/pane-sandbox.sh` | The sandbox wrapper (must be executable) |
+| `PANE_REPO_DIR` | No | install root | The checkout a pane sees read-only at `<mount>/repo`, and where `PANE_COMMAND` is run from |
+| `PANE_DIR` | No | `<state dir>/pane`, or `PANE_SANDBOX_ROOT` when the sandbox is on | Per-person pane directory (workspace, private `HOME`, `TMPDIR`), created 0700 on first use |
 | `OPENCODE_PATH` | No | `~/.opencode/bin/opencode` | Path to the OpenCode CLI binary |
 | `AGENT_WORKSPACE` (or legacy `OPENCODE_WORKSPACE`) | No | install root | Workspace path passed to the agent harness via spawn `cwd` |
 | `AGENT_PERMISSION_PROFILE` | No | `deploy/opencode-batch.json` | Permission profile for unattended OpenCode runs, handed to the agent through OpenCode's own config-file variable so the owner's environment cannot loosen it. It allows edits only under `/tmp` and `logs/`, refuses reads of `.env`, the credential store and backups, and refuses git, package and service commands that change the checkout. Applied only when the OpenCode binary reports major version 2 (otherwise `--check-config` warns and nothing is applied); `off` disables it; a path uses your own file |

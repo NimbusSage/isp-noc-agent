@@ -521,6 +521,52 @@ function collectChecks(env, opts = {}) {
     ? path.resolve(REPO_ROOT, envStr(env, 'PANE_DIR'))
     : path.join(cfg.stateDir, 'pane');
   cfg.paneAuditFile = path.join(cfg.logDir, 'pane_audit.jsonl');
+  // The sandbox: one mount namespace per pane, an unprivileged user, a read-only checkout with the
+  // secrets in it masked, and this person's directory as the only writable place. deploy/pane-sandbox.sh
+  // does the work; these are the paths it is given and the account it drops to.
+  cfg.paneSandbox = ['1', 'true', 'yes', 'on'].includes(String(envStr(env, 'PANE_SANDBOX') || '').toLowerCase());
+  cfg.paneSandboxUser = envStr(env, 'PANE_SANDBOX_USER') || 'nocpane';
+  cfg.paneSandboxRoot = path.resolve(envStr(env, 'PANE_SANDBOX_ROOT') || '/srv/noc/home');
+  cfg.paneSandboxMount = envStr(env, 'PANE_SANDBOX_MOUNT') || '/srv/noc/mnt';
+  cfg.paneSandboxScript = path.resolve(REPO_ROOT, envStr(env, 'PANE_SANDBOX_SCRIPT') || 'deploy/pane-sandbox.sh');
+  cfg.paneRepoDir = path.resolve(envStr(env, 'PANE_REPO_DIR') || REPO_ROOT);
+  cfg.paneSandboxUid = null;
+  cfg.paneSandboxGid = null;
+  if (cfg.paneSandbox && cfg.paneEnabled) {
+    // A pane user cannot reach into the hub's state directory, so a sandboxed install keeps its pane
+    // directories somewhere the account can own.
+    if (!envStr(env, 'PANE_DIR')) cfg.paneDir = cfg.paneSandboxRoot;
+    try {
+      const uid = execFileSync('id', ['-u', cfg.paneSandboxUser], { encoding: 'utf8' }).trim();
+      const gid = execFileSync('id', ['-g', cfg.paneSandboxUser], { encoding: 'utf8' }).trim();
+      if (/^\d+$/.test(uid) && /^\d+$/.test(gid)) {
+        cfg.paneSandboxUid = Number(uid);
+        cfg.paneSandboxGid = Number(gid);
+        add('PASS', 'PANE_SANDBOX_USER', `${cfg.paneSandboxUser} (uid ${cfg.paneSandboxUid})`);
+      } else add('FAIL', 'PANE_SANDBOX_USER', 'id did not return a numeric uid');
+    } catch (_) {
+      add('FAIL', 'PANE_SANDBOX_USER', `no such user: create it once with useradd --system --home ${cfg.paneSandboxRoot} --shell /usr/sbin/nologin ${cfg.paneSandboxUser}`);
+    }
+    let scriptOk = false;
+    try { scriptOk = fs.statSync(cfg.paneSandboxScript).isFile(); } catch (_) { /* reported below */ }
+    try { fs.accessSync(cfg.paneSandboxScript, fs.constants.X_OK); } catch (_) { scriptOk = false; }
+    if (!scriptOk) add('FAIL', 'PANE_SANDBOX_SCRIPT', `not an executable file: ${cfg.paneSandboxScript}`);
+    else add('PASS', 'PANE_SANDBOX_SCRIPT', path.relative(REPO_ROOT, cfg.paneSandboxScript) || cfg.paneSandboxScript);
+    if (!(cfg.paneDir === cfg.paneSandboxRoot || cfg.paneDir.startsWith(cfg.paneSandboxRoot + path.sep))) {
+      add('FAIL', 'PANE_DIR', `a sandboxed pane needs a directory the pane user can reach: set PANE_DIR=${cfg.paneSandboxRoot}`);
+    }
+    try {
+      fs.mkdirSync(cfg.paneDir, { recursive: true, mode: 0o750 });
+      fs.mkdirSync(cfg.paneSandboxMount, { recursive: true, mode: 0o755 });
+      add('PASS', 'PANE_SANDBOX', `per-pane mount namespace: read-only ${path.basename(cfg.paneRepoDir)}, masked secrets, private /tmp, as ${cfg.paneSandboxUser}`);
+    } catch (err) {
+      add('FAIL', 'PANE_SANDBOX', `cannot prepare ${cfg.paneDir} or ${cfg.paneSandboxMount} (${err.code || 'error'})`);
+    }
+  } else if (!cfg.paneSandbox) {
+    add('PASS', 'PANE_SANDBOX', 'not set (a pane runs as the hub user, in its own directory only)');
+  } else {
+    add('PASS', 'PANE_SANDBOX', 'set, but the pane is off');
+  }
   if (!cfg.paneEnabled) {
     add('PASS', 'PANE_ENABLED', 'not set (no agent pane in the console)');
   } else if (!cfg.oauth.enabled) {
@@ -3008,6 +3054,7 @@ function createApp() {
       mine,
       idle_minutes: Math.round(CFG.paneIdleMs / 60000),
       max_hours: Math.round((CFG.paneMaxMs / 3600000) * 10) / 10,
+      sandboxed: Boolean(CFG.paneSandbox && CFG.paneSandboxUid != null),
     });
   });
   app.post('/api/v1/pane/close', (req, res) => {
@@ -3804,6 +3851,18 @@ function startServer() {
       envExtra: CFG.paneEnvExtra,
       dir: CFG.paneDir,
       publicUrl: CFG.oauth.publicUrl,
+      sandbox: CFG.paneSandbox && CFG.paneSandboxScript
+        ? {
+          script: CFG.paneSandboxScript,
+          repo: CFG.paneRepoDir,
+          mount: CFG.paneSandboxMount,
+          // The hub runs on a node it installed itself; the pane user cannot reach /root, so the wrapper
+          // binds this tree read-only into the namespace.
+          nodePrefix: path.dirname(path.dirname(process.execPath)),
+        }
+        : null,
+      sandboxUid: CFG.paneSandboxUid,
+      sandboxGid: CFG.paneSandboxGid,
     },
     log,
     authorize: paneAuthorize,

@@ -102,7 +102,8 @@ NocAgent/
 │   ├── noc-metrics.timer.template
 │   ├── noc-treeguard.service.template
 │   ├── noc-treeguard.timer.template
-│   └── opencode-batch.json
+│   ├── opencode-batch.json
+│   └── pane-sandbox.sh
 ├── docs/                                     # Operator manual pages
 │   ├── n8n/                                  # Importable n8n workflow JSON
 │   │   └── workflow-template.json

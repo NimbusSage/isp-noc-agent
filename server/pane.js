@@ -15,10 +15,12 @@
  * a pane even if a prompt tries. Reads of the checkout are the point; writes are the person's own
  * workspace.
  *
- * The pane does not create unix users or systemd units on its own. `PANE_COMMAND` is the seam for that:
- * an install that wants OS-level separation sets it to something like
- * `systemd-run --uid=<pane user> --pipe --quiet ...`, and the operator owns that unit. Without it the pane
- * runs as the hub's own user and relies on the harness's permission model.
+ * With `PANE_SANDBOX=1` that model is enforced by the kernel, not by convention: each session starts
+ * through deploy/pane-sandbox.sh, which builds a private mount namespace holding a read-only checkout
+ * with .env, the credential store and other people's pane directories masked, a private /tmp, and drops
+ * to the unprivileged pane user with every capability set emptied. Without the sandbox a pane runs as the
+ * hub's own user and the separation is the per-directory one above plus the harness's permission model;
+ * the startup check says which of the two an install is using.
  */
 
 const fs = require('fs');
@@ -56,7 +58,8 @@ function paneEnv(srcEnv, opts) {
     out[name] = value;
   }
   // The hub's own node directory goes first: agent CLIs are node programs with `#!/usr/bin/env node`, and
-  // the service's PATH (systemd's default) does not contain the runtime the hub itself runs on.
+  // the service's PATH (systemd's default) does not contain the runtime the hub itself runs on. Under the
+  // sandbox the same directory is reached through the namespace's read-only bind, not the host path.
   const nodeBin = opts.nodeBin || path.dirname(process.execPath);
   const parts = String(out.PATH || '').split(path.delimiter).filter(Boolean);
   if (nodeBin && !parts.includes(nodeBin)) parts.unshift(nodeBin);
@@ -69,6 +72,11 @@ function paneEnv(srcEnv, opts) {
   out.NOC_PANE = '1';
   out.NOC_OPERATOR = opts.user;
   out.PANE_SESSION_ID = opts.sessionId;
+  if (opts.repo) {
+    // Sandboxed: these are the only paths that exist inside the pane, and the agent is told so.
+    out.NOC_REPO_DIR = opts.repo;
+    out.PANE_WORK_DIR = path.join(opts.home, 'work');
+  }
   return out;
 }
 
@@ -146,11 +154,22 @@ function createPane(opts) {
     const root = paneDir(handle);
     const home = path.join(root, 'home');
     const tmp = path.join(root, 'tmp');
-    for (const dir of [cfg.dir, root, home, tmp]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    for (const dir of [root, home, tmp]) {
+    const work = path.join(root, 'work');
+    for (const dir of [cfg.dir, root, home, tmp, work]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    for (const dir of [root, home, tmp, work]) {
       try { fs.chmodSync(dir, 0o700); } catch (_) { /* not ours to tighten */ }
     }
-    return { root, home, tmp };
+    // Sandboxed panes run as the unprivileged pane user, so its directory must belong to it and nothing
+    // above it may be reachable: the hub (root) creates the tree, then hands this branch over.
+    if (cfg.sandbox && cfg.sandboxUid != null) {
+      try {
+        fs.chownSync(root, cfg.sandboxUid, cfg.sandboxGid);
+        for (const dir of [home, tmp, work]) fs.chownSync(dir, cfg.sandboxUid, cfg.sandboxGid);
+      } catch (err) {
+        log('Pane workspace chown failed', { handle, error: err && err.message });
+      }
+    }
+    return { root, home, tmp, work };
   }
 
   function kill(session, reason) {
@@ -252,6 +271,8 @@ function createPane(opts) {
       idle_minutes: Math.round(cfg.idleMs / 60000),
       max_hours: Math.round((cfg.maxMs / 3600000) * 10) / 10,
       workspace: session.workspace,
+      home: session.home,
+      sandboxed: session.sandboxed,
     });
     const screen = session.ring.text();
     if (screen) send(session, { t: 'd', d: screen });
@@ -260,12 +281,33 @@ function createPane(opts) {
   function startSession(handle, role, ws) {
     const { root, home, tmp } = prepareWorkspace(handle);
     const sessionId = 'ses_pane_' + crypto.randomBytes(6).toString('hex');
-    const env = paneEnv(process.env, { home, tmp, user: handle, extra: cfg.envExtra, sessionId });
+    const sandbox = cfg.sandbox || null;
+    // Under the sandbox the CLI is not started directly: the wrapper builds a private mount namespace
+    // (read-only checkout, masked secrets, this person's directory, private /tmp) and drops to the pane
+    // user. The paths the agent sees are the wrapper's, not the host's.
+    const visibleHome = sandbox ? path.join(sandbox.mount, 'home') : home;
+    const visibleRepo = sandbox ? path.join(sandbox.mount, 'repo') : null;
+    const visibleNode = sandbox ? path.join(sandbox.mount, 'node') : null;
+    const env = paneEnv(process.env, {
+      home: visibleHome,
+      tmp: sandbox ? '/tmp' : tmp,
+      user: handle,
+      extra: cfg.envExtra,
+      sessionId,
+      repo: visibleRepo,
+      nodeBin: visibleNode ? path.join(visibleNode, 'bin') : undefined,
+    });
+    // The wrapper reads this before it drops privileges: it is the host-side path of the runtime it has to
+    // bind into the namespace.
+    if (sandbox && sandbox.nodePrefix) env.PANE_SANDBOX_NODE = sandbox.nodePrefix;
     const cwd = root;
-    const args = cfg.args;
+    const command = sandbox ? sandbox.script : cfg.command;
+    const args = sandbox
+      ? [handle, root, sandbox.repo, cfg.command, ...cfg.args]
+      : cfg.args;
     let child;
     try {
-      child = pty.spawn(cfg.command, args, {
+      child = pty.spawn(command, args, {
         name: PANE_TERM,
         cols: cfg.cols,
         rows: cfg.rows,
@@ -273,14 +315,17 @@ function createPane(opts) {
         env,
       });
     } catch (err) {
-      log('Pane spawn failed', { handle, command: path.basename(cfg.command), error: err && err.message });
+      log('Pane spawn failed', { handle, command: path.basename(command), sandbox: Boolean(sandbox), error: err && err.message });
       audit({ event: 'denied', handle, role, reason: 'spawn_failed', detail: String(err && err.message || err) });
       throw err;
     }
     const session = {
       handle, role, pty: child, ws: null, cols: cfg.cols, rows: cfg.rows,
       ring: makeRing(RING_MAX_BYTES), startedAt: now(), lastInputAt: now(),
-      bytesIn: 0, bytesOut: 0, dead: false, workspace: cwd, home,
+      bytesIn: 0, bytesOut: 0, dead: false,
+      workspace: sandbox ? visibleRepo : cwd,
+      home: visibleHome,
+      sandboxed: Boolean(sandbox),
       idleTimer: null, maxTimer: null, detachTimer: null, killTimer: null,
     };
     sessions.set(handle, session);
@@ -374,7 +419,10 @@ function createPane(opts) {
           bytes_out: session.bytesOut,
         });
       }
-      return { enabled: this.enabled, reason: this.reason, max_sessions: cfg.maxSessions, sessions: rows };
+      return {
+        enabled: this.enabled, reason: this.reason, max_sessions: cfg.maxSessions,
+        sandboxed: Boolean(cfg.sandbox), sessions: rows,
+      };
     },
 
     /** Called from the http server's `upgrade` event for PANE_PATH only. */

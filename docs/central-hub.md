@@ -326,6 +326,33 @@ inventing a second agent. It needs two things this hub does not install by defau
 sudo systemctl restart noc-agent
 ```
 
+**Turn the sandbox on as well** unless you have a reason not to. Without it a pane runs as the hub's
+user, which is `root` here: the per-directory separation is real for the page, but a prompt in a pane
+could read `.env` or change the code the service runs. The sandbox is one account and one mount
+namespace per session, and it costs one command:
+
+```bash
+# one time: the unprivileged account a pane runs as, and where its directories live
+sudo useradd --system --home /srv/noc/home --no-create-home --shell /usr/sbin/nologin nocpane
+sudo install -d -m 0755 /srv/noc /srv/noc/home /srv/noc/mnt
+# the CLI a pane runs must be readable by that account; nvm installs under /root with the owner's
+# umask, so the package (not the whole tree) needs opening up once, and again after an update:
+sudo chmod -R a+rX /root/.nvm/versions/node/<version>/lib/node_modules/freebuff
+# .env:
+# PANE_SANDBOX=1
+# PANE_SANDBOX_USER=nocpane
+# PANE_DIR=/srv/noc/home
+sudo systemctl restart noc-agent
+```
+
+What a sandboxed pane sees: the checkout read-only at `/srv/noc/mnt/repo` (so `AGENTS.md` and the
+skills load, and the running code cannot be edited), `.env`, `mcp-server/config`, `.secrets`,
+`backups` and every pane directory including the other techs' masked away, its own directory writable
+at `/srv/noc/mnt/home` (with `work/` as the place to write), a private `/tmp`, and the hub's node
+runtime read-only at `/srv/noc/mnt/node`. It runs as `PANE_SANDBOX_USER` with bounding, inheritable and
+ambient capabilities emptied. The masks are mounts that exist only inside that session's namespace:
+nothing on the host is copied, unmounted or left behind.
+
 It also requires the Google sign-in below: the pane is a WebSocket, and a browser cannot put a header
 on one, so the signed session cookie is the only credential it accepts. Without sign-in the check
 refuses to start with `PANE_ENABLED` set, rather than fall back to the token box.
