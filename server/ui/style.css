@@ -625,33 +625,72 @@ input:focus {
 }
 
 /* ---------------------------------------------------------------------- arcade */
-.arcade-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
-.game-card { display: flex; flex-direction: column; gap: 10px; }
-.game-card > p { min-height: 58px; margin: 0; }
-.game-card canvas {
-  width: 100%;
-  height: auto;
-  aspect-ratio: 560 / 340;
-  display: block;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line);
-  background: #0b0e14;
-  touch-action: manipulation;
-  cursor: crosshair;
+.arcade-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+.arcade-tab {
+  display: flex; align-items: baseline; gap: 9px;
+  padding: 9px 15px; border-radius: var(--radius-sm);
+  border: 1px solid var(--line); background: rgba(255,255,255,0.02);
+  color: var(--muted); font: inherit; font-size: 13.5px; cursor: pointer;
 }
-.game-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.arcade-tab:hover { color: var(--text); background: rgba(255,255,255,0.05); }
+.arcade-tab[aria-selected="true"] {
+  color: var(--text); border-color: rgba(79,214,192,0.45);
+  background: rgba(79,214,192,0.08); box-shadow: inset 0 -2px 0 var(--accent);
+}
+.arcade-tab-best { font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
+.arcade-tab[aria-selected="true"] .arcade-tab-best { color: var(--accent); }
+
+.arcade-pane {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 14px; border: 1px solid var(--line); border-radius: var(--radius);
+  background: linear-gradient(180deg, rgba(255,255,255,0.025), rgba(255,255,255,0.005)), var(--panel);
+}
+.arcade-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.arcade-head h2 { margin: 0 0 3px; font-size: 19px; }
+.arcade-head p { margin: 0; max-width: 78ch; }
+.arcade-best { text-align: right; display: flex; flex-direction: column; align-items: flex-end; gap: 1px; }
+.arcade-best strong { font-size: 22px; font-variant-numeric: tabular-nums; color: var(--accent); }
+
+.arcade-screen {
+  position: relative; width: 100%; aspect-ratio: 16 / 9; max-height: 76vh;
+  overflow: hidden; border-radius: var(--radius-sm); border: 1px solid var(--line-strong);
+  background: #06080d; box-shadow: 0 30px 80px -50px rgba(0,0,0,0.95), inset 0 0 0 1px rgba(255,255,255,0.03);
+  touch-action: manipulation;
+}
+.arcade-screen canvas {
+  display: block; width: 100%; height: 100%; cursor: crosshair;
+  outline: none; touch-action: manipulation;
+}
+.arcade-screen canvas:focus-visible { box-shadow: inset 0 0 0 2px rgba(79,214,192,0.55); }
+
+.arcade-overlay {
+  position: absolute; inset: 0; z-index: 2;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 8px; padding: 24px; text-align: center;
+  background:
+    radial-gradient(80% 90% at 50% 10%, rgba(79,214,192,0.10), transparent 60%),
+    linear-gradient(180deg, rgba(6,8,13,0.72), rgba(6,8,13,0.92));
+  backdrop-filter: blur(2px);
+}
+.arcade-overlay h2 { margin: 0; font-size: clamp(22px, 3.2vw, 38px); letter-spacing: -0.02em; }
+.arcade-overlay p { margin: 0; max-width: 60ch; }
+.arcade-overlay .button { margin-top: 12px; padding: 10px 24px; font-size: 14.5px; }
+.arcade-eyebrow { font-family: var(--mono); font-size: 11px; letter-spacing: 0.24em; color: var(--accent); }
+.arcade-overlay .arcade-final { font-family: var(--mono); font-size: 13px; color: var(--text); }
+
+.arcade-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.arcade-controls #arcade-keys { margin-right: auto; }
+
 .arcade-boards h3 { margin: 14px 0 6px; }
 .arcade-boards h3:first-child { margin-top: 0; }
 .arcade-table td:nth-child(2) { font-family: var(--mono); font-size: 12.5px; }
 .arcade-table tr.mine td { color: var(--accent); }
 .arcade-rules { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; }
 
-@media (max-width: 1180px) {
-  .arcade-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-
 @media (max-width: 860px) {
-  .arcade-grid { grid-template-columns: minmax(0, 1fr); }
+  .arcade-pane { padding: 10px; }
+  .arcade-screen { max-height: 62vh; }
+  .arcade-best { text-align: left; align-items: flex-start; }
 }
 
 /* ------------------------------------------------------------------ agent pane
@@ -695,9 +734,47 @@ input:focus {
   background: #0b0e14;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03), 0 30px 70px -50px rgba(0, 0, 0, 0.95);
 }
+.pane-tabs { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+.pane-tab {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 14px; border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  border: 1px solid var(--line); border-bottom-color: transparent;
+  background: rgba(255,255,255,0.02); color: var(--muted);
+  font: inherit; font-size: 13px; cursor: pointer;
+}
+.pane-tab:hover { color: var(--text); background: rgba(255,255,255,0.05); }
+.pane-tab[aria-selected="true"] {
+  color: var(--text); background: #0b0e14;
+  border-color: var(--line-strong); border-bottom-color: #0b0e14;
+}
+.pane-tab .tab-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+.pane-tab[data-tone="live"] .tab-dot { background: var(--ok); }
+.pane-tab[data-tone="busy"] .tab-dot { background: var(--warn); }
+.pane-tab[data-tone="off"] .tab-dot { background: var(--bad); }
+.pane-tab .tab-close { color: var(--muted); font-size: 12px; margin-left: 2px; }
+.pane-tab .tab-close:hover { color: var(--bad); }
+
+.pane-terms { position: absolute; inset: 0; }
 .pane-term { position: absolute; inset: 10px; }
+.pane-term[hidden] { display: none !important; }
 .pane-term .xterm { height: 100%; }
 .pane-term .xterm-viewport { background: transparent !important; }
+.pane-term .xterm-screen { cursor: text; }
+.pane-term .xterm a, .pane-term .xterm .xterm-link { text-decoration: underline; }
+.pane-mouse { margin: 8px 2px 0; }
+
+.pane-menu {
+  position: fixed; z-index: 60; min-width: 190px;
+  display: flex; flex-direction: column; padding: 5px;
+  background: var(--surface); border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm); box-shadow: 0 20px 50px -20px rgba(0,0,0,0.9);
+}
+.pane-menu button {
+  text-align: left; padding: 7px 10px; border: 0; border-radius: 6px;
+  background: none; color: var(--text); font: inherit; font-size: 13px; cursor: pointer;
+}
+.pane-menu button:hover { background: rgba(255,255,255,0.06); }
+.pane-menu .menu-note { padding: 5px 10px 2px; color: var(--muted); font-size: 11.5px; }
 
 .pane-cover {
   position: absolute;

@@ -62,6 +62,7 @@ NOC_*_USER  # credstore.py builds NOC_<TYPE>_USER from the device type
 NOC_*_PASSWORD  # credstore.py builds NOC_<TYPE>_PASSWORD from the device type
 NOC_*_API_TOKEN  # credstore.py builds NOC_<TYPE>_API_TOKEN from the device type
 AGENT_*_ARGS  # server/index.js builds AGENT_<HARNESS>_ARGS from AGENT_HARNESS
+PANE_SANDBOX_BINDS  # server/index.js builds the sandbox wrapper's host=guest binary bind list from PANE_AGENTS
 TEMP_BGP_RR1_PASSWORD  # example of a user-chosen password_env name in a temp-bgp config file
 
 # --- tunables read by the agent from AGENTS.md and skills, not by code ---

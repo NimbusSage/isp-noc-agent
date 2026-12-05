@@ -323,6 +323,7 @@ inventing a second agent. It needs two things this hub does not install by defau
 # .env:
 # PANE_ENABLED=1
 # PANE_COMMAND=freebuff           # or the harness you want a tech to have
+# PANE_AGENTS=freebuff,opencode=/usr/local/bin/opencode   # tabs; path when not on the hub's PATH
 sudo systemctl restart noc-agent
 ```
 
@@ -351,7 +352,10 @@ skills load, and the running code cannot be edited), `.env`, `mcp-server/config`
 at `/srv/noc/mnt/home` (with `work/` as the place to write), a private `/tmp`, and the hub's node
 runtime read-only at `/srv/noc/mnt/node`. It runs as `PANE_SANDBOX_USER` with bounding, inheritable and
 ambient capabilities emptied. The masks are mounts that exist only inside that session's namespace:
-nothing on the host is copied, unmounted or left behind.
+nothing on the host is copied, unmounted or left behind. With `PANE_AGENTS`, a second agent binary
+outside the checkout, the node tree and `PATH` is handled the same way: the hub binds its own
+directory read-only at `<mount>/tools/<agent>` and starts the tab there, so `/root/.opencode/bin/opencode`
+works without opening `/root` to the pane user.
 
 It also requires the Google sign-in below: the pane is a WebSocket, and a browser cannot put a header
 on one, so the signed session cookie is the only credential it accepts. Without sign-in the check
@@ -368,6 +372,11 @@ What the pane is and is not, before you turn it on:
 - **The CLI runs as the hub's user.** `PANE_COMMAND` is the seam for OS-level separation: point it at
   your own wrapper (for example `systemd-run --uid=<pane user> --pipe …`) if you want the pane in a
   different account, and own that unit yourself.
+- **Full terminal interaction.** A tab per agent (`PANE_AGENTS`), each its own pty and home, so
+  opening OpenCode does not end freebuff. The web terminal keeps the app's mouse mode; **Shift+drag**
+  selects, **Ctrl+Shift+C** / **Ctrl+Shift+V** copy and paste, **Copy**, **Paste** and **Copy link**
+  are buttons, and a link in the terminal opens on click. A TUI's own OSC 52 copy (freebuff's `c` on its sign-in prompt) is written to the system
+  clipboard too, so the login link comes out by whichever route the person reaches for.
 - **Limits are the point.** One session per person (a second tab takes the first over), `PANE_MAX_SESSIONS`
   at once across the hub, `PANE_IDLE_MINUTES` (20) without input, `PANE_MAX_HOURS` (3) per session, and
   `PANE_DETACH_GRACE_SECONDS` (120) for a closed tab. Every open, refusal and close is a line in

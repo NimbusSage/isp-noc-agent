@@ -33,6 +33,62 @@ const INPUT_MAX_BYTES = 8192;
 const RING_MAX_BYTES = 512 * 1024;
 const AUDIT_MAX_BYTES = 8 * 1024 * 1024;
 const HANDLE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
+const AGENT_ID_RE = /^[a-z][a-z0-9-]{0,23}$/;
+
+/**
+ * One session per person PER AGENT: the hub may offer both freebuff and OpenCode, and switching tabs
+ * must not throw away the other agent's screen. The handle and the agent id are both constrained, so
+ * `:` cannot appear in either and a key is unambiguous.
+ */
+function agentKey(handle, agent) {
+  return String(handle) + ':' + String(agent);
+}
+
+/** The agents a pane offers, in tab order; the default is the single PANE_COMMAND install. */
+function paneAgents(cfg) {
+  const list = Array.isArray(cfg.agents) && cfg.agents.length
+    ? cfg.agents
+    : [{ id: cfg.agentId || 'agent', label: path.basename(cfg.command || 'agent'), command: cfg.command, args: cfg.args || [] }];
+  return list.filter((a) => a && AGENT_ID_RE.test(String(a.id)) && typeof a.command === 'string' && a.command);
+}
+
+/** Resolve a bare command against PATH (or check an absolute path) without a shell. */
+function whichCommand(command, envPath) {
+  if (!command) return null;
+  if (command.includes('/')) {
+    try { fs.accessSync(command, fs.constants.X_OK); return path.resolve(command); } catch (_) { return null; }
+  }
+  for (const dir of String(envPath || process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    const full = path.join(dir, command);
+    try { fs.accessSync(full, fs.constants.X_OK); return full; } catch (_) { /* next entry */ }
+  }
+  return null;
+}
+
+/**
+ * Where an agent's binary lives inside the sandbox namespace. The node tree and the checkout are
+ * already bound read-only, so a CLI under either is found there; anything else (for example the
+ * OpenCode single-file binary under the hub's home) gets its own read-only directory bind. The bind
+ * is derived from the configured command, never from a browser or a ticket.
+ */
+function sandboxAgentCommand(command, opts) {
+  const host = whichCommand(command);
+  if (!host) return { command, bind: null };
+  let real = host;
+  try { real = fs.realpathSync(host); } catch (_) { /* keep the unresolved path */ }
+  const roots = [[opts.nodePrefix, path.join(opts.mount, 'node')], [opts.repo, path.join(opts.mount, 'repo')]];
+  for (const [hostRoot, guestRoot] of roots) {
+    if (!hostRoot) continue;
+    const rel = path.relative(hostRoot, real);
+    if (rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel)) {
+      return { command: path.join(guestRoot, rel), bind: null };
+    }
+  }
+  const dir = path.dirname(real);
+  const guestDir = path.join(opts.mount, 'tools', String(opts.id));
+  return { command: path.join(guestDir, path.basename(real)), bind: { host: dir, guest: guestDir } };
+}
 
 // The pane's environment, by allowlist. TERM/HOME/USER/TMPDIR are set below, never taken from the hub's
 // own environment. Nothing matching PANE_ENV_DENY can be forwarded, not even when PANE_ENV names it: the
@@ -129,7 +185,10 @@ function auditLine(event) {
 function createPane(opts) {
   const { cfg, log, authorize, auditFile, repoRoot } = opts;
   const now = opts.now || Date.now;
-  const sessions = new Map(); // handle -> session
+  const sessions = new Map(); // `${handle}:${agent}` -> session
+  const agents = paneAgents(cfg);
+  const agentById = new Map(agents.map((agent) => [agent.id, agent]));
+  const defaultAgent = agentById.has(String(cfg.defaultAgent)) ? String(cfg.defaultAgent) : (agents[0] && agents[0].id);
   let wss = null;
   let pty = null;
   let shuttingDown = false;
@@ -181,12 +240,12 @@ function createPane(opts) {
     clearTimeout(session.killTimer);
     const ms = now() - session.startedAt;
     log('Pane session ending', {
-      handle: session.handle, reason, session_ms: ms,
+      handle: session.handle, agent: session.agent, reason, session_ms: ms,
       bytes_in: session.bytesIn, bytes_out: session.bytesOut,
     });
-    audit({ event: 'close', handle: session.handle, role: session.role, reason, session_ms: ms,
+    audit({ event: 'close', handle: session.handle, role: session.role, agent: session.agent, reason, session_ms: ms,
       bytes_in: session.bytesIn, bytes_out: session.bytesOut });
-    if (sessions.get(session.handle) === session) sessions.delete(session.handle);
+    if (sessions.get(session.key) === session) sessions.delete(session.key);
     try { session.pty.kill(); } catch (_) { /* already gone */ }
     session.killTimer = setTimeout(() => {
       try { session.pty.kill('SIGKILL'); } catch (_) { /* already gone */ }
@@ -273,12 +332,17 @@ function createPane(opts) {
       workspace: session.workspace,
       home: session.home,
       sandboxed: session.sandboxed,
+      agent: session.agent,
+      agent_label: session.agentLabel,
     });
     const screen = session.ring.text();
     if (screen) send(session, { t: 'd', d: screen });
   }
 
-  function startSession(handle, role, ws) {
+  function startSession(handle, role, ws, requestedAgent) {
+    const agent = agentById.get(String(requestedAgent)) || agentById.get(defaultAgent);
+    if (!agent) throw new Error('no agent is configured for this pane');
+    const key = agentKey(handle, agent.id);
     const { root, home, tmp } = prepareWorkspace(handle);
     const sessionId = 'ses_pane_' + crypto.randomBytes(6).toString('hex');
     const sandbox = cfg.sandbox || null;
@@ -301,13 +365,24 @@ function createPane(opts) {
     // bind into the namespace.
     if (sandbox && sandbox.nodePrefix) env.PANE_SANDBOX_NODE = sandbox.nodePrefix;
     const cwd = root;
-    const command = sandbox ? sandbox.script : cfg.command;
-    const args = sandbox
-      ? [handle, root, sandbox.repo, cfg.command, ...cfg.args]
-      : cfg.args;
+    let executable = agent.command;
+    let args = Array.isArray(agent.args) ? agent.args : [];
+    if (sandbox) {
+      // A CLI outside the node tree and the checkout (OpenCode is a single binary under the hub's home)
+      // gets exactly its own directory bound read-only, never the home around it.
+      const inside = sandboxAgentCommand(agent.command, {
+        id: agent.id, nodePrefix: sandbox.nodePrefix, mount: sandbox.mount, repo: sandbox.repo,
+      });
+      executable = inside.command;
+      if (inside.bind) env.PANE_SANDBOX_BINDS = inside.bind.host + '=' + inside.bind.guest;
+    }
+    const command = sandbox ? sandbox.script : executable;
+    const spawnArgs = sandbox
+      ? [handle, root, sandbox.repo, executable, ...args]
+      : args;
     let child;
     try {
-      child = pty.spawn(command, args, {
+      child = pty.spawn(command, spawnArgs, {
         name: PANE_TERM,
         cols: cfg.cols,
         rows: cfg.rows,
@@ -320,7 +395,7 @@ function createPane(opts) {
       throw err;
     }
     const session = {
-      handle, role, pty: child, ws: null, cols: cfg.cols, rows: cfg.rows,
+      handle, key, role, agent: agent.id, agentLabel: agent.label, pty: child, ws: null, cols: cfg.cols, rows: cfg.rows,
       ring: makeRing(RING_MAX_BYTES), startedAt: now(), lastInputAt: now(),
       bytesIn: 0, bytesOut: 0, dead: false,
       workspace: sandbox ? visibleRepo : cwd,
@@ -328,7 +403,7 @@ function createPane(opts) {
       sandboxed: Boolean(sandbox),
       idleTimer: null, maxTimer: null, detachTimer: null, killTimer: null,
     };
-    sessions.set(handle, session);
+    sessions.set(key, session);
     child.onData((chunk) => {
       session.bytesOut += chunk.length;
       session.ring.push(chunk);
@@ -343,10 +418,10 @@ function createPane(opts) {
       clearTimeout(session.maxTimer);
       clearTimeout(session.detachTimer);
       const ms = now() - session.startedAt;
-      log('Pane process exited', { handle, exit_code: exitCode, session_ms: ms });
-      audit({ event: 'close', handle, role, reason: 'exit', exit_code: exitCode, session_ms: ms,
+      log('Pane process exited', { handle, agent: agent.id, exit_code: exitCode, session_ms: ms });
+      audit({ event: 'close', handle, role, agent: agent.id, reason: 'exit', exit_code: exitCode, session_ms: ms,
         bytes_in: session.bytesIn, bytes_out: session.bytesOut });
-      if (sessions.get(handle) === session) sessions.delete(handle);
+      if (sessions.get(key) === session) sessions.delete(key);
       send(session, { t: 'exit', reason: 'exit', code: exitCode });
       closeSocket(session, 1000, 'exit');
     });
@@ -357,8 +432,8 @@ function createPane(opts) {
     session.maxTimer.unref();
     armIdle(session);
     attachSocket(session, ws);
-    log('Pane session started', { handle, role, command: path.basename(cfg.command), cols: cfg.cols, rows: cfg.rows });
-    audit({ event: 'open', handle, role, remote: session.remote || null });
+    log('Pane session started', { handle, agent: agent.id, role, command: path.basename(executable), cols: cfg.cols, rows: cfg.rows });
+    audit({ event: 'open', handle, role, agent: agent.id, remote: session.remote || null });
     return session;
   }
 
@@ -412,6 +487,7 @@ function createPane(opts) {
       for (const session of sessions.values()) {
         rows.push({
           handle: session.handle,
+          agent: session.agent,
           started_at: new Date(session.startedAt).toISOString(),
           attached: Boolean(session.ws),
           idle_ms: now() - session.lastInputAt,
@@ -449,7 +525,13 @@ function createPane(opts) {
         audit({ event: 'denied', handle: String(who.handle).slice(0, 40), reason: 'handle', remote });
         return deny(socket, 403, 'unusable handle');
       }
-      const existing = sessions.get(who.handle);
+      const requestedAgent = new URL(String(req.url || '/'), 'http://hub').searchParams.get('agent') || defaultAgent;
+      if (!agentById.has(requestedAgent)) {
+        audit({ event: 'denied', handle: who.handle, role: who.role, agent: requestedAgent.slice(0, 24), reason: 'agent', remote });
+        return deny(socket, 403, 'unknown agent');
+      }
+      const key = agentKey(who.handle, requestedAgent);
+      const existing = sessions.get(key);
       if (!existing && sessions.size >= cfg.maxSessions) {
         audit({ event: 'denied', handle: who.handle, role: who.role, reason: 'capacity', remote });
         return deny(socket, 503, `the hub is running its maximum of ${cfg.maxSessions} panes; try again shortly`);
@@ -457,19 +539,19 @@ function createPane(opts) {
       if (shuttingDown) return deny(socket, 503, 'the hub is shutting down');
 
       wss.handleUpgrade(req, socket, head, (ws) => {
-        const session = sessions.get(who.handle);
+        const session = sessions.get(key);
         if (session && !session.dead) {
           session.role = who.role;
           session.remote = remote;
           attachSocket(session, ws);
           session.lastInputAt = now();
           armIdle(session);
-          log('Pane session reattached', { handle: who.handle, role: who.role });
-          audit({ event: 'attach', handle: who.handle, role: who.role, remote });
+          log('Pane session reattached', { handle: who.handle, agent: session.agent, role: who.role });
+          audit({ event: 'attach', handle: who.handle, role: who.role, agent: session.agent, remote });
           return;
         }
         try {
-          startSession(who.handle, who.role, ws);
+          startSession(who.handle, who.role, ws, requestedAgent);
         } catch (err) {
           send({ ws }, { t: 'exit', reason: 'spawn_failed' });
           closeSocket({ ws }, 1011, 'spawn failed');
@@ -477,12 +559,16 @@ function createPane(opts) {
       });
     },
 
-    /** The person ends their own pane (button in the console). */
-    closeHandle(handle, reason) {
-      const session = sessions.get(handle);
-      if (!session) return false;
-      kill(session, reason || 'closed');
-      return true;
+    /** The person ends one of their own panes, or all of them when no agent is named. */
+    closeHandle(handle, reason, agent) {
+      let closed = false;
+      for (const session of Array.from(sessions.values())) {
+        if (session.handle !== handle) continue;
+        if (agent && session.agent !== agent) continue;
+        kill(session, reason || 'closed');
+        closed = true;
+      }
+      return closed;
     },
 
     closeAll(reason) {
@@ -507,4 +593,7 @@ function createPane(opts) {
   };
 }
 
-module.exports = { createPane, paneEnv, makeRing, PANE_PATH, PANE_TERM, PANE_ENV_DENY, clampInt };
+module.exports = {
+  createPane, paneEnv, paneAgents, sandboxAgentCommand, whichCommand, agentKey, makeRing,
+  PANE_PATH, PANE_TERM, PANE_ENV_DENY, clampInt,
+};

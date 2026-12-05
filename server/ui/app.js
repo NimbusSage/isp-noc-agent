@@ -57,8 +57,11 @@ const state = {
   stream: null,
   inbox: [],
   inboxTotal: 0,
-  inboxFilter: 'all',
+  inboxFilter: 'open',
   inboxQuery: '',
+  inboxOpenError: null,
+  inboxOpenChecked: false,
+  inboxRetry: null,
   inboxSelected: null,
   activity: [],
   activityQuery: '',
@@ -71,7 +74,7 @@ const state = {
   securitySelected: null,
   arcade: null,
   board: { list: [], board: null, id: null, stream: null, editing: null, pending: false },
-  pane: { term: null, fit: null, ws: null, observer: null, info: null, opening: false, ended: false, everReady: false, prefill: null },
+  pane: { info: null, active: null, agents: {}, prefill: null },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -454,7 +457,7 @@ async function renderOverview() {
   try {
     const [payload, inbox, activity] = await Promise.all([
       api('/api/v1/state'),
-      api('/api/v1/inbox?limit=100'),
+      api('/api/v1/inbox?limit=100&open=1'),
       api('/api/v1/activity?limit=8'),
     ]);
     const queue = payload.queue || {};
@@ -462,6 +465,9 @@ async function renderOverview() {
 
     state.inbox = Array.isArray(inbox.items) ? inbox.items : [];
     state.inboxTotal = Number.isFinite(Number(inbox.total)) ? Number(inbox.total) : state.inbox.length;
+    state.inboxOpenChecked = Boolean(inbox.open_checked);
+    state.inboxOpenError = inbox.open_checked ? null : (inbox.open_error || null);
+    if (!inbox.open_checked && !inbox.open_error) scheduleInboxRetry();
     updateNavCount();
 
     $('tile-pending').textContent = text(queue.pending, '0');
@@ -473,7 +479,9 @@ async function renderOverview() {
       : 'last run ' + ageOf(payload.last_batch_age_s) + ' ago';
 
     $('tile-inbox').textContent = String(state.inboxTotal);
-    $('tile-inbox-sub').textContent = state.inboxTotal ? 'escalated by the agent' : 'all clear';
+    $('tile-inbox-sub').textContent = state.inboxTotal
+      ? (state.inboxOpenError ? 'queue check unavailable' : (state.inboxOpenChecked ? 'open in the NOC queue' : 'checking the NOC queue…'))
+      : 'all clear';
 
     $('tile-breaker').textContent = breaker.open ? 'Open' : 'Closed';
     $('tile-breaker-sub').textContent = breaker.open ? 'autonomous bounces blocked' : (payload.quota_paused ? 'model quota paused' : 'autonomy healthy');
@@ -632,9 +640,13 @@ function renderInboxList() {
     el('span', { class: 'right', text: ageOf(item.age_s) }),
     ));
   }
-  $('inbox-count').textContent = items.length === state.inboxTotal
-    ? items.length + ' open'
-    : items.length + ' of ' + state.inboxTotal + ' open';
+  const openMode = state.inboxFilter === 'open';
+  $('inbox-count').textContent = openMode
+    ? items.length + (state.inboxOpenChecked
+      ? ' open in the NOC queue'
+      : state.inboxOpenError ? ' shown · queue check failed, showing all' : ' shown · checking the NOC queue…')
+    : (items.length === state.inboxTotal ? items.length + ' shown' : items.length + ' of ' + state.inboxTotal + ' shown');
+  if (!openMode && state.inboxOpenError) $('inbox-count').textContent += ' · queue check failed';
   show($('inbox-empty'), items.length === 0);
 }
 
@@ -683,7 +695,11 @@ function openInboxItem(ticketId) {
   clear(panel);
 
   const actions = el('div', { class: 'actions' });
-  if (can('tech')) {
+  if (item.ticket_open === false) {
+    actions.appendChild(el('span', { class: 'muted small',
+      text: 'No longer in the NOC queue — the agent already moved or closed it, so there is nothing to claim.' }));
+  }
+  if (can('tech') && item.ticket_open !== false) {
     actions.appendChild(el('button', {
       type: 'button',
       class: 'button',
@@ -725,6 +741,8 @@ function openInboxItem(ticketId) {
         ['Escalation', text(item.escalation_reason)],
         ['Analyzer site', text(item.analyzer_site)],
         ['Analysis', text(item.bottleneck_analysis)],
+        ['Queue', item.ticket_open === true ? 'Open in the NOC queue'
+          : item.ticket_open === false ? 'Handled / moved out of the NOC queue' : 'not checked'],
         ['Operator', text(item.operator)],
       ]);
       return facts;
@@ -742,12 +760,25 @@ function openInboxItem(ticketId) {
   renderInboxList();
 }
 
+function scheduleInboxRetry() {
+  if (state.inboxRetry) return;
+  state.inboxRetry = setTimeout(() => {
+    state.inboxRetry = null;
+    if (state.view === 'inbox') renderInbox();
+    else if (state.view === 'overview') renderOverview();
+  }, 1500);
+}
+
 async function renderInbox(select) {
   if (select) state.inboxSelected = String(select);
   try {
-    const payload = await api('/api/v1/inbox?limit=100');
+    const openOnly = state.inboxFilter === 'open';
+    const payload = await api('/api/v1/inbox?limit=100' + (openOnly ? '&open=1' : ''));
     state.inbox = Array.isArray(payload.items) ? payload.items : [];
     state.inboxTotal = Number.isFinite(Number(payload.total)) ? Number(payload.total) : state.inbox.length;
+    state.inboxOpenChecked = Boolean(payload.open_checked);
+    state.inboxOpenError = payload.open_checked ? null : (payload.open_error || null);
+    if (!payload.open_checked && !payload.open_error) scheduleInboxRetry();
     updateNavCount();
     if (state.inboxSelected && !state.inbox.some((item) => item.ticket_id === state.inboxSelected)) {
       state.inboxSelected = null;
@@ -1134,14 +1165,15 @@ async function revokeToken(id) {
 }
 
 // ---------------------------------------------------------------------------
-// Your agent (the pane): a private pty on the hub, rendered by the vendored xterm
+// Your agent (the pane): private ptys on the hub, one terminal per agent
 // ---------------------------------------------------------------------------
-// The page never stores a transcript: bytes go from the pty to the terminal and back, and closing the
-// tab detaches (the hub keeps the session for a couple of minutes so a reload does not lose work).
+// The page never stores a transcript: bytes go from a pty to the terminal and back, and closing the
+// tab detaches (the hub keeps each agent's session for a couple of minutes so a reload does not lose
+// work). Each agent tab has its own pty, home and WebSocket; switching tabs never ends the other one.
 
 const PANE_THEME = {
   background: '#0b0e14', foreground: '#e7ebf2', cursor: '#4fd6c0', cursorAccent: '#0b0e14',
-  selectionBackground: 'rgba(79, 214, 192, 0.22)',
+  selectionBackground: 'rgba(79, 214, 192, 0.24)',
   black: '#0b0e14', red: '#ff6f6f', green: '#46d39a', yellow: '#f2b455', blue: '#7aa2ff',
   magenta: '#c58cff', cyan: '#4fd6c0', white: '#e7ebf2',
   brightBlack: '#8592a6', brightRed: '#ff8f8f', brightGreen: '#6ee7b7', brightYellow: '#ffd089',
@@ -1153,39 +1185,384 @@ const PANE_EXIT_TEXT = {
   max_length: 'The session reached its maximum length. Nothing was left running.',
   detached: 'The tab was gone long enough that the hub ended the session.',
   shutdown: 'The hub restarted, so the session ended.',
-  spawn_failed: 'The hub could not start the agent CLI. Ask a lead to check PANE_COMMAND on the hub.',
+  spawn_failed: 'The hub could not start the agent CLI. Ask a lead to check PANE_AGENTS on the hub.',
   exit: 'The agent CLI exited.',
 };
+const PANE_LAST_AGENT = 'noc.pane.agent';
+const PANE_URL_RE = /https?:\/\/[^\s<>"'`\u001b]+/g;
+const PANE_MOUSE_ON = /\x1b\[\?(?:1000|1002|1003)h/g;
+const PANE_MOUSE_OFF = /\x1b\[\?(?:1000|1002|1003)l/g;
 
-function paneSay(label, tone) {
-  const node = $('pane-state');
-  if (node) node.textContent = label;
-  const dot = $('pane-dot');
-  if (dot) dot.dataset.tone = tone || 'idle';
+function paneAgentName(id) {
+  if (id === 'opencode') return 'OpenCode';
+  if (id === 'freebuff') return 'Freebuff';
+  return String(id || 'agent').replace(/(^|-)([a-z0-9])/g, (_m, dash, ch) => (dash ? ' ' : '') + ch.toUpperCase());
 }
 
-function paneCover(title, body, button, note) {
+function paneSession(id) {
+  if (!state.pane.agents) state.pane.agents = {};
+  if (!state.pane.agents[id]) {
+    state.pane.agents[id] = {
+      id, term: null, fit: null, ws: null, observer: null, host: null,
+      status: 'idle', ended: false, everReady: false, opening: false, mouse: false, tail: '', workspace: '',
+    };
+  }
+  return state.pane.agents[id];
+}
+
+function paneActive() {
+  return state.pane.active ? paneSession(state.pane.active) : null;
+}
+
+function paneTone(session) {
+  if (!session) return 'idle';
+  if (session.status === 'ready') return 'live';
+  if (session.status === 'opening') return 'busy';
+  if (session.ended) return 'off';
+  return 'idle';
+}
+
+/** The bar always describes the tab in front; the others keep running behind it. */
+function paneSyncBar() {
+  const s = paneActive();
+  const info = state.pane.info || {};
+  const label = $('pane-state');
+  const dot = $('pane-dot');
+  if (!s) {
+    label.textContent = 'Not connected';
+    dot.dataset.tone = 'idle';
+    return;
+  }
+  const name = paneAgentName(s.id);
+  if (s.status === 'ready') label.textContent = 'Connected · ' + name;
+  else if (s.status === 'opening') label.textContent = 'Opening ' + name + '…';
+  else if (s.status === 'ended') label.textContent = 'Session ended · ' + name;
+  else label.textContent = 'Not connected · ' + name;
+  dot.dataset.tone = paneTone(s);
+  $('pane-where').textContent = s.workspace || '';
+  show($('pane-end'), Boolean(s.ws) || s.status === 'ready' || s.opening);
+  $('pane-copy').disabled = !s.term;
+  $('pane-paste').disabled = !s.term || s.status !== 'ready';
+  $('pane-link').disabled = !s.term;
+  if (info.max_sessions) {
+    $('pane-limits').textContent = info.active + '/' + info.max_sessions + ' open · closes after '
+      + info.idle_minutes + ' min idle · ' + info.max_hours + 'h max';
+  }
+  const hint = $('pane-mouse');
+  if (!s.term || s.status !== 'ready') {
+    hint.textContent = 'Drag to select · Ctrl+Shift+C copy · Ctrl+Shift+V paste · links open on click';
+  } else if (s.mouse) {
+    hint.textContent = 'This app is using the mouse: click a link to open it; hold Shift and drag to '
+      + 'select, then Ctrl+Shift+C (or right-click → Copy). Copy link copies the newest sign-in URL.';
+  } else {
+    hint.textContent = 'Drag to select · Ctrl+Shift+C copy · Ctrl+Shift+V paste · click a link to open it';
+  }
+  for (const button of document.querySelectorAll('#pane-tabs .pane-tab')) {
+    const id = button.dataset.agent;
+    const session = state.pane.agents[id];
+    button.setAttribute('aria-selected', id === s.id ? 'true' : 'false');
+    button.dataset.tone = paneTone(session);
+  }
+}
+
+async function paneRefreshLimits() {
+  if (state.pane.limitsInFlight) return;
+  state.pane.limitsInFlight = true;
+  try {
+    const info = await api('/api/v1/pane');
+    if (info && info.ok) {
+      state.pane.info = { ...(state.pane.info || {}), active: info.active, max_sessions: info.max_sessions,
+        mine: info.mine, mine_agents: info.mine_agents, sandboxed: info.sandboxed, home: info.home };
+      paneSyncBar();
+    }
+  } catch (_) { /* the session itself keeps working; the count is only a label */ }
+  finally { state.pane.limitsInFlight = false; }
+}
+
+function paneStaticCover(title, body, button, note) {
   $('pane-cover-title').textContent = title;
   $('pane-cover-text').textContent = body;
-  const open = $('pane-open');
-  show(open, Boolean(button));
-  if (button) open.textContent = button;
-  open.disabled = Boolean(state.pane.opening);
-  const noteNode = $('pane-cover-note');
-  noteNode.textContent = note || '';
-  show(noteNode, Boolean(note));
+  show($('pane-open'), Boolean(button));
+  $('pane-open').textContent = button || 'Open a session';
+  $('pane-open').disabled = false;
+  $('pane-cover-note').textContent = note || '';
+  show($('pane-cover-note'), Boolean(note));
   show($('pane-cover'), true);
 }
 
-function paneFit() {
-  const { term, fit } = state.pane;
-  if (!term || !fit || $('view-agent').hidden) return;
-  try { fit.fit(); } catch (_) { /* the frame is not laid out yet */ }
+function paneRenderCover() {
+  const s = paneActive();
+  const cover = $('pane-cover');
+  if (!cover) return;
+  if (!s) { show(cover, false); return; }
+  if (s.status === 'ready') { show(cover, false); return; }
+  const name = paneAgentName(s.id);
+  const fallback = s && s.ended
+    ? { title: 'Session ended', body: PANE_EXIT_TEXT.exit, button: 'Start a new session', note: '' }
+    : { title: 'Your own agent, your own session',
+      body: 'A private terminal on the hub, running the team\'s agent CLI in a directory only you can see. '
+        + 'Nothing it shows is stored on the hub and no other tech can attach to it.',
+      button: 'Open ' + name, note: '' };
+  const coverData = s && s.cover ? s.cover : fallback;
+  $('pane-cover-title').textContent = coverData.title;
+  $('pane-cover-text').textContent = coverData.body;
+  const open = $('pane-open');
+  show(open, Boolean(coverData.button));
+  open.textContent = coverData.button || 'Open a session';
+  open.disabled = Boolean(s && s.opening);
+  const noteNode = $('pane-cover-note');
+  noteNode.textContent = coverData.note || '';
+  show(noteNode, Boolean(coverData.note));
+  show(cover, true);
 }
 
-function paneTerminal() {
-  if (state.pane.term) return state.pane.term;
+function paneSetCover(title, body, button, note) {
+  const s = paneActive();
+  if (!s) { paneStaticCover(title, body, button, note); return; }
+  s.cover = { title, body, button, note };
+  paneRenderCover();
+}
+
+function paneFit() {
+  const s = paneActive();
+  if (!s || !s.term || !s.fit) return;
+  if ($('view-agent').hidden || s.host.hidden) return;
+  try { s.fit.fit(); } catch (_) { /* the frame is not laid out yet */ }
+}
+
+function paneBuildTabs() {
+  const tabs = $('pane-tabs');
+  clear(tabs);
+  const info = state.pane.info || {};
+  if (!info.enabled) return;
+  for (const agent of (info.agents || [])) {
+    const session = state.pane.agents[agent.id];
+    tabs.appendChild(el('button', {
+      type: 'button',
+      class: 'pane-tab',
+      role: 'tab',
+      'aria-selected': state.pane.active === agent.id ? 'true' : 'false',
+      'data-agent': agent.id,
+      'data-tone': paneTone(session),
+      onclick: () => paneSelect(agent.id, { connect: true }),
+    }, el('span', { class: 'tab-dot', 'aria-hidden': 'true' }), el('span', { text: paneAgentName(agent.id) })));
+  }
+}
+
+function paneSelect(id, opts) {
+  const agents = (state.pane.info && state.pane.info.agents) || [];
+  if (!agents.some((agent) => agent.id === id)) return;
+  state.pane.active = id;
+  try { sessionStorage.setItem(PANE_LAST_AGENT, id); } catch (_) { /* private mode */ }
+  for (const [agentId, session] of Object.entries(state.pane.agents)) {
+    if (session.host) show(session.host, agentId === id);
+  }
+  paneBuildTabs();
+  paneRenderCover();
+  paneSyncBar();
+  paneFit();
+  const s = paneSession(id);
+  if (s.term && s.status === 'ready') s.term.focus();
+  if (opts && opts.connect && !s.ended && !s.opening && !(s.ws && s.ws.readyState <= 1)) paneConnect(id);
+}
+
+/** A line's text, with xterm's soft-wrapped continuations joined so a long sign-in URL stays whole. */
+function paneBufferLines(term) {
+  const buffer = term.buffer.active;
+  const lines = [];
+  for (let i = 0; i < buffer.length; i += 1) {
+    const line = buffer.getLine(i);
+    if (!line) continue;
+    const text = line.translateToString(true);
+    if (line.isWrapped && lines.length) lines[lines.length - 1] += text;
+    else lines.push(text);
+  }
+  return lines;
+}
+
+function paneTrimUrl(raw) {
+  let url = String(raw || '');
+  for (;;) {
+    const last = url[url.length - 1];
+    if (!last || !'.,;:!?]}'.includes(last)) break;
+    if (last === ')' && (url.split('(').length >= url.split(')').length)) break;
+    url = url.slice(0, -1);
+  }
+  return url;
+}
+
+function paneUrls(term) {
+  const seen = new Set();
+  const out = [];
+  for (const line of paneBufferLines(term)) {
+    for (const match of line.matchAll(PANE_URL_RE)) {
+      const url = paneTrimUrl(match[0]);
+      if (url.length < 9 || seen.has(url)) continue;
+      seen.add(url);
+      out.push(url);
+    }
+  }
+  return out;
+}
+
+function paneCopySelection() {
+  const s = paneActive();
+  if (!s || !s.term) return;
+  const text = s.term.getSelection();
+  if (!text) {
+    toast('Select some text first — drag, or hold Shift and drag when the app uses the mouse');
+    return;
+  }
+  copyText(text).then((ok) => toast(ok ? 'Copied ' + text.length + ' characters' : 'Copy failed; select it by hand'));
+}
+
+function paneCopyLink() {
+  const s = paneActive();
+  if (!s || !s.term) return;
+  const urls = paneUrls(s.term);
+  const url = urls[urls.length - 1];
+  if (!url) { toast('No link on screen yet'); return; }
+  let host = url;
+  try { host = new URL(url).host || url; } catch (_) { /* keep the text */ }
+  copyText(url).then((ok) => toast(ok ? 'Copied the newest link (' + host + ')' : 'Copy failed; use the terminal selection'));
+}
+
+async function panePaste() {
+  const s = paneActive();
+  if (!s || !s.term) return;
+  if (s.status !== 'ready') { toast('Open a session first'); return; }
+  s.term.focus();
+  try {
+    const text = await navigator.clipboard.readText();
+    if (text) s.term.paste(text);
+  } catch (_) {
+    toast('The browser blocked clipboard read — press Ctrl+Shift+V (Cmd+V) to paste');
+  }
+}
+
+function paneOpenUrl(url) {
+  let parsed = null;
+  try { parsed = new URL(url); } catch (_) { return; }
+  if (!['http:', 'https:'].includes(parsed.protocol) || url.length > 2048) return;
+  window.open(parsed.toString(), '_blank', 'noopener,noreferrer');
+}
+
+function paneCloseMenu() {
+  const menu = document.querySelector('.pane-menu');
+  if (menu) menu.remove();
+}
+
+function paneMenu(event) {
+  event.preventDefault();
+  paneCloseMenu();
+  const s = paneActive();
+  if (!s || !s.term) return;
+  const menu = el('div', { class: 'pane-menu', role: 'menu' });
+  menu.appendChild(el('p', { class: 'menu-note', text: 'Terminal' }));
+  const item = (label, action) => el('button', {
+    type: 'button', role: 'menuitem', text: label,
+    onclick: () => { paneCloseMenu(); action(); },
+  });
+  menu.appendChild(item('Copy selection', paneCopySelection));
+  menu.appendChild(item('Paste', panePaste));
+  menu.appendChild(item('Select all', () => { s.term.selectAll(); s.term.focus(); }));
+  menu.appendChild(item('Copy newest link', paneCopyLink));
+  document.body.appendChild(menu);
+  const rect = menu.getBoundingClientRect();
+  const x = Math.max(6, Math.min(event.clientX, window.innerWidth - rect.width - 8));
+  const y = Math.max(6, Math.min(event.clientY, window.innerHeight - rect.height - 8));
+  menu.style.left = x + 'px';
+  menu.style.top = y + 'px';
+  const dismiss = (event2) => {
+    if (menu.contains(event2.target)) return;
+    paneCloseMenu();
+    document.removeEventListener('pointerdown', dismiss, true);
+  };
+  setTimeout(() => document.addEventListener('pointerdown', dismiss, true), 0);
+}
+
+function paneRegisterLinks(term) {
+  if (typeof term.registerLinkProvider !== 'function') return;
+  term.registerLinkProvider({
+    provideLinks(lineNumber, callback) {
+      const buffer = term.buffer.active;
+      const line = buffer.getLine(lineNumber - 1);
+      if (!line) { callback(undefined); return; }
+      const text = line.translateToString(true);
+      const links = [];
+      for (const match of text.matchAll(PANE_URL_RE)) {
+        const url = paneTrimUrl(match[0]);
+        if (url.length < 9) continue;
+        const start = match.index || 0;
+        links.push({
+          range: { start: { x: start + 1, y: lineNumber }, end: { x: start + url.length, y: lineNumber } },
+          text: url,
+          decorations: { underline: true, pointerCursor: true },
+          activate: () => paneOpenUrl(url),
+        });
+      }
+      callback(links.length ? links : undefined);
+    },
+  });
+}
+
+/**
+ * The TUI's "press c to copy the link" writes an OSC 52 clipboard escape, and xterm deliberately
+ * ignores that sequence. Handling it here is what makes that key work in the browser.
+ */
+function paneRegisterClipboard(term) {
+  if (!term.parser || typeof term.parser.registerOscHandler !== 'function') return;
+  term.parser.registerOscHandler(52, (data) => {
+    try {
+      const text = String(data || '');
+      const semi = text.indexOf(';');
+      const payload = semi >= 0 ? text.slice(semi + 1) : text;
+      if (!payload || payload === '?') return true;
+      const binary = atob(payload.replace(/\s+/g, ''));
+      if (binary.length > 100000) return true;
+      const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
+      const decoded = new TextDecoder().decode(bytes);
+      if (!decoded) return true;
+      copyText(decoded).then((ok) => { if (ok) toast('Copied from the terminal'); });
+    } catch (_) { /* a malformed escape is the app's problem, not the page's */ }
+    return true;
+  });
+}
+
+function paneKeys(term) {
+  term.attachCustomKeyEventHandler((event) => {
+    if (event.type !== 'keydown') return true;
+    const key = String(event.key || '').toLowerCase();
+    const mod = event.ctrlKey || event.metaKey;
+    if (mod && event.shiftKey && key === 'c') { paneCopySelection(); return false; }
+    if (mod && event.shiftKey && key === 'v') { panePaste(); return false; }
+    if (event.metaKey && !event.shiftKey && key === 'c') { paneCopySelection(); return false; }
+    if (event.metaKey && !event.shiftKey && key === 'v') { panePaste(); return false; }
+    return true;
+  });
+}
+
+function paneTrackMouse(session, chunk) {
+  session.tail = (session.tail + chunk).slice(-2000);
+  const enabled = [...session.tail.matchAll(PANE_MOUSE_ON)].pop();
+  const disabled = [...session.tail.matchAll(PANE_MOUSE_OFF)].pop();
+  const on = Boolean(enabled && (!disabled || enabled.index > disabled.index));
+  if (on !== session.mouse) {
+    session.mouse = on;
+    if (state.pane.active === session.id) paneSyncBar();
+  }
+}
+
+function paneTerminal(id) {
+  const session = paneSession(id);
+  if (session.term) return session.term;
   if (typeof Terminal === 'undefined' || typeof FitAddon === 'undefined') return null;
+  const host = el('div', {
+    class: 'pane-term', id: 'pane-term-' + id, role: 'application',
+    'aria-label': paneAgentName(id) + ' agent session', 'data-agent': id,
+  });
+  show(host, state.pane.active === id);
+  $('pane-terms').appendChild(host);
   const term = new Terminal({
     theme: PANE_THEME,
     fontFamily: 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace',
@@ -1193,54 +1570,161 @@ function paneTerminal() {
     lineHeight: 1.2,
     letterSpacing: 0,
     cursorBlink: true,
-    scrollback: 5000,
+    scrollback: 8000,
     convertEol: false,
     allowTransparency: false,
     macOptionIsMeta: true,
+    rightClickSelectsWord: false,
+    scrollOnUserInput: true,
   });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
-  term.open($('pane-term'));
+  term.open(host);
   // The canvas renderer, not the DOM one: this page's CSP forbids inline styles, and the DOM renderer
   // paints cell colours with them. Canvas keeps the strict CSP and draws colours properly.
   if (typeof CanvasAddon !== 'undefined' && CanvasAddon.CanvasAddon) {
     try { term.loadAddon(new CanvasAddon.CanvasAddon()); } catch (_) { /* fall back to the DOM renderer */ }
   }
   term.onData((data) => {
-    const ws = state.pane.ws;
+    const ws = session.ws;
     if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: 'i', d: data }));
   });
   term.onResize(({ cols, rows }) => {
-    const ws = state.pane.ws;
+    const ws = session.ws;
     if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: 'r', c: cols, r: rows }));
   });
+  term.onSelectionChange(() => {
+    if (state.pane.active === id) paneSyncBar();
+  });
+  paneRegisterLinks(term);
+  paneRegisterClipboard(term);
+  paneKeys(term);
+  host.addEventListener('mousedown', () => { if (state.pane.active === id) term.focus(); });
+  host.addEventListener('contextmenu', paneMenu);
+  host.addEventListener('auxclick', (event) => {
+    if (event.button !== 1) return;
+    event.preventDefault();
+    if (state.pane.active === id) panePaste();
+  });
   if (typeof ResizeObserver !== 'undefined') {
-    state.pane.observer = new ResizeObserver(() => paneFit());
-    state.pane.observer.observe($('pane-term'));
+    session.observer = new ResizeObserver(() => { if (state.pane.active === id) paneFit(); });
+    session.observer.observe(host);
   }
-  state.pane.term = term;
-  state.pane.fit = fit;
+  session.term = term;
+  session.fit = fit;
+  session.host = host;
   return term;
 }
 
-/**
- * The composer types into your own PTY, exactly as your keyboard would: same WebSocket, same session.
- * Nothing here is ever sent on its own — a prompt leaves only when the person presses Send.
- */
+function paneConnect(id) {
+  const session = paneSession(id);
+  if (session.ws && session.ws.readyState <= 1) return;
+  const term = paneTerminal(id);
+  if (!term) {
+    paneSetCover('This browser cannot draw the terminal',
+      'The pane needs a current browser with WebSocket and canvas support.', null);
+    return;
+  }
+  if (session.ended) return;
+  session.opening = true;
+  session.status = 'opening';
+  session.cover = { title: 'Opening ' + paneAgentName(id) + '…',
+    body: 'Starting a private terminal on the hub. It runs as you, in your own directory.', button: null, note: '' };
+  if (state.pane.active === id) { paneRenderCover(); paneSyncBar(); }
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  let ws;
+  try {
+    ws = new WebSocket(proto + '//' + location.host + '/ws/pane?agent=' + encodeURIComponent(id));
+  } catch (err) {
+    session.opening = false;
+    session.status = 'idle';
+    session.cover = { title: 'Could not open a session', body: 'The browser refused the WebSocket: ' + err.message, button: 'Try again', note: '' };
+    if (state.pane.active === id) paneRenderCover();
+    return;
+  }
+  session.ws = ws;
+
+  ws.addEventListener('message', (message) => {
+    let frame = null;
+    try { frame = JSON.parse(message.data); } catch (_) { return; }
+    if (!frame || typeof frame !== 'object') return;
+    if (frame.t === 'd' && typeof frame.d === 'string') {
+      session.opening = false;
+      term.write(frame.d);
+      paneTrackMouse(session, frame.d);
+      return;
+    }
+    if (frame.t === 'ready') {
+      session.opening = false;
+      session.status = 'ready';
+      session.ended = false;
+      session.everReady = true;
+      session.workspace = frame.workspace || '';
+      session.cover = null;
+      if (state.pane.active === id) {
+        paneRenderCover();
+        paneSyncBar();
+        paneFit();
+        term.focus();
+        void paneRefreshLimits();
+      }
+      return;
+    }
+    if (frame.t === 'notice') {
+      session.cover = { title: 'Session ending', body: frame.detail || 'The hub is closing this session.', button: null, note: '' };
+      if (state.pane.active === id) { paneRenderCover(); paneSyncBar(); }
+      return;
+    }
+    if (frame.t === 'exit') {
+      const reason = frame.reason || 'exit';
+      session.ended = true;
+      session.status = 'ended';
+      session.opening = false;
+      session.cover = {
+        title: 'Session ended',
+        body: (PANE_EXIT_TEXT[reason] || 'The session ended.') + ' Your directory and anything you saved in it are still yours.',
+        button: 'Start a new session',
+        note: reason === 'shutdown' ? 'The hub is restarting; wait a moment first.' : '',
+      };
+      if (state.pane.active === id) { paneRenderCover(); paneSyncBar(); }
+    }
+  });
+
+  ws.addEventListener('close', (event) => {
+    if (session.ws !== ws) return;
+    session.ws = null;
+    session.opening = false;
+    if (state.view !== 'agent' || state.pane.active !== id) return;
+    if (event.code === 4001) return; // replaced by a newer tab; that tab owns the session now
+    if (session.status === 'ended') return;
+    session.ended = true;
+    session.status = 'ended';
+    session.cover = {
+      title: 'Disconnected',
+      body: 'The connection to your session dropped. Opening again reattaches the same session if it is still there.',
+      button: 'Reconnect', note: '',
+    };
+    paneRenderCover();
+    paneSyncBar();
+  });
+  ws.addEventListener('error', () => { /* close follows and carries the story */ });
+}
+
 function panePrompt() {
   const input = $('pane-input');
   if (!input) return;
   const text = String(input.value || '').trim();
   if (!text) return;
-  const ws = state.pane.ws;
+  const session = paneActive();
+  const ws = session && session.ws;
   if (!ws || ws.readyState !== 1) {
-    toast('Open your session first, then send this');
+    toast('Open a session first, then send this');
     return;
   }
   ws.send(JSON.stringify({ t: 'i', d: text + '\r' }));
   input.value = '';
   state.pane.prefill = null;
-  if (state.pane.term) state.pane.term.focus();
+  if (session.term) session.term.focus();
 }
 
 /** Hand a board plan into the composer, ready for Send. */
@@ -1250,97 +1734,6 @@ function panePrefill(text) {
   if (input) input.value = text;
 }
 
-function paneDisconnect(message) {
-  const ws = state.pane.ws;
-  state.pane.ws = null;
-  if (ws) { try { ws.close(); } catch (_) { /* already closed */ } }
-  show($('pane-end'), false);
-  state.pane.opening = false;
-  if (message) paneSay(message, 'idle');
-}
-
-function paneConnect() {
-  const term = paneTerminal();
-  if (!term) {
-    paneCover('This browser cannot draw the terminal',
-      'The pane needs a current browser with WebSocket and canvas support.', null);
-    return;
-  }
-  if (state.pane.ws && state.pane.ws.readyState <= 1) return;
-  state.pane.opening = true;
-  state.pane.ended = false;
-  if (!state.pane.everReady) {
-    paneCover('Opening your session…', 'Starting a private terminal on the hub. It runs as you, in your own directory.', null);
-  }
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  let ws;
-  try {
-    ws = new WebSocket(proto + '//' + location.host + '/ws/pane');
-  } catch (err) {
-    state.pane.opening = false;
-    paneCover('Could not open a session', 'The browser refused the WebSocket: ' + err.message, 'Try again');
-    return;
-  }
-  state.pane.ws = ws;
-  paneSay('Opening a session…', 'busy');
-  show($('pane-open'), true);
-  $('pane-open').disabled = true;
-
-  ws.addEventListener('message', (message) => {
-    let frame = null;
-    try { frame = JSON.parse(message.data); } catch (_) { return; }
-    if (!frame || typeof frame !== 'object') return;
-    if (frame.t === 'd' && typeof frame.d === 'string') {
-      state.pane.opening = false;
-      show($('pane-cover'), false);
-      term.write(frame.d);
-      return;
-    }
-    if (frame.t === 'ready') {
-      state.pane.opening = false;
-      state.pane.everReady = true;
-      show($('pane-cover'), false);
-      show($('pane-end'), true);
-      paneSay('Connected as ' + frame.handle, 'live');
-      $('pane-where').textContent = frame.workspace || '';
-      $('pane-limits').textContent = 'closes after ' + frame.idle_minutes + ' min idle · ' + frame.max_hours + 'h max';
-      paneFit();
-      term.focus();
-      return;
-    }
-    if (frame.t === 'notice') {
-      paneSay(frame.detail || 'Session ending', 'warn');
-      return;
-    }
-    if (frame.t === 'exit') {
-      const reason = frame.reason || 'exit';
-      state.pane.ended = true;
-      paneSay('Session ended', 'off');
-      show($('pane-end'), false);
-      const detail = PANE_EXIT_TEXT[reason] || 'The session ended.';
-      paneCover('Session ended', detail + ' Your directory and anything you saved in it are still yours.',
-        'Start a new session', reason === 'shutdown' ? 'The hub is restarting; wait a moment first.' : '');
-    }
-  });
-
-  ws.addEventListener('close', (event) => {
-    if (state.pane.ws !== ws) return;
-    state.pane.ws = null;
-    state.pane.opening = false;
-    show($('pane-end'), false);
-    $('pane-open').disabled = false;
-    if (state.view !== 'agent') return;
-    if (event.code === 4001) return; // replaced by a newer tab; that tab owns the session now
-    state.pane.ended = true;
-    if ($('pane-cover').hidden) {
-      paneSay('Disconnected', 'off');
-      paneCover('Disconnected', 'The connection to your session dropped. Opening again reattaches the same session if it is still there.',
-        'Reconnect');
-    }
-  });
-  ws.addEventListener('error', () => { /* close follows and carries the story */ });
-}
-
 async function renderAgent() {
   if (!can('tech')) return;
   if (!state.pane.info) {
@@ -1348,14 +1741,17 @@ async function renderAgent() {
       state.pane.info = await api('/api/v1/pane');
     } catch (err) {
       if (err.message === 'unauthorized' || err.message === 'not_registered') return;
-      state.pane.info = { enabled: false, reason: 'unreachable' };
+      state.pane.info = { enabled: false, reason: 'unreachable', agents: [] };
     }
   }
   const info = state.pane.info;
+  const agents = info.agents || [];
   $('pane-where').textContent = '';
   if (!info.enabled) {
-    paneSay('Unavailable', 'off');
-    paneCover('The agent pane is closed on this hub',
+    $('pane-tabs').replaceChildren();
+    $('pane-state').textContent = 'Unavailable';
+    $('pane-dot').dataset.tone = 'off';
+    paneSetCover('The agent pane is closed on this hub',
       info.reason === 'disabled'
         ? 'A lead turns it on with PANE_ENABLED=1 in the hub configuration, then restarts the service.'
         : 'The hub is missing its terminal support (' + info.reason + '). Ask a lead to check the pane checks in the hub log.',
@@ -1364,44 +1760,48 @@ async function renderAgent() {
   }
   $('pane-limits').textContent = info.active + '/' + info.max_sessions + ' open · closes after '
     + info.idle_minutes + ' min idle · ' + info.max_hours + 'h max';
-  // Your agent login is yours: it lives in this home and the hub never reads it.
   const foot = $('pane-foot');
   if (foot) {
     foot.textContent = 'Runs as you' + (info.home ? ' in ' + info.home : '')
       + ': your own home and workspace, your own agent login, your own model context. It cannot change'
       + " devices — the write flags and the credential passphrase are never in a pane's environment —"
-      + ' and the hub records when a session opened and closed, not what you typed.';
+      + ' and the hub records when a session opened and closed, not what you typed.'
+      + ' Sign in inside the terminal: links are clickable, and Copy link copies the newest URL on screen.';
   }
+  const stored = (() => { try { return sessionStorage.getItem(PANE_LAST_AGENT); } catch (_) { return null; } })();
+  const wanted = agents.some((agent) => agent.id === stored) ? stored
+    : (agents.some((agent) => agent.id === info.default_agent) ? info.default_agent : (agents[0] && agents[0].id));
+  if (!state.pane.active || !agents.some((agent) => agent.id === state.pane.active)) state.pane.active = wanted;
   if (state.pane.prefill && $('pane-input') && !$('pane-input').value) $('pane-input').value = state.pane.prefill;
-  paneTerminal();
-  paneFit();
-  if (state.pane.ws && state.pane.ws.readyState <= 1) {
-    show($('pane-cover'), false);
-    return;
-  }
-  // Walking into this view is the intent to work: open (or reattach) a session without a second click.
-  // An ended or refused session stays put until the person asks again.
-  if (!state.pane.ended) {
-    paneConnect();
-    return;
-  }
-  if ($('pane-cover').hidden) return; // an ended session keeps its exit message
+  paneBuildTabs();
+  paneSelect(state.pane.active, { connect: false });
+  const session = paneActive();
+  if (session && !session.ended && !session.opening && !session.ws) paneConnect(session.id);
 }
 
 async function paneEnd() {
+  const session = paneActive();
   try {
-    await api('/api/v1/pane/close', { method: 'POST' });
+    await api('/api/v1/pane/close' + (session ? '?agent=' + encodeURIComponent(session.id) : ''), { method: 'POST' });
+    void paneRefreshLimits();
   } catch (err) {
     if (err.message !== 'unauthorized' && err.message !== 'not_registered') toast('Could not end the session: ' + err.message);
   }
 }
 
 function paneTeardown() {
-  paneDisconnect();
-  if (state.pane.observer) { try { state.pane.observer.disconnect(); } catch (_) { /* gone */ } }
-  if (state.pane.term) { try { state.pane.term.dispose(); } catch (_) { /* gone */ } }
-  state.pane = { term: null, fit: null, ws: null, observer: null, info: null, opening: false };
-  $('pane-term').replaceChildren();
+  for (const session of Object.values(state.pane.agents || {})) {
+    if (session.ws) { try { session.ws.close(); } catch (_) { /* already closed */ } }
+    if (session.observer) { try { session.observer.disconnect(); } catch (_) { /* gone */ } }
+    if (session.term) { try { session.term.dispose(); } catch (_) { /* gone */ } }
+    if (session.host) session.host.remove();
+  }
+  paneCloseMenu();
+  state.pane = { info: null, active: null, agents: {}, prefill: null };
+  $('pane-terms').replaceChildren();
+  $('pane-tabs').replaceChildren();
+  $('pane-where').textContent = '';
+  $('pane-limits').textContent = '';
 }
 
 // ---------------------------------------------------------------------------
@@ -1756,12 +2156,8 @@ function paintArcade() {
   const data = state.arcade;
   if (!data) return;
   const me = (state.who && state.who.handle) || '';
-  for (const game of data.games) {
-    const best = document.querySelector('[data-best="' + game.id + '"]');
-    if (best) best.textContent = game.my_best === null ? 'no best yet' : 'your best ' + game.my_best;
-    const played = document.querySelector('[data-played="' + game.id + '"]');
-    if (played) played.textContent = game.my_plays ? game.my_plays + (game.my_plays === 1 ? ' round played' : ' rounds played') : '';
-  }
+  // The pane owns its tabs, header and bests; the console only draws the shared leaderboard.
+  if (window.Arcade) Arcade.board(data);
   const boards = $('arcade-boards');
   if (!boards) return;
   clear(boards);
@@ -1950,7 +2346,7 @@ document.addEventListener('DOMContentLoaded', () => {
     chip.addEventListener('click', () => {
       state.inboxFilter = chip.dataset.inboxFilter;
       for (const other of document.querySelectorAll('[data-inbox-filter]')) other.classList.toggle('on', other === chip);
-      renderInboxList();
+      renderInbox();
     });
   }
   $('activity-q').addEventListener('input', (event) => {
@@ -1969,9 +2365,19 @@ document.addEventListener('DOMContentLoaded', () => {
     renderSecurityList();
   });
 
-  $('pane-open').addEventListener('click', () => paneConnect());
+  $('pane-open').addEventListener('click', () => {
+    const session = paneActive();
+    if (!session) return;
+    session.ended = false;
+    session.status = 'idle';
+    session.cover = null;
+    paneRenderCover();
+    paneConnect(session.id);
+  });
   $('pane-end').addEventListener('click', () => paneEnd());
-  $('pane-term').addEventListener('mousedown', () => { if (state.pane.term) state.pane.term.focus(); });
+  $('pane-copy').addEventListener('click', paneCopySelection);
+  $('pane-paste').addEventListener('click', panePaste);
+  $('pane-link').addEventListener('click', paneCopyLink);
 
   let sitesTimer = null;
   $('sites-q').addEventListener('input', (event) => {

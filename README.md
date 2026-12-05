@@ -45,12 +45,12 @@ sandbox account, as [docs/central-hub.md](docs/central-hub.md) describes.
 
 | View | What it is |
 |---|---|
-| Overview, Inbox, Activity, Sites | the queue, a live event stream, and what is happening per site |
+| Overview, Inbox, Activity, Sites | the open NOC queue, a live event stream, and what is happening per site |
 | Security | ingress provenance for every ticket, and any suspected prompt injection |
 | Roster | who works here, their role, and recent activity (a lead maintains it) |
 | Board | shared whiteboards: one per incident, three columns, a revision per card |
-| Agent | a private terminal per tech, in its own mount namespace, with the tech's own agent login |
-| Arcade | three small canvas games and a per-handle leaderboard |
+| Agent | a private terminal per tech, in its own mount namespace, with a tab per configured agent (freebuff, OpenCode), click/copy/paste and link handling |
+| Arcade | three full-size canvas games, one per tab, and a per-handle leaderboard |
 
 Boards are either **community** (every signed-in person reads and writes) or **restricted** to the
 roles named in their audience; a board outside your audience is absent from the list and answers 404,

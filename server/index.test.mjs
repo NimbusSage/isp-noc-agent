@@ -1822,6 +1822,16 @@ test('the inbox holds the latest human decision per ticket and drops settled one
   assert.deepEqual(item.evidence, ['tower:McCray', 'path:9 hops']);
   assert.ok(Number.isFinite(item.age_s));
   assert.ok(!('_e' in item), 'internal sort key is not exposed');
+  assert.equal(payload.open_checked, false, 'a test hub never reaches a real Sonar');
+  assert.match(payload.open_error, /NOC_SKIP_DOTENV/);
+  assert.equal(item.ticket_open, null, 'unchecked is null, not false');
+
+  // Asking for the NOC queue on an unchecked hub returns the history and says why it is not filtered.
+  const openOnly = await (await api(s, 'GET', '/api/v1/inbox?open=1', { token: tokens.tom.token })).json();
+  assert.equal(openOnly.open_only, true);
+  assert.equal(openOnly.open_checked, false);
+  assert.equal(openOnly.hidden_closed, 0);
+  assert.deepEqual(openOnly.items.map((row) => row.ticket_id), ['117551']);
 });
 
 test('sites roll up per tower and a site page carries its outcomes and peak queue', async () => {

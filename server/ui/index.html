@@ -183,7 +183,8 @@
           <input id="inbox-q" type="search" autocomplete="off" spellcheck="false"
                  placeholder="Filter by ticket, site, reason or category" aria-label="Filter the inbox">
           <div class="chips" id="inbox-chips" role="group" aria-label="Filter">
-            <button type="button" class="chip on" data-inbox-filter="all">All</button>
+            <button type="button" class="chip on" data-inbox-filter="open">Open in NOC</button>
+            <button type="button" class="chip" data-inbox-filter="all">All history</button>
             <button type="button" class="chip" data-inbox-filter="needs_human">Needs review</button>
             <button type="button" class="chip" data-inbox-filter="queued_for_peak">Peak queue</button>
           </div>
@@ -280,11 +281,19 @@
           </div>
           <div class="pane-actions">
             <span id="pane-limits" class="muted small"></span>
+            <button id="pane-copy" type="button" class="button ghost small"
+                    title="Copy selected text (Ctrl+Shift+C, or Cmd+C)">Copy</button>
+            <button id="pane-paste" type="button" class="button ghost small"
+                    title="Paste into the terminal (Ctrl+Shift+V, or Cmd+V)">Paste</button>
+            <button id="pane-link" type="button" class="button ghost small"
+                    title="Copy the newest link on screen — a sign-in URL, for example">Copy link</button>
             <button id="pane-end" type="button" class="button ghost small" hidden>End session</button>
           </div>
         </div>
-        <div class="pane-frame">
-          <div id="pane-term" class="pane-term" role="application" aria-label="Your agent session"></div>
+        <!-- One tab per agent, each with its own live session. Switching never closes the other. -->
+        <div class="pane-tabs" id="pane-tabs" role="tablist" aria-label="Agent"></div>
+        <div class="pane-frame" id="pane-frame">
+          <div id="pane-terms" class="pane-terms"></div>
           <div id="pane-cover" class="pane-cover">
             <h2 id="pane-cover-title">Your own agent, your own session</h2>
             <p id="pane-cover-text" class="muted">
@@ -295,6 +304,7 @@
             <p id="pane-cover-note" class="muted small" hidden></p>
           </div>
         </div>
+        <p id="pane-mouse" class="pane-mouse muted small"></p>
         <!-- One click from a board to a prompt: the hub never types into a pane on its own. -->
         <form id="pane-compose" class="pane-compose" autocomplete="off">
           <input id="pane-input" type="text" maxlength="600" spellcheck="false"
@@ -305,6 +315,8 @@
           Runs as you: your own home and workspace, your own agent login, your own model context. It cannot
           change devices — the write flags and the credential passphrase are never in a pane's environment —
           and the hub records when a session opened and closed, not what you typed.
+          Sign in inside the terminal: links are clickable, and <strong>Copy link</strong> copies the newest URL
+          on screen if the app is holding the mouse.
         </p>
       </section>
 
@@ -362,52 +374,50 @@
         </div>
       </section>
 
-      <!-- Three small games. Nothing here is operational; the only thing that leaves the page is a
-           score, and a leaderboard keeps one best run per person. -->
+      <!-- Three games, each in its own full-size pane. Nothing here is operational; the only thing
+           that leaves the page is a score, and a leaderboard keeps one best run per person. -->
       <section id="view-arcade" class="view" hidden>
-        <div class="arcade-grid">
-          <article class="card game-card">
-            <div class="card-head">
-              <h2>Fiber Splicer</h2>
-              <span class="muted small" data-best="splicer">no best yet</span>
-            </div>
-            <p class="muted small">Press <code>1</code> <code>2</code> <code>3</code> — or tap a lane — as a strand
-              reaches the slit. Consecutive splices build a combo.</p>
-            <canvas data-game="splicer" width="560" height="340" aria-label="Fiber Splicer"></canvas>
-            <div class="game-bar">
-              <button type="button" class="button small" data-play="splicer">Play</button>
-              <span class="muted small" data-played="splicer"></span>
-            </div>
-          </article>
-
-          <article class="card game-card">
-            <div class="card-head">
-              <h2>Spectrum Tuner</h2>
-              <span class="muted small" data-best="tuner">no best yet</span>
-            </div>
-            <p class="muted small">Keep the tuner on the carrier with <code>&larr;</code> <code>&rarr;</code> or the
-              pointer. The band narrows; the carrier drifts faster.</p>
-            <canvas data-game="tuner" width="560" height="340" aria-label="Spectrum Tuner"></canvas>
-            <div class="game-bar">
-              <button type="button" class="button small" data-play="tuner">Play</button>
-              <span class="muted small" data-played="tuner"></span>
-            </div>
-          </article>
-
-          <article class="card game-card">
-            <div class="card-head">
-              <h2>Rain Fade Defender</h2>
-              <span class="muted small" data-best="fade">no best yet</span>
-            </div>
-            <p class="muted small">Evaporate the rain before it reaches the dish: click a cell, or press
-              <code>space</code> for the lowest one. Every hit costs link margin.</p>
-            <canvas data-game="fade" width="560" height="340" aria-label="Rain Fade Defender"></canvas>
-            <div class="game-bar">
-              <button type="button" class="button small" data-play="fade">Play</button>
-              <span class="muted small" data-played="fade"></span>
-            </div>
-          </article>
+        <div class="arcade-tabs" id="arcade-tabs" role="tablist" aria-label="Games">
+          <button type="button" class="arcade-tab" role="tab" data-arcade-game="splicer">
+            <span>Fiber Splicer</span><span class="arcade-tab-best" data-best="splicer">no best</span>
+          </button>
+          <button type="button" class="arcade-tab" role="tab" data-arcade-game="tuner">
+            <span>Spectrum Tuner</span><span class="arcade-tab-best" data-best="tuner">no best</span>
+          </button>
+          <button type="button" class="arcade-tab" role="tab" data-arcade-game="fade">
+            <span>Rain Fade Defender</span><span class="arcade-tab-best" data-best="fade">no best</span>
+          </button>
         </div>
+
+        <article class="arcade-pane">
+          <div class="arcade-head">
+            <div>
+              <h2 id="arcade-title">Fiber Splicer</h2>
+              <p id="arcade-blurb" class="muted small"></p>
+            </div>
+            <div class="arcade-best">
+              <span class="muted small">Your best</span>
+              <strong id="arcade-best">—</strong>
+              <span class="muted small" id="arcade-plays"></span>
+            </div>
+          </div>
+          <div class="arcade-screen" id="arcade-screen">
+            <canvas id="arcade-canvas" width="1280" height="720" tabindex="0"
+                    aria-label="Arcade game"></canvas>
+            <div class="arcade-overlay" id="arcade-overlay">
+              <p class="arcade-eyebrow" id="arcade-over-eyebrow">NOC ARCADE</p>
+              <h2 id="arcade-over-title">Fiber Splicer</h2>
+              <p id="arcade-over-text" class="muted"></p>
+              <button type="button" class="button" id="arcade-over-button">Play</button>
+            </div>
+          </div>
+          <div class="arcade-controls">
+            <span id="arcade-keys" class="muted small"></span>
+            <button type="button" class="button" id="arcade-play">Play</button>
+            <button type="button" class="button ghost small" id="arcade-sound" aria-pressed="true">Sound on</button>
+            <span id="arcade-status" class="muted small"></span>
+          </div>
+        </article>
 
         <div class="split">
           <article class="card">
@@ -422,9 +432,9 @@
             <div class="card-head"><h2>House rules</h2></div>
             <ul class="muted small arcade-rules">
               <li>Scores are yours: one best run per game is kept against your handle.</li>
-              <li>Forty-five seconds a round, no power-ups, no accounts.</li>
+              <li>Fiber Splicer is a 60-second shift; Spectrum Tuner and Rain Fade Defender run until the signal dies.</li>
               <li>Nothing here touches tickets, devices or the agent. It is a break room.</li>
-              <li>Keyboard first: every game plays without a mouse.</li>
+              <li>Keyboard first: every game plays without a mouse. Sound can be muted.</li>
             </ul>
           </article>
         </div>
