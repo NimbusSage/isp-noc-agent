@@ -292,7 +292,7 @@ NocAgent/
 │   ├── wave_rename.py                        # WaveOS rename executor: jq-filter SSID/hostname edits with snapshot/verify/rollback
 │   └── (54 test files)                       # matching *.test.mjs, test_*.py
 ├── server/                                   # Node.js/Express webhook server and its batch prompt template
-│   ├── ui/
+│   ├── ui/                                   # Browser dashboard shell (HTML, JS, CSS) the webhook serves at /ui/
 │   │   ├── app.js
 │   │   ├── index.html
 │   │   └── style.css

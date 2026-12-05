@@ -58,10 +58,11 @@ aspects are listed per harness in HARNESSES[...]["unverified"].
              https://code.claude.com/docs/en/hooks
              https://code.claude.com/docs/en/hooks-guide
   opencode opencode.json "mcp": type=local, command[], cwd (relative paths
-             resolve from the workspace), environment, {env:VAR}. OpenCode 2
-             moves servers to mcp.servers.<name> and uses "disabled"; the
-             installed 2.1.3 still reads the 1.x layout (opencode debug
-             config shows it normalised).
+                          resolve from the workspace), environment, {env:VAR}. OpenCode 2
+             moves servers to mcp.servers.<name> and uses "disabled"; both
+             layouts load - re-checked 2026-12-04 on opencode 2.3.2, where the
+             1.x layout in this repo's opencode.json shows up as
+             `opencode mcp list` -> network-troubleshooter connected.
              https://opencode.ai/docs/mcp-servers/
              https://opencode.ai/v2/docs/mcp-servers
            permission schema differs between 1.x ("permission") and 2.x
@@ -96,6 +97,19 @@ aspects are listed per harness in HARNESSES[...]["unverified"].
   vscode   .vscode/mcp.json: servers / type=stdio / command / args / cwd /
              env, ${workspaceFolder}, ${env:NAME}
              https://code.visualstudio.com/docs/agents/reference/mcp-configuration
+  freebuff mcp.json inside an .agents/ directory, searched as <cwd>/.agents,
+             <cwd>/../.agents and $HOME/.agents, top-level {"mcpServers": {...}}.
+             Each entry is a STRICT object: stdio {type, command, args, env} or
+             remote {type: "http"|"sse", url, params, headers}; one unknown key
+             makes Freebuff skip the whole file. A stdio env value starting with
+             "$" is substituted from Freebuff's own environment and an unset
+             name skips the file too, so no env is written here (the launcher
+             loads the repo .env itself). No cwd field exists. AGENTS.md and
+             CLAUDE.md are read as project instructions (any *.knowledge.md
+             too); skills come from .agents/skills and .claude/skills.
+           Read from the installed bundle (freebuff 0.2.36 / 0.2.38, 2026-12-04):
+             the loader and its zod schema, not vendor docs. No live tool-list
+             probe has been run against Freebuff.
 """
 from __future__ import annotations
 
@@ -182,6 +196,19 @@ HARNESSES: Dict[str, Dict[str, Any]] = {
         "mcp_file": ".vscode/mcp.json",
         "cwd": True,
         "unverified": ["instruction file loading", "skill auto-discovery"],
+    },
+    "freebuff": {
+        "title": "Freebuff (Codebuff CLI)",
+        "status": "verified",
+        "instructions": "AGENTS.md (native, as is CLAUDE.md)",
+        "skills": ".agents/skills (opt-in --skills)",
+        "mcp_file": ".agents/mcp.json",
+        "cwd": False,
+        "unverified": [
+            "schema read from the installed freebuff bundle, not a live tool-list probe",
+            "no cwd field exists, so the entry carries an absolute path to the launcher",
+            "a remote entry's headers cannot read environment variables",
+        ],
     },
     "generic": {
         "title": "Any other harness",
@@ -307,6 +334,19 @@ def _opencode_entry(repo: Path) -> Dict[str, Any]:
         "command": ["node", "scripts/mcp_launch.mjs"],
         "enabled": True,
         "environment": {name: "{env:%s}" % name for name in PASS_THROUGH},
+    }
+
+
+def _freebuff_entry(repo: Path) -> Dict[str, Any]:
+    # Absolute path and no env block. Freebuff substitutes a stdio env value that starts with "$"
+    # from its own process environment and skips the whole mcp.json when one is unset, which would
+    # break the file for anyone who keeps the names in .env only; the launcher loads the repo .env
+    # itself and anchors its own working directory. There is no cwd field to write, and the entry
+    # schema is strict, so a "cwd" key would invalidate the file.
+    return {
+        "type": "stdio",
+        "command": "node",
+        "args": [str(server_paths(repo)["launcher"])],
     }
 
 
@@ -441,6 +481,8 @@ def render(harness: str, repo: Path, existing: Optional[str]) -> str:
         return merge_opencode(existing, repo)
     if harness == "codex":
         return merge_codex(existing, repo)
+    if harness == "freebuff":
+        return merge_json(existing, ["mcpServers"], _freebuff_entry(repo))
     raise ValueError("no MCP file for harness %r" % harness)
 
 
@@ -551,13 +593,18 @@ def do_write(harness: str, repo: Path, force: bool = False, dry_run: bool = Fals
         out["notes"].append("%s contains absolute paths for this checkout: do not commit it." % rel)
     if harness in ("cursor", "vscode"):
         out["notes"].append("No env is passed to the server: it reads the repo .env itself.")
+    if harness == "freebuff" and entry["action"] in ("wrote", "would-write", "unchanged"):
+        out["notes"].append(".agents/ is in .gitignore, so this file stays on this machine: start freebuff "
+                            "in the repository root and accept its trust prompt once, or pass --trust-agents.")
+        out["notes"].append("No env is passed to the server: it reads the repo .env itself.")
 
-    skill_target = {"claude": ".claude/skills", "codex": ".agents/skills"}.get(harness)
+    skill_target = {"claude": ".claude/skills", "codex": ".agents/skills",
+                    "freebuff": ".agents/skills"}.get(harness)
     if skill_target and (harness == "claude" or skills):
         out["skills"] = ensure_skills(repo, skill_target, copy, force, dry_run)
         if out["skills"]["action"] == "error":
             out["ok"] = False
-        if harness == "codex":
+        if skill_target == ".agents/skills":
             out["notes"].append("OpenCode also scans .agents/skills, so skills load twice there "
                                 "(set OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1 only covers .claude).")
     elif skills and harness != "opencode":
@@ -621,6 +668,28 @@ def _entry_target(entry: Dict[str, Any], repo: Path) -> Optional[Path]:
     return None
 
 
+def _remote_checks(rel: str, entry: Dict[str, Any]) -> List[Check]:
+    """A broker entry starts no local process, so it is checked by address and auth shape.
+
+    The token is never printed: the report says only whether it is substituted from the
+    environment or written into the file.
+    """
+    url = entry.get("url")
+    if not isinstance(url, str) or not url.startswith("https://"):
+        return [_c("mcp", "fail", "%s: a remote entry needs an https url" % rel)]
+    host = url.split("://", 1)[1].split("/", 1)[0]
+    out = [_c("mcp", "ok", "%s -> %s (remote broker: the hub must be reachable from here)" % (rel, host))]
+    headers = entry.get("headers")
+    auth = str((headers or {}).get("Authorization", "")) if isinstance(headers, dict) else ""
+    if not auth:
+        out.append(_c("mcp-auth", "warn", "%s sends no Authorization header: the broker answers 401" % rel))
+    elif "NOC_BROKER_TOKEN" in auth or "{env:" in auth or "${" in auth:
+        out.append(_c("mcp-auth", "ok", "%s substitutes the token from the environment" % rel))
+    else:
+        out.append(_c("mcp-auth", "warn", "%s holds the token itself: keep it out of git and at mode 600" % rel))
+    return out
+
+
 def check_mcp_json(repo: Path, rel: str, keys: List[str], strict: bool, harness: str) -> List[Check]:
     path = repo / rel
     miss = "fail" if strict else "warn"
@@ -637,6 +706,8 @@ def check_mcp_json(repo: Path, rel: str, keys: List[str], strict: bool, harness:
     entry = node.get(SERVER_NAME) if isinstance(node, dict) else None
     if not isinstance(entry, dict):
         return [_c("mcp", miss, "%s has no %r entry" % (rel, SERVER_NAME))]
+    if "command" not in entry and "url" in entry:
+        return _remote_checks(rel, entry)
     out: List[Check] = []
     target = _entry_target(entry, repo)
     if target is None:
@@ -766,11 +837,14 @@ def check_harness(repo: Path, harness: str, strict: bool) -> List[Check]:
     elif harness == "vscode":
         checks.append(_c("skills", "info", "no confirmed skills directory; read %s/<name>/SKILL.md" % SKILLS_SRC))
         checks.extend(check_mcp_json(repo, ".vscode/mcp.json", ["servers"], strict, harness))
+    elif harness == "freebuff":
+        checks.append(check_skills_dir(repo, ".agents/skills", "freebuff", False))
+        checks.extend(check_mcp_json(repo, ".agents/mcp.json", ["mcpServers"], strict, harness))
     else:
         checks.append(_c("skills", "info", "read %s/<name>/SKILL.md" % SKILLS_SRC))
         checks.append(_c("mcp", "info", "stdio command: node %s (any cwd)" % paths["launcher"]))
     if spec["mcp_file"] is not None or harness == "generic":
-        if not paths["launcher"].is_file() and harness in ("claude", "cursor"):
+        if not paths["launcher"].is_file() and harness in ("claude", "cursor", "freebuff"):
             checks.append(_c("launcher", "fail", "scripts/mcp_launch.mjs missing"))
         if paths["entry"].is_file():
             checks.append(_c("build", "ok", "mcp-server/dist/index.js built"))
@@ -863,7 +937,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true", help="allow changing a file that already exists (a .bak is kept)")
     p.add_argument("--dry-run", action="store_true", help="show what --write would change without writing")
     p.add_argument("--copy", action="store_true", help="copy the skills folder instead of symlinking it")
-    p.add_argument("--skills", action="store_true", help="also create the harness skills folder (codex)")
+    p.add_argument("--skills", action="store_true", help="also create the harness skills folder (codex, freebuff)")
     p.add_argument("--hooks", action="store_true", help="git config core.hooksPath .githooks")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.add_argument("--repo", default=None, help="repo root (default: parent of scripts/)")

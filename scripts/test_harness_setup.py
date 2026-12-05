@@ -27,9 +27,10 @@ MCP_FILES = {
     "gemini": ".gemini/settings.json",
     "codex": ".codex/config.toml",
     "opencode": "opencode.json",
+    "freebuff": ".agents/mcp.json",
 }
 RELATIVE_HARNESSES = ("claude", "cursor", "vscode", "opencode")
-ABSOLUTE_HARNESSES = ("gemini", "codex")
+ABSOLUTE_HARNESSES = ("gemini", "codex", "freebuff")
 
 
 def make_repo(root: Path, agents_bytes: int = 200) -> Path:
@@ -66,14 +67,15 @@ class TestList(unittest.TestCase):
     def test_every_harness_has_a_known_status(self) -> None:
         rows = hs.list_harnesses()
         self.assertEqual({r["harness"] for r in rows},
-                         {"opencode", "claude", "codex", "gemini", "cursor", "vscode", "generic"})
+                         {"opencode", "claude", "codex", "gemini", "cursor", "vscode", "freebuff",
+                          "generic"})
         for row in rows:
             self.assertIn(row["status"], {"verified", "shimmed", "generic"})
 
     def test_list_json_cli(self) -> None:
         code, out, _ = run_main("--list", "--json")
         self.assertEqual(code, 0)
-        self.assertEqual(len(json.loads(out)), 7)
+        self.assertEqual(len(json.loads(out)), 8)
 
     def test_no_action_is_usage_error(self) -> None:
         code, _, err = run_main()
@@ -272,6 +274,29 @@ class TestSkillsShim(TempRepoCase):
         self.assertEqual(result["skills"]["action"], "linked")
         self.assertTrue(any("twice" in n for n in result["notes"]))
 
+    def test_freebuff_entry_matches_its_strict_schema(self) -> None:
+        entry = json.loads(hs.render("freebuff", self.repo, None))["mcpServers"][hs.SERVER_NAME]
+        # Freebuff rejects a file whose entry carries a key outside type/command/args/env.
+        self.assertLessEqual(set(entry), {"type", "command", "args", "env"})
+        self.assertEqual(entry["type"], "stdio")
+        self.assertEqual(entry["command"], "node")
+        self.assertTrue(os.path.isabs(entry["args"][0]))
+        self.assertTrue(entry["args"][0].endswith("scripts/mcp_launch.mjs"))
+        self.assertNotIn("env", entry)  # "$NAME" values would make Freebuff skip the file when unset
+
+    def test_freebuff_skills_are_opt_in_and_merge_with_other_servers(self) -> None:
+        self.assertIsNone(hs.do_write("freebuff", self.repo)["skills"])
+        result = hs.do_write("freebuff", self.repo, skills=True, force=True)
+        self.assertEqual(result["skills"]["action"], "linked")
+        self.assertTrue(any(".agents/" in n for n in result["notes"]))
+        path = self.repo / ".agents" / "mcp.json"
+        path.write_text(json.dumps({"mcpServers": {"other": {"type": "http", "url": "https://x/mcp"}},
+                                   "_keep": True}))
+        hs.do_write("freebuff", self.repo, force=True)
+        data = json.loads(path.read_text())
+        self.assertIn("other", data["mcpServers"])
+        self.assertIn(hs.SERVER_NAME, data["mcpServers"])
+
 
 class TestCheck(TempRepoCase):
     def statuses(self, harness: str) -> dict:
@@ -284,7 +309,7 @@ class TestCheck(TempRepoCase):
         self.assertEqual({c["name"]: c["status"] for c in full["harnesses"]["cursor"]}["mcp"], "warn")
 
     def test_written_config_checks_ok(self) -> None:
-        for harness in ("claude", "cursor", "vscode", "gemini", "codex"):
+        for harness in ("claude", "cursor", "vscode", "gemini", "codex", "freebuff"):
             with self.subTest(harness=harness):
                 hs.do_write(harness, self.repo)
                 report = hs.do_check(self.repo, harness)
@@ -319,6 +344,35 @@ class TestCheck(TempRepoCase):
         checks = {c["name"]: c for c in hs.do_check(self.repo, "gemini")["harnesses"]["gemini"]}
         self.assertEqual(checks["mcp"]["status"], "warn")
         self.assertIn("outside this checkout", checks["mcp"]["detail"])
+
+    def test_remote_broker_entry_checks_by_address(self) -> None:
+        path = self.repo / ".agents" / "mcp.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"mcpServers": {hs.SERVER_NAME: {
+            "type": "http", "url": "https://hub.example:8443/mcp",
+            "headers": {"Authorization": "Bearer {env:NOC_BROKER_TOKEN}"}}}}))
+        checks = {c["name"]: c for c in hs.do_check(self.repo, "freebuff")["harnesses"]["freebuff"]}
+        self.assertEqual(checks["mcp"]["status"], "ok")
+        self.assertIn("hub.example:8443", checks["mcp"]["detail"])
+        self.assertEqual(checks["mcp-auth"]["status"], "ok")
+
+    def test_remote_entry_never_prints_the_token(self) -> None:
+        path = self.repo / ".mcp.json"
+        path.write_text(json.dumps({"mcpServers": {hs.SERVER_NAME: {
+            "type": "remote", "url": "https://hub.example:8443/mcp",
+            "headers": {"Authorization": "Bearer s3cr3t-value"}}}}))
+        report = hs.do_check(self.repo, "claude")
+        text = json.dumps(report["harnesses"]["claude"])
+        self.assertNotIn("s3cr3t-value", text)
+        auth = [c for c in report["harnesses"]["claude"] if c["name"] == "mcp-auth"][0]
+        self.assertEqual(auth["status"], "warn")
+        self.assertIn("mode 600", auth["detail"])
+
+    def test_remote_entry_without_https_fails(self) -> None:
+        path = self.repo / ".mcp.json"
+        path.write_text(json.dumps({"mcpServers": {hs.SERVER_NAME: {
+            "type": "remote", "url": "http://hub.example/mcp"}}}))
+        self.assertEqual(self.statuses("claude")["mcp"], "fail")
 
     def test_fallback_command_is_always_reported(self) -> None:
         report = hs.do_check(self.repo, "generic")
