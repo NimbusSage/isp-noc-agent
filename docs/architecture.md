@@ -303,7 +303,7 @@ NocAgent/
 │   │   │   ├── xterm.css
 │   │   │   └── xterm.js
 │   │   ├── app.js
-│   │   ├── arcade.js                         # NOC Agent arcade: three small games, drawn on a canvas, no assets and no dependencies
+│   │   ├── arcade.js                         # NOC Agent arcade: three full-size canvas games, no assets and no dependencies
 │   │   ├── index.html
 │   │   └── style.css
 │   ├── arcade.js

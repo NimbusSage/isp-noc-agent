@@ -12,7 +12,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const { WebSocket } = require('ws');
-const { createPane, paneEnv, makeRing, clampInt, PANE_PATH } = require('./pane.js');
+const { createPane, paneEnv, makeRing, clampInt, sandboxAgentCommand, PANE_PATH } = require('./pane.js');
 
 const PUBLIC_URL = 'https://hub.example';
 const COOKIE = '__Host-noc_session=stub';
@@ -45,6 +45,8 @@ async function harness(opts = {}) {
       maxMs: 3600000,
       detachGraceMs: 50,
       envExtra: opts.envExtra || [],
+      agents: opts.agents,
+      defaultAgent: opts.defaultAgent,
       dir: path.join(dir, 'pane'),
       publicUrl: PUBLIC_URL,
       sandbox: opts.sandbox || null,
@@ -87,12 +89,13 @@ async function harness(opts = {}) {
   return { pane, server, port, ptys, dir, close };
 }
 
-function connect(port, { origin = PUBLIC_URL, cookie = COOKIE, handle = 'alice' } = {}) {
+function connect(port, { origin = PUBLIC_URL, cookie = COOKIE, handle = 'alice', agent = null } = {}) {
   const headers = {};
   if (cookie) headers.cookie = cookie;
   if (handle) headers.cookie = `${headers.cookie || ''}${headers.cookie ? '; ' : ''}handle=${handle}`;
+  const query = agent ? '?agent=' + encodeURIComponent(agent) : '';
   // `origin: null` means the client sends no Origin header at all.
-  return new WebSocket(`ws://127.0.0.1:${port}${PANE_PATH}`, { ...(origin ? { origin } : {}), headers });
+  return new WebSocket(`ws://127.0.0.1:${port}${PANE_PATH}${query}`, { ...(origin ? { origin } : {}), headers });
 }
 
 function rejected(ws) {
@@ -258,6 +261,59 @@ test('an exited pty ends the session instead of leaving a dead pane', async () =
   assert.equal(exit.reason, 'exit');
   assert.equal(h.pane.status().sessions.length, 0);
   await h.close();
+});
+
+test('each agent gets its own pty, and one agent ending does not touch the other', async () => {
+  const agents = [
+    { id: 'freebuff', label: 'freebuff', command: 'fake-freebuff', args: [] },
+    { id: 'opencode', label: 'opencode', command: 'fake-opencode', args: [] },
+  ];
+  const h = await harness({ agents, maxSessions: 4 });
+  const free = connect(h.port, { agent: 'freebuff' });
+  const freeSeen = frames(free);
+  const readyFree = await freeSeen.until((f) => f.t === 'ready', 'freebuff ready');
+  assert.equal(readyFree.agent, 'freebuff');
+
+  const open = connect(h.port, { agent: 'opencode' });
+  const openSeen = frames(open);
+  const readyOpen = await openSeen.until((f) => f.t === 'ready', 'opencode ready');
+  assert.equal(readyOpen.agent, 'opencode');
+  assert.equal(h.ptys.length, 2, 'two agents, two ptys');
+  assert.deepEqual([h.ptys[0].command, h.ptys[1].command], ['fake-freebuff', 'fake-opencode']);
+  assert.equal(h.pane.status().sessions.length, 2);
+
+  assert.equal(h.pane.closeHandle('alice', 'closed', 'opencode'), true);
+  const exit = await openSeen.until((f) => f.t === 'exit', 'opencode exit');
+  assert.equal(exit.reason, 'closed');
+  assert.equal(h.pane.status().sessions.length, 1, 'freebuff keeps running');
+  assert.equal(h.pane.closeHandle('bob', 'closed', 'freebuff'), false, 'someone else cannot close it');
+  await h.close();
+});
+
+test('an unknown agent is refused before a pty exists', async () => {
+  const agents = [{ id: 'freebuff', label: 'freebuff', command: 'fake-agent', args: [] }];
+  const h = await harness({ agents });
+  assert.equal(await rejected(connect(h.port, { agent: 'not-configured' })), 403);
+  assert.equal(h.ptys.length, 0);
+  await h.close();
+});
+
+test('a sandboxed agent outside the node tree gets only its own directory bound', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pane-bin-'));
+  const binary = path.join(dir, 'opencode');
+  fs.writeFileSync(binary, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const inside = sandboxAgentCommand(binary, {
+    id: 'opencode', nodePrefix: '/opt/node', mount: '/srv/noc/mnt', repo: '/srv/hub/repo',
+  });
+  assert.equal(inside.command, '/srv/noc/mnt/tools/opencode/opencode');
+  assert.deepEqual(inside.bind, { host: dir, guest: '/srv/noc/mnt/tools/opencode' });
+
+  const node = sandboxAgentCommand(process.execPath, {
+    id: 'freebuff', nodePrefix: path.dirname(path.dirname(process.execPath)), mount: '/srv/noc/mnt', repo: '/srv/hub/repo',
+  });
+  assert.equal(node.bind, null, 'a runtime already bound read-only needs no extra mount');
+  assert.match(node.command, /^\/srv\/noc\/mnt\/node\//);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('a sandboxed pane starts the wrapper, not the CLI, and gets only namespace paths', async () => {

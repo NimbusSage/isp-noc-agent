@@ -95,6 +95,27 @@ if [ -d "$root/repo/backups" ]; then mount -t tmpfs -o mode=0700 tmpfs "$root/re
 if [ -d "$root/repo/mcp-server/config" ]; then mount -t tmpfs -o mode=0700 tmpfs "$root/repo/mcp-server/config"; fi
 if [ -d "$root/repo/logs/pane" ]; then mount -t tmpfs -o mode=0700 tmpfs "$root/repo/logs/pane"; fi
 
+# Agent binaries that live outside the node tree (OpenCode is a single-file binary): the hub passes
+# only the configured agent directory, read-only, mounted at <root>/tools/<agent>. Nothing under the
+# pane home or the hub state is reachable through it.
+if [ -n "${PANE_SANDBOX_BINDS:-}" ]; then
+  old_ifs=$IFS
+  IFS=";"
+  for pair in $PANE_SANDBOX_BINDS; do
+    [ -n "$pair" ] || continue
+    host_path=${pair%%=*}
+    guest_path=${pair#*=}
+    case "$guest_path" in
+      "$root"/tools/*) : ;;
+      *) echo "pane-sandbox: bind target is outside $root/tools" >&2; exit 64 ;;
+    esac
+    [ -d "$host_path" ] || { echo "pane-sandbox: bind source is not a directory" >&2; exit 66; }
+    mkdir -p "$guest_path"
+    mount --bind -o ro "$host_path" "$guest_path"
+  done
+  IFS=$old_ifs
+fi
+
 # Private scratch: what a pane leaves in /tmp dies with the session.
 mount -t tmpfs -o mode=1777 tmpfs /tmp
 

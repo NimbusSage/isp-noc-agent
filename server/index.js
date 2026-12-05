@@ -21,7 +21,7 @@ const fs = require('fs');
 const os = require('os');
 const net = require('net');
 
-const { createPane, PANE_PATH } = require('./pane');
+const { createPane, PANE_PATH, sandboxAgentCommand } = require('./pane');
 const { createArcade } = require('./arcade');
 const { createBoards, writePlanFile } = require('./boards');
 
@@ -512,6 +512,35 @@ function collectChecks(env, opts = {}) {
   cfg.paneEnabled = ['1', 'true', 'yes', 'on'].includes(String(envStr(env, 'PANE_ENABLED') || '').toLowerCase());
   cfg.paneCommand = (envStr(env, 'PANE_COMMAND') || 'freebuff').trim();
   cfg.paneArgs = [];
+  cfg.paneAgents = [];
+  cfg.paneDefaultAgent = '';
+  // One tab per agent. `PANE_AGENTS=freebuff,opencode` offers both command names; `name=command`
+  // pins an absolute path or a different binary. With no list the install keeps its single
+  // PANE_COMMAND, so an existing hub gains tabs only by asking for them.
+  const agentsRaw = envStr(env, 'PANE_AGENTS');
+  if (agentsRaw) {
+    const seen = new Set();
+    for (const part of String(agentsRaw).split(',')) {
+      const text = part.trim();
+      if (!text) continue;
+      const eq = text.indexOf('=');
+      const id = (eq > 0 ? text.slice(0, eq) : text).trim().toLowerCase();
+      const command = eq > 0 ? text.slice(eq + 1).trim() : id;
+      if (!/^[a-z][a-z0-9-]{0,23}$/.test(id)) {
+        add('FAIL', 'PANE_AGENTS', `agent name ${JSON.stringify(id.slice(0, 24))} must be lowercase letters, digits and dashes`);
+        continue;
+      }
+      if (seen.has(id)) { add('FAIL', 'PANE_AGENTS', `${id} is listed twice`); continue; }
+      if (!command || /\s/.test(command)) { add('FAIL', 'PANE_AGENTS', `${id} needs name=command with no spaces`); continue; }
+      seen.add(id);
+      cfg.paneAgents.push({ id, label: id, command, args: [] });
+    }
+  }
+  if (!cfg.paneAgents.length) {
+    const base = path.basename(cfg.paneCommand || 'agent');
+    cfg.paneAgents.push({ id: base === 'freebuff' ? 'freebuff' : 'agent', label: base, command: cfg.paneCommand, args: [] });
+  }
+  cfg.paneDefaultAgent = cfg.paneAgents[0].id;
   cfg.paneCols = intVar('PANE_COLS', 120, 40, 400, true);
   cfg.paneRows = intVar('PANE_ROWS', 34, 10, 200, true);
   cfg.paneMaxSessions = intVar('PANE_MAX_SESSIONS', 2, 1, 20, true);
@@ -597,6 +626,26 @@ function collectChecks(env, opts = {}) {
     if (path.isAbsolute(cfg.paneCommand) && !fs.existsSync(cfg.paneCommand)) {
       add('WARN', 'PANE_COMMAND', 'not found at that path; the pane will fail to start sessions');
     }
+    // The first agent inherits PANE_ARGS; every agent is checked the same way, and under the sandbox
+    // the server says which extra read-only directory it will bind for a binary outside the node tree.
+    cfg.paneAgents[0].args = cfg.paneArgs;
+    for (const agent of cfg.paneAgents) {
+      if (/\s/.test(agent.command)) {
+        add('FAIL', 'PANE_AGENTS', `${agent.id}: the command must be one name or path with no spaces`);
+        continue;
+      }
+      if (path.isAbsolute(agent.command) && !fs.existsSync(agent.command)) {
+        add('WARN', 'PANE_AGENTS', `${agent.id}: not found at that path; its tab will fail to start`);
+        continue;
+      }
+      if (cfg.paneSandbox) {
+        const inside = sandboxAgentCommand(agent.command, {
+          id: agent.id, nodePrefix: path.dirname(path.dirname(process.execPath)),
+          mount: cfg.paneSandboxMount, repo: cfg.paneRepoDir,
+        });
+        if (inside.bind) add('PASS', 'PANE_AGENTS', `${agent.id}: binds ${path.dirname(inside.bind.host)} read-only for this agent's binary`);
+      }
+    }
     let ptyOk = true;
     try { require.resolve('node-pty'); } catch (_) { ptyOk = false; }
     let wsOk = true;
@@ -604,7 +653,7 @@ function collectChecks(env, opts = {}) {
     if (!ptyOk || !wsOk) {
       add('WARN', 'PANE_ENABLED', `the pane will stay closed: ${!ptyOk ? 'node-pty' : 'ws'} is not installed (run npm ci in server/)`);
     } else {
-      add('PASS', 'PANE_ENABLED', `${path.basename(cfg.paneCommand)} per tech, ${cfg.paneMaxSessions} at a time, idle close after ${Math.round(cfg.paneIdleMs / 60000)} min`);
+      add('PASS', 'PANE_ENABLED', `${cfg.paneAgents.map((a) => a.id).join(' + ')} per tech, ${cfg.paneMaxSessions} at a time, idle close after ${Math.round(cfg.paneIdleMs / 60000)} min`);
     }
   }
 
@@ -1499,6 +1548,7 @@ const TEAM_SCRIPT = path.join(REPO_ROOT, 'scripts', 'team.py');
 const CLAIMS_SCRIPT = path.join(REPO_ROOT, 'scripts', 'claims.py');
 const FEEDBACK_SCRIPT = path.join(REPO_ROOT, 'scripts', 'feedback.py');
 const HANDOFF_SCRIPT = path.join(REPO_ROOT, 'scripts', 'handoff.py');
+const OPEN_TICKETS_SCRIPT = path.join(REPO_ROOT, 'scripts', 'open_tickets.py');
 
 const OUTCOME_TO_BREAKER = {
   // status -> breaker outcome class
@@ -3062,9 +3112,12 @@ function createApp() {
       enabled: status.enabled,
       reason: status.reason,
       command: path.basename(CFG.paneCommand),
+      agents: (CFG.paneAgents || []).map((agent) => ({ id: agent.id, label: agent.label })),
+      default_agent: CFG.paneDefaultAgent,
       active: status.sessions.length,
       max_sessions: status.max_sessions,
       mine,
+      mine_agents: status.sessions.filter((s) => s.handle === req.broker.handle).map((s) => s.agent),
       idle_minutes: Math.round(CFG.paneIdleMs / 60000),
       max_hours: Math.round((CFG.paneMaxMs / 3600000) * 10) / 10,
       sandboxed: Boolean(CFG.paneSandbox && CFG.paneSandboxUid != null),
@@ -3195,7 +3248,11 @@ function createApp() {
   app.post('/api/v1/pane/close', (req, res) => {
     if (!paneRoleOk(req, res)) return undefined;
     if (!pane) return res.status(503).json({ error: 'unavailable' });
-    return res.json({ ok: true, closed: pane.closeHandle(req.broker.handle, 'closed') });
+    const agent = req.query && req.query.agent ? String(req.query.agent) : '';
+    if (agent && !(CFG.paneAgents || []).some((entry) => entry.id === agent)) {
+      return res.status(400).json({ error: 'unknown_agent' });
+    }
+    return res.json({ ok: true, closed: pane.closeHandle(req.broker.handle, 'closed', agent || undefined) });
   });
 
   app.get('/api/v1/state', async (req, res) => {
@@ -3533,6 +3590,51 @@ function createApp() {
     return items.sort((a, b) => b._e - a._e);
   }
 
+  // The inbox is a history; the NOC queue is the work. Sonar is the only source for whether a ticket
+  // is still there (OPEN or PENDING_INTERNAL in the NOC group). The answer is cached for a minute and
+  // refreshed in the background, so a slow or missing Sonar never blocks the page: an item is marked
+  // `ticket_open: null` and the page shows everything rather than hiding work on a failed check.
+  const OPEN_TICKETS_TTL_MS = 60000;
+  const openTickets = { at: 0, ids: null, group: null, error: null, inFlight: null };
+  function refreshOpenTickets() {
+    if (openTickets.inFlight) return openTickets.inFlight;
+    // Tests and the demo run with NOC_SKIP_DOTENV: they must never read the checkout's .env and reach a
+    // real Sonar from a test process. The page then shows every item and says the queue was not checked.
+    if (['1', 'true', 'yes'].includes(String(process.env.NOC_SKIP_DOTENV || '').toLowerCase())) {
+      openTickets.at = Date.now();
+      openTickets.ids = null;
+      openTickets.error = 'open ticket check is off in this mode (NOC_SKIP_DOTENV)';
+      return Promise.resolve();
+    }
+    openTickets.inFlight = runPy(OPEN_TICKETS_SCRIPT, [], { handle: 'batch', timeoutMs: 30000 })
+      .then((out) => {
+        const parsed = parseJson(out.stdout);
+        if (out.code === 0 && parsed && parsed.ok === true && Array.isArray(parsed.tickets)) {
+          openTickets.ids = new Set(parsed.tickets.map((row) => String(row.id)));
+          openTickets.group = parsed.group && parsed.group.id ? parsed.group.id : null;
+          openTickets.error = null;
+        } else {
+          openTickets.ids = null;
+          openTickets.error = (parsed && parsed.error ? String(parsed.error) : (out.stderr || 'open ticket check failed')).slice(0, 200);
+        }
+        openTickets.at = Date.now();
+      })
+      .catch((err) => {
+        openTickets.ids = null;
+        openTickets.error = String(err && err.message || err).slice(0, 200);
+        openTickets.at = Date.now();
+      })
+      .finally(() => { openTickets.inFlight = null; });
+    return openTickets.inFlight;
+  }
+  function openTicketState() {
+    if (Date.now() - openTickets.at > OPEN_TICKETS_TTL_MS) refreshOpenTickets();
+    return openTickets;
+  }
+  function annotateOpen(item) {
+    return { ...item, ticket_open: openTickets.ids ? openTickets.ids.has(String(item.ticket_id)) : null };
+  }
+
   // A viewer reads outcomes, not infrastructure or security. Device actions (which host, which write,
   // which operator) and injection verdicts (who posted what) are operational detail: they never reach a
   // viewer, in the list or on the stream. The filter is here, on the server, so hiding a chip in the page
@@ -3551,11 +3653,39 @@ function createApp() {
     });
   });
 
-  app.get('/api/v1/inbox', (req, res) => {
+  app.get('/api/v1/inbox', async (req, res) => {
     const limit = intArg(req.query.limit, INBOX_MAX, 1, INBOX_MAX);
-    const all = inboxItems();
+    const openOnly = String(req.query.open || '') === '1';
+    let state = openTicketState();
+    // The first filtered request starts the Sonar check; wait briefly for it so the page does not
+    // paint every handled ticket and then remove them. A slow Sonar still answers: ids stay null,
+    // the page shows history and says the check did not finish.
+    if (openOnly && !state.ids && state.inFlight) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 3500);
+        state.inFlight.then(() => { clearTimeout(timer); resolve(); }, () => { clearTimeout(timer); resolve(); });
+      });
+      state = openTickets;
+    }
+    let all = inboxItems().map(annotateOpen);
+    let hidden = 0;
+    if (openOnly && state.ids) {
+      hidden = all.filter((item) => item.ticket_open === false).length;
+      all = all.filter((item) => item.ticket_open === true);
+    }
     const items = all.slice(0, limit).map(({ _e, ...rest }) => rest);
-    return res.json({ ok: true, generated_at: new Date().toISOString(), total: all.length, items });
+    return res.json({
+      ok: true,
+      generated_at: new Date().toISOString(),
+      total: all.length,
+      open_only: openOnly,
+      open_checked: Boolean(state.ids),
+      open_checked_at: state.at ? new Date(state.at).toISOString() : null,
+      open_group: state.group,
+      open_error: state.error,
+      hidden_closed: hidden,
+      items,
+    });
   });
 
   app.get('/api/v1/sites', (req, res) => {
@@ -3998,6 +4128,8 @@ function startServer() {
       enabled: CFG.paneEnabled,
       command: CFG.paneCommand,
       args: CFG.paneArgs,
+      agents: CFG.paneAgents,
+      defaultAgent: CFG.paneDefaultAgent,
       cols: CFG.paneCols,
       rows: CFG.paneRows,
       maxSessions: CFG.paneMaxSessions,
