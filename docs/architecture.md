@@ -293,6 +293,14 @@ NocAgent/
 │   └── (54 test files)                       # matching *.test.mjs, test_*.py
 ├── server/                                   # Node.js/Express webhook server and its batch prompt template
 │   ├── ui/                                   # Browser dashboard shell (HTML, JS, CSS) the webhook serves at /ui/
+│   │   ├── vendor/
+│   │   │   ├── addon-canvas.js
+│   │   │   ├── addon-fit.js
+│   │   │   ├── LICENSE.addon-canvas.txt
+│   │   │   ├── LICENSE.addon-fit.txt
+│   │   │   ├── LICENSE.xterm.txt
+│   │   │   ├── xterm.css
+│   │   │   └── xterm.js
 │   │   ├── app.js
 │   │   ├── index.html
 │   │   └── style.css
@@ -300,7 +308,8 @@ NocAgent/
 │   ├── index.js
 │   ├── package-lock.json
 │   ├── package.json
-│   └── (1 test files)                        # matching *.test.mjs
+│   ├── pane.js
+│   └── (2 test files)                        # matching *.test.mjs
 ├── site-pack/                                # Your organization's own data; only the README and examples are tracked
 │   ├── example/                              # Fictional example data files to copy and fill in
 │   │   ├── bgp-rr-map.example.json

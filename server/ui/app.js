@@ -1,11 +1,13 @@
 'use strict';
-// Team dashboard: a static shell plus this file. It holds no data and no secret. Every value
-// comes from /api/v1 as the signed-in person: a session cookie when the hub has Google sign-in
+// NOC Agent console. A static shell plus this file: it holds no data and no secret, and every value
+// comes from /api/v1 as the signed-in person -- a session cookie when the hub has Google sign-in
 // configured, or the personal team token a reader pastes in on an install without it. Nothing is
-// ever rendered as HTML, and a token never leaves sessionStorage.
+// ever rendered as HTML, a token never leaves sessionStorage, and the live view is a server-side
+// stream of the decision log rather than anything the browser reads from disk.
 
 const TOKEN_KEY = 'noc.team.token';
 const REFRESH_MS = 30000;
+const ACTIVITY_KEEP = 200;
 const RANK = { viewer: 1, tech: 2, lead: 3 };
 
 const SIGNIN_ERRORS = {
@@ -18,53 +20,178 @@ const SIGNIN_ERRORS = {
   start: 'The hub could not start the sign-in. Check its configuration.',
 };
 
-let mode = 'session';   // 'session' (Google) or 'token' (an install without sign-in)
-let token = '';         // only in token mode
-let who = null;         // the /api/v1/session payload
-let timer = null;
+const STATUS_LABEL = {
+  needs_human: 'Needs a human',
+  auto_bounced_ihn: 'Bounced to CS (IHN)',
+  auto_bounced_ihn_peak: 'Bounced to CS (peak)',
+  correlated_bounced: 'Bounced to CS (correlated)',
+  handled_duplicate: 'Duplicate',
+  categorized: 'Categorized',
+  passthrough: 'Passthrough',
+  auto_closed: 'Auto-closed',
+  auto_closed_ooo: 'Auto-closed (out of office)',
+  auto_closed_maintenance: 'Auto-closed (maintenance)',
+  auto_closed_blacklist: 'Auto-closed (blacklist)',
+  pbs_failure: 'Backup failure',
+  queued_for_peak: 'Queued for peak',
+};
+
+const VIEWS = [
+  { id: 'overview', label: 'Overview', icon: 'pulse', title: 'Overview', sub: 'What the agent is doing right now.' },
+  { id: 'inbox', label: 'Inbox', icon: 'inbox', title: 'Needs a human', sub: 'Tickets the agent escalated, with the evidence behind it.' },
+  { id: 'activity', label: 'Activity', icon: 'bars', title: 'Activity', sub: 'Every decision, device action and governance event.' },
+  { id: 'sites', label: 'Sites', icon: 'pin', title: 'Sites', sub: 'Site history, straight from the decision log.' },
+  { id: 'security', label: 'Security', icon: 'shield', min: 'tech', title: 'Suspected injections', sub: 'Tickets whose text tried to instruct the agent, with who delivered them.' },
+  { id: 'agent', label: 'Agent', icon: 'terminal', min: 'tech', title: 'Your agent', sub: 'A private terminal on the hub: your workspace, your session, your context.' },
+  { id: 'roster', label: 'Roster', icon: 'people', min: 'lead', title: 'Roster and tokens', sub: 'Who signs in as what, and the tokens their agents use.' },
+];
+
+const state = {
+  mode: 'session',   // 'session' (Google) or 'token' (an install without sign-in)
+  token: '',         // only in token mode
+  who: null,         // the /api/v1/session payload
+  view: 'overview',
+  timer: null,
+  stream: null,
+  inbox: [],
+  inboxTotal: 0,
+  inboxFilter: 'all',
+  inboxQuery: '',
+  inboxSelected: null,
+  activity: [],
+  activityQuery: '',
+  activitySource: 'all',
+  sites: [],
+  sitesQuery: '',
+  siteSelected: null,
+  security: [],
+  securityQuery: '',
+  securitySelected: null,
+  pane: { term: null, fit: null, ws: null, observer: null, info: null, opening: false, ended: false, everReady: false },
+};
 
 const $ = (id) => document.getElementById(id);
 
+// ---------------------------------------------------------------------------
+// DOM helpers
+// ---------------------------------------------------------------------------
+
+function el(tag, props, ...children) {
+  const node = document.createElement(tag);
+  if (props) {
+    for (const [key, value] of Object.entries(props)) {
+      if (value === undefined || value === null || value === false) continue;
+      if (key === 'class') node.className = value;
+      else if (key === 'text') node.textContent = value;
+      else if (key === 'dataset') Object.assign(node.dataset, value);
+      else if (key.startsWith('on') && typeof value === 'function') node.addEventListener(key.slice(2).toLowerCase(), value);
+      else node.setAttribute(key, value === true ? '' : String(value));
+    }
+  }
+  for (const child of children.flat()) {
+    if (child === undefined || child === null || child === false) continue;
+    node.append(child.nodeType ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const ICONS = {
+  pulse: 'M3 13h4l2-7 3 14 2-7h5',
+  inbox: 'M4 6h16v8l-3 4H7l-3-4zM4 14h4l1 2h6l1-2h4',
+  bars: 'M5 19V11M10 19V5M15 19v-6M20 19V8',
+  pin: 'M12 21s7-6.1 7-11a7 7 0 1 0-14 0c0 4.9 7 11 7 11zM12 12a2 2 0 1 0 0-4 2 2 0 0 0 0 4z',
+  people: 'M9 19v-1.5A3.5 3.5 0 0 1 12.5 14h-1A3.5 3.5 0 0 1 15 17.5V19M13.5 10.5a3 3 0 1 0-3-3 3 3 0 0 0 3 3M20 19v-1a3.5 3.5 0 0 0-2.5-3.35',
+  shield: 'M12 3.5l7 2.6v5.4c0 4.3-2.9 7.4-7 8.9-4.1-1.5-7-4.6-7-8.9V6.1zM9 12l2.2 2.2L15.5 10',
+  terminal: 'M4 5h16v14H4zM7.5 10l2.5 2-2.5 2M12.5 14h4',
+};
+
+function icon(name) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', 'ico');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', ICONS[name] || ICONS.pulse);
+  path.setAttribute('fill', 'none');
+  path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '1.6');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  svg.appendChild(path);
+  return svg;
+}
+
+function show(node, visible) { if (node) node.hidden = !visible; }
+function clear(node) { if (node) node.replaceChildren(); }
 function text(value, fallback) {
   if (value === undefined || value === null || value === '') return fallback === undefined ? '—' : fallback;
   return String(value);
 }
-
-function fact(term, value, cls) {
-  const dt = document.createElement('dt');
-  dt.textContent = term;
-  const dd = document.createElement('dd');
-  if (cls) {
-    const span = document.createElement('span');
-    span.className = cls;
-    span.textContent = value;
-    dd.appendChild(span);
-  } else {
-    dd.textContent = value;
-  }
-  const frag = document.createDocumentFragment();
-  frag.append(dt, dd);
-  return frag;
-}
+function can(min) { return (RANK[state.who && state.who.role] || 0) >= RANK[min]; }
 
 function fillFacts(node, rows) {
-  node.replaceChildren();
-  for (const [term, value, cls] of rows) node.appendChild(fact(term, value, cls));
+  if (!node) return;
+  clear(node);
+  for (const [term, value, cls] of rows) {
+    const dd = el('dd', null, cls ? el('span', { class: 'badge ' + cls, text: String(value) }) : String(value));
+    node.append(el('dt', null, term), dd);
+  }
 }
 
-function show(node, visible) {
-  node.hidden = !visible;
+function badge(severity, label) {
+  return el('span', { class: 'badge ' + severity, text: label });
 }
 
-function can(min) {
-  return (RANK[who && who.role] || 0) >= RANK[min];
+function timeAgo(iso) {
+  const when = iso ? Date.parse(iso) : NaN;
+  if (!Number.isFinite(when)) return '—';
+  const s = Math.max(0, Math.round((Date.now() - when) / 1000));
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.round(s / 60) + 'm';
+  if (s < 86400) return Math.round(s / 3600) + 'h';
+  return Math.round(s / 86400) + 'd';
 }
+
+function ageOf(seconds) {
+  const s = Number(seconds);
+  if (!Number.isFinite(s) || s < 0) return '—';
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.round(s / 60) + 'm';
+  if (s < 86400) return Math.round(s / 3600) + 'h';
+  return Math.round(s / 86400) + 'd';
+}
+
+function statusLabel(status) {
+  return STATUS_LABEL[status] || text(status, 'unknown');
+}
+
+function setStatus(message) {
+  const node = $('status');
+  if (node) node.textContent = message || '';
+}
+
+let toastTimer = null;
+function toast(message) {
+  let box = document.querySelector('.toasts');
+  if (!box) {
+    box = el('div', { class: 'toasts' });
+    document.body.appendChild(box);
+  }
+  box.replaceChildren(el('div', { class: 'toast', text: message }));
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { box.replaceChildren(); }, 3200);
+}
+
+// ---------------------------------------------------------------------------
+// API
+// ---------------------------------------------------------------------------
 
 async function api(pathname, options) {
   const opts = options || {};
   const method = opts.method || 'GET';
   const headers = {};
-  if (token) headers.Authorization = 'Bearer ' + token;
+  if (state.token) headers.Authorization = 'Bearer ' + state.token;
   else if (method !== 'GET') headers['X-NOC-Session'] = '1';
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
   const res = await fetch(pathname, {
@@ -72,12 +199,12 @@ async function api(pathname, options) {
     headers,
     body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
     cache: 'no-store',
-    credentials: token ? 'omit' : 'same-origin',
+    credentials: state.token ? 'omit' : 'same-origin',
   });
   let payload = null;
   try { payload = await res.json(); } catch (_) { payload = null; }
   if (res.status === 401) {
-    if (mode === 'session') return signInAgain();
+    if (state.mode === 'session') return signInAgain();
     signOut('That token was refused. Issue a new one with: python3 scripts/team.py token issue <handle>');
     throw new Error('unauthorized');
   }
@@ -94,101 +221,254 @@ async function api(pathname, options) {
   return payload || {};
 }
 
-function setStatus(message) {
-  $('status').textContent = message || '';
+// ---------------------------------------------------------------------------
+// Navigation
+// ---------------------------------------------------------------------------
+
+function navViews() {
+  return VIEWS.filter((view) => !view.min || can(view.min));
+}
+
+function buildNav() {
+  const nav = $('nav');
+  clear(nav);
+  for (const view of navViews()) {
+    const count = view.id === 'inbox' ? el('span', { class: 'count', id: 'nav-count', hidden: true }) : null;
+    const button = el('button', {
+      type: 'button',
+      'data-view': view.id,
+      onclick: () => setView(view.id),
+    }, icon(view.icon), el('span', null, view.label), count);
+    nav.appendChild(button);
+  }
+}
+
+function updateNavCount() {
+  const node = $('nav-count');
+  if (!node) return;
+  const n = state.inboxTotal;
+  node.textContent = n > 99 ? '99+' : String(n);
+  node.hidden = !n;
+}
+
+function setView(id, arg) {
+  const view = navViews().find((v) => v.id === id) || VIEWS[0];
+  state.view = view.id;
+  for (const section of document.querySelectorAll('.view')) {
+    section.hidden = section.id !== 'view-' + view.id;
+  }
+  for (const button of document.querySelectorAll('#nav button')) {
+    if (button.dataset.view === view.id) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  }
+  $('view-title').textContent = view.title;
+  $('view-sub').textContent = view.sub;
+  setHash(view.id, arg);
+  show($('live'), view.id === 'activity' && Boolean(state.stream));
+  if (view.id === 'overview') renderOverview();
+  if (view.id === 'inbox') renderInbox(arg);
+  if (view.id === 'activity') renderActivity();
+  if (view.id === 'sites') renderSites(arg);
+  if (view.id === 'security') renderSecurity(arg);
+  if (view.id === 'agent') renderAgent();
+  if (view.id === 'roster') loadRoster();
+}
+
+/** The hash carries the open item, so a tech can paste a link to the ticket or site they mean. */
+function setHash(view, arg) {
+  const wanted = '#' + view + (arg ? '/' + encodeURIComponent(arg) : '');
+  if (location.hash !== wanted) history.replaceState(null, '', wanted);
+}
+
+// ---------------------------------------------------------------------------
+// Sign-in / session
+// ---------------------------------------------------------------------------
+
+function stopStream() {
+  if (state.stream) {
+    try { state.stream.close(); } catch (_) { /* already closed */ }
+    state.stream = null;
+  }
+  show($('live'), false);
+}
+
+function startStream() {
+  if (state.stream || typeof EventSource === 'undefined') return;
+  const source = new EventSource('/api/v1/stream');
+  source.addEventListener('ready', () => { show($('live'), state.view === 'activity'); });
+  source.addEventListener('activity', (message) => {
+    let event = null;
+    try { event = JSON.parse(message.data); } catch (_) { return; }
+    if (!event || !event.ts) return;
+    state.activity.unshift(event);
+    if (state.activity.length > ACTIVITY_KEEP) state.activity.pop();
+    if (state.view === 'activity') renderActivityList();
+    if (state.view === 'overview') renderOverviewFeed('overview-activity', state.activity.slice(0, 8), 'overview-activity-empty');
+  });
+  source.onerror = () => { show($('live'), false); };
+  state.stream = source;
 }
 
 function signInAgain() {
-  token = '';
-  if (timer) { clearInterval(timer); timer = null; }
+  stopStream();
+  state.token = '';
+  if (state.timer) { clearInterval(state.timer); state.timer = null; }
   location.assign('/auth/login?next=%2Fui%2F');
   throw new Error('unauthorized');
 }
 
 function signOut(message) {
-  token = '';
-  who = null;
+  stopStream();
+  paneTeardown();
+  state.token = '';
+  state.who = null;
   try { sessionStorage.removeItem(TOKEN_KEY); } catch (_) { /* private mode */ }
-  if (timer) { clearInterval(timer); timer = null; }
-  show($('dash'), false);
+  if (state.timer) { clearInterval(state.timer); state.timer = null; }
+  show($('app'), false);
   show($('guest'), false);
   show($('signin'), true);
-  show($('refresh'), false);
-  show($('signout'), false);
-  show($('identity'), false);
-  show($('signin-google'), mode === 'session');
-  show($('signin-token'), mode === 'token');
+  show($('signin-google'), state.mode === 'session');
+  show($('signin-token'), state.mode === 'token');
   $('token').value = '';
   $('signin-error').textContent = message || '';
   show($('signin-error'), Boolean(message));
   setStatus('');
 }
 
-function renderState(payload) {
-  const queue = payload.queue || {};
-  const breaker = payload.breaker || {};
-
-  fillFacts($('service-facts'), [
-    ['You', who.handle + ' (' + who.role + ')'],
-    ['Service', text(payload.service)],
-    ['Registered', text(who.name, '(no name in the roster)')],
-    ['Sessions', 'per-tech and private'],
-  ]);
-  fillFacts($('queue-facts'), [
-    ['Tickets waiting', text(queue.pending, '0')],
-    ['Agent running', queue.processing ? 'yes' : 'no'],
-    ['Peak window', text(queue.peak_queued, '0') + ' queued'],
-    ['Last run', payload.last_batch_age_s === null || payload.last_batch_age_s === undefined
-      ? 'none yet'
-      : Math.round(payload.last_batch_age_s / 60) + ' min ago'],
-  ]);
-  fillFacts($('autonomy-facts'), [
-    ['Circuit breaker', breaker.open ? 'open (autonomous bounces blocked)' : 'closed',
-      breaker.open ? 'badge bad' : 'badge good'],
-    ['Model quota', payload.quota_paused ? 'paused' : 'running', payload.quota_paused ? 'badge bad' : 'badge good'],
+function guestView() {
+  stopStream();
+  if (state.timer) { clearInterval(state.timer); state.timer = null; }
+  show($('app'), false);
+  show($('signin'), false);
+  show($('guest'), true);
+  fillFacts($('guest-facts'), [
+    ['Signed in as', text(state.who && state.who.email, 'unknown')],
+    ['Service', text(state.who && state.who.service, 'noc-agent')],
+    ['Status', state.who && state.who.service_ok ? 'up' : 'down', state.who && state.who.service_ok ? 'ok' : 'bad'],
   ]);
 }
 
-async function loadClaims() {
-  const payload = await api('/api/v1/claims');
-  const claims = Array.isArray(payload.claims) ? payload.claims : [];
-  const me = who ? who.handle : '';
-  const body = $('claims-body');
-  body.replaceChildren();
-  for (const claim of claims) {
-    const row = document.createElement('tr');
-    const id = text(claim.ticket_id, '?');
-    const holder = text(claim.holder, '?');
-    for (const value of [id, holder, text(claim.expires_at), text(claim.note, '')]) {
-      const cell = document.createElement('td');
-      cell.textContent = value;
-      row.appendChild(cell);
-    }
-    const actions = document.createElement('td');
-    if (can('tech') && (holder === me || who.role === 'lead')) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'link';
-      btn.textContent = holder === me ? 'release' : 'force release';
-      btn.addEventListener('click', () => release(id, holder !== me));
-      actions.appendChild(btn);
-    }
-    row.appendChild(actions);
-    body.appendChild(row);
+function showApp() {
+  show($('signin'), false);
+  show($('guest'), false);
+  show($('app'), true);
+  show($('refresh'), true);
+  show($('signout'), true);
+  $('identity').replaceChildren(
+    el('strong', null, (state.who.name ? state.who.name + ' · ' : '') + state.who.handle),
+    el('span', null, state.who.role + (state.who.email ? ' · ' + state.who.email : '')),
+  );
+  show($('identity'), true);
+  show($('claim-row'), can('tech'));
+  show($('handoff-card'), can('tech'));
+  // Anything marked with a minimum role disappears below it (device and security filters, for a viewer).
+  for (const node of document.querySelectorAll('[data-min-role]')) show(node, can(node.dataset.minRole));
+  buildNav();
+}
+
+function renderSession() {
+  if (!state.who.registered) return guestView();
+  showApp();
+  // #inbox/<ticket> and #sites/<site> open that item; anything else falls back to the overview.
+  const [hashView, ...rest] = location.hash.slice(1).split('/');
+  const select = rest.length ? decodeURIComponent(rest.join('/')) : null;
+  setView(navViews().some((v) => v.id === hashView) ? hashView : 'overview', select);
+  startStream();
+  if (state.timer) clearInterval(state.timer);
+  state.timer = setInterval(() => { if (state.who && state.who.registered) refreshCurrent(); }, REFRESH_MS);
+}
+
+function refreshCurrent() {
+  if (state.view === 'overview') return renderOverview();
+  if (state.view === 'inbox') return renderInbox();
+  if (state.view === 'sites') return renderSites();
+  if (state.view === 'security') return renderSecurity();
+  if (state.view === 'roster') return loadRoster();
+  return Promise.resolve();
+}
+
+// ---------------------------------------------------------------------------
+// Overview
+// ---------------------------------------------------------------------------
+
+// The inbox and the feed are the same shape on screen: a severity, a headline and its context.
+function inboxAsFeed(item) {
+  return {
+    severity: item.status === 'needs_human' ? 'warn' : 'info',
+    title: statusLabel(item.status),
+    detail: [item.escalation_reason,
+      item.confidence === null || item.confidence === undefined ? null : item.confidence + '%'].filter(Boolean).join(' · '),
+    ticket_id: item.ticket_id,
+    site: item.site,
+    operator: null,
+    ts: item.ts,
+    source: 'ticket',
+  };
+}
+
+function openFromFeed(event) {
+  setView('inbox');
+  if (event.ticket_id) {
+    state.inboxSelected = event.ticket_id;
+    openInboxItem(event.ticket_id);
   }
-  show($('claims-empty'), claims.length === 0);
 }
 
-async function refresh() {
-  if (!who || !who.registered) return;
+function renderOverviewFeed(nodeId, events, emptyId) {
+  const node = $(nodeId);
+  clear(node);
+  for (const event of events) {
+    const line = el('li', { class: 'clickable', onclick: () => openFromFeed(event) },
+      el('span', { class: 'dot ' + (event.severity || 'info') }),
+      el('span', { class: 'what' },
+        el('span', { class: 'title', text: event.source === 'ticket' ? statusLabel(event.title) : event.title }),
+        el('span', { class: 'meta', text: [
+          event.ticket_id ? 'ticket ' + event.ticket_id : null,
+          event.site,
+          event.operator ? 'by ' + event.operator : null,
+          event.detail,
+        ].filter(Boolean).join(' · ') })),
+      el('span', { class: 'when', text: timeAgo(event.ts) }),
+    );
+    node.appendChild(line);
+  }
+  show($(emptyId), events.length === 0);
+}
+
+async function renderOverview() {
   try {
-    const payload = await api('/api/v1/state');
-    renderState(payload);
+    const [payload, inbox, activity] = await Promise.all([
+      api('/api/v1/state'),
+      api('/api/v1/inbox?limit=100'),
+      api('/api/v1/activity?limit=8'),
+    ]);
+    const queue = payload.queue || {};
+    const breaker = payload.breaker || {};
+
+    state.inbox = Array.isArray(inbox.items) ? inbox.items : [];
+    state.inboxTotal = Number.isFinite(Number(inbox.total)) ? Number(inbox.total) : state.inbox.length;
+    updateNavCount();
+
+    $('tile-pending').textContent = text(queue.pending, '0');
+    $('tile-pending-sub').textContent = queue.processing ? 'agent is working the queue' : 'waiting for the agent';
+
+    $('tile-agent').textContent = queue.processing ? 'Running' : 'Idle';
+    $('tile-agent-sub').textContent = payload.last_batch_age_s === null || payload.last_batch_age_s === undefined
+      ? 'no batch yet'
+      : 'last run ' + ageOf(payload.last_batch_age_s) + ' ago';
+
+    $('tile-inbox').textContent = String(state.inboxTotal);
+    $('tile-inbox-sub').textContent = state.inboxTotal ? 'escalated by the agent' : 'all clear';
+
+    $('tile-breaker').textContent = breaker.open ? 'Open' : 'Closed';
+    $('tile-breaker-sub').textContent = breaker.open ? 'autonomous bounces blocked' : (payload.quota_paused ? 'model quota paused' : 'autonomy healthy');
+    $('tile-breaker-sub').className = 'tile-sub ' + (breaker.open || payload.quota_paused ? 'bad' : 'good');
+
+    renderOverviewFeed('overview-inbox', state.inbox.slice(0, 5).map(inboxAsFeed), 'overview-inbox-empty');
+    state.activity = Array.isArray(activity.events) ? activity.events.slice() : [];
+    renderOverviewFeed('overview-activity', state.activity, 'overview-activity-empty');
+
     await loadClaims();
-    if (can('lead')) {
-      await loadMembers();
-      await loadTokens();
-    }
     setStatus('Updated ' + new Date().toLocaleTimeString() + ' · every ' + (REFRESH_MS / 1000) + 's');
   } catch (err) {
     if (err && (err.message === 'unauthorized' || err.message === 'not_registered')) return;
@@ -196,13 +476,41 @@ async function refresh() {
   }
 }
 
+async function loadClaims() {
+  const payload = await api('/api/v1/claims');
+  const claims = Array.isArray(payload.claims) ? payload.claims : [];
+  const me = state.who ? state.who.handle : '';
+  const body = $('claims-body');
+  clear(body);
+  for (const claim of claims) {
+    const row = el('tr');
+    const id = text(claim.ticket_id, '?');
+    const holder = text(claim.holder, '?');
+    for (const value of [id, holder, text(claim.expires_at), text(claim.note, '')]) {
+      row.appendChild(el('td', null, value));
+    }
+    const actions = el('td');
+    if (can('tech') && (holder === me || state.who.role === 'lead')) {
+      actions.appendChild(el('button', {
+        type: 'button',
+        class: 'link',
+        text: holder === me ? 'release' : 'force release',
+        onclick: () => releaseClaim(id, holder !== me),
+      }));
+    }
+    row.appendChild(actions);
+    body.appendChild(row);
+  }
+  show($('claims-empty'), claims.length === 0);
+}
+
 async function claim() {
   const ticket = $('claim-ticket').value.trim();
   const note = $('claim-note').value.trim();
-  $('claim-error').hidden = true;
+  show($('claim-error'), false);
   if (!ticket) {
     $('claim-error').textContent = 'A ticket id is required.';
-    $('claim-error').hidden = false;
+    show($('claim-error'), true);
     return;
   }
   try {
@@ -215,11 +523,11 @@ async function claim() {
     $('claim-error').textContent = err.status === 409
       ? 'Held by ' + (holder || 'someone else') + (err.payload && err.payload.expires_at ? ' until ' + err.payload.expires_at : '') + '.'
       : 'Claim failed: ' + err.message;
-    $('claim-error').hidden = false;
+    show($('claim-error'), true);
   }
 }
 
-async function release(ticket, force) {
+async function releaseClaim(ticket, force) {
   if (force && !confirm('Release ' + ticket + ' from another holder?')) return;
   try {
     await api('/api/v1/claims/' + encodeURIComponent(ticket) + (force ? '?force=1' : ''), { method: 'DELETE' });
@@ -227,7 +535,7 @@ async function release(ticket, force) {
   } catch (err) {
     if (err.message === 'unauthorized' || err.message === 'not_registered') return;
     $('claim-error').textContent = 'Release failed: ' + err.message;
-    $('claim-error').hidden = false;
+    show($('claim-error'), true);
   }
 }
 
@@ -242,19 +550,12 @@ async function handoff() {
     const statuses = draft.statuses && typeof draft.statuses === 'object' ? draft.statuses : {};
 
     const list = (node, items, render) => {
-      node.replaceChildren();
+      clear(node);
       if (items.length === 0) {
-        const li = document.createElement('li');
-        li.className = 'muted';
-        li.textContent = 'nothing here';
-        node.appendChild(li);
+        node.appendChild(el('li', { class: 'muted', text: 'nothing here' }));
         return;
       }
-      for (const item of items) {
-        const li = document.createElement('li');
-        li.textContent = render(item);
-        node.appendChild(li);
-      }
+      for (const item of items) node.appendChild(el('li', null, render(item)));
     };
 
     list($('handoff-claims'), claims, (c) =>
@@ -264,7 +565,8 @@ async function handoff() {
       ? Object.keys(statuses).sort().map((k) => k + ': ' + statuses[k]).join(' · ')
       : 'no settled tickets in this window';
     list($('handoff-decisions'), decisions, (row) =>
-      text(row.ts) + ' ' + text(row.kind) + ' ' + text(row.escalation_reason || row.outcome || row.status, '')
+      text(row.ts) + ' ' + text(row.kind) + ' '
+      + text(row.escalation_reason || row.outcome || row.status, '')
       + (row.note ? ' — ' + row.note : ''));
     list($('handoff-peak'), peaks, (item) =>
       'ticket ' + text(item.ticket_id, '?') + ' (' + text(item.tower_site, '?') + ')');
@@ -278,17 +580,476 @@ async function handoff() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Inbox
+// ---------------------------------------------------------------------------
+
+function inboxMatches(item) {
+  if (state.inboxFilter === 'needs_human' && item.status !== 'needs_human') return false;
+  if (state.inboxFilter === 'queued_for_peak' && item.status !== 'queued_for_peak') return false;
+  const q = state.inboxQuery.trim().toLowerCase();
+  if (!q) return true;
+  return [item.ticket_id, item.site, item.escalation_reason, item.category, item.status, item.analyzer_site]
+    .filter(Boolean).some((value) => String(value).toLowerCase().includes(q));
+}
+
+function renderInboxList() {
+  const node = $('inbox-list');
+  clear(node);
+  const items = state.inbox.filter(inboxMatches);
+  for (const item of items) {
+    const selected = state.inboxSelected === item.ticket_id;
+    node.appendChild(el('li', {
+      class: selected ? 'on' : null,
+      onclick: () => openInboxItem(item.ticket_id),
+    },
+    el('span', { class: 'id', text: '#' + text(item.ticket_id, '?') }),
+    el('span', { class: 'what' },
+      el('span', { class: 'line1' },
+        badge(item.status === 'needs_human' ? 'warn' : 'info', statusLabel(item.status)),
+        el('span', { text: text(item.site, 'no site') }),
+        item.category ? el('span', { class: 'muted small', text: item.category }) : null),
+      el('span', { class: 'line2', text: [
+        item.escalation_reason,
+        item.confidence === null || item.confidence === undefined ? null : item.confidence + '% confident',
+        item.priority,
+      ].filter(Boolean).join(' · ') })),
+    el('span', { class: 'right', text: ageOf(item.age_s) }),
+    ));
+  }
+  $('inbox-count').textContent = items.length === state.inboxTotal
+    ? items.length + ' open'
+    : items.length + ' of ' + state.inboxTotal + ' open';
+  show($('inbox-empty'), items.length === 0);
+}
+
+function agentBrief(item) {
+  const lines = [
+    'NOC ticket ' + item.ticket_id + (item.site ? ' — ' + item.site : '') + ' needs a human decision.',
+    item.status ? 'Agent outcome: ' + statusLabel(item.status) + ' (' + item.status + ')' : null,
+    item.category ? 'Category: ' + item.category : null,
+    item.priority ? 'Priority: ' + item.priority : null,
+    item.confidence === null || item.confidence === undefined ? null : 'Agent confidence: ' + item.confidence + '%',
+    item.escalation_reason ? 'Escalation: ' + item.escalation_reason : null,
+    item.analyzer_site ? 'Analyzer site: ' + item.analyzer_site : null,
+  ].filter(Boolean);
+  if (Array.isArray(item.evidence) && item.evidence.length) {
+    lines.push('', 'Evidence from the automated review:');
+    for (const line of item.evidence) lines.push('- ' + line);
+  }
+  lines.push('', 'Follow the ticket workflow in AGENTS.md. Confirm the site and the path analysis '
+    + 'yourself before changing anything, and report what you found before posting to Sonar.');
+  return lines.join('\n');
+}
+
+async function copyText(value) {
+  try {
+    await navigator.clipboard.writeText(value);
+    return true;
+  } catch (_) {
+    // A plain-HTTP install is not a secure context, so clipboard API is unavailable there.
+    const area = el('textarea', { readonly: true, style: 'position:fixed;opacity:0;top:0;left:0' });
+    area.value = value;
+    document.body.appendChild(area);
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+    area.remove();
+    return ok;
+  }
+}
+
+function openInboxItem(ticketId) {
+  state.inboxSelected = ticketId;
+  setHash('inbox', ticketId);
+  const item = state.inbox.find((row) => row.ticket_id === ticketId);
+  const panel = $('inbox-detail');
+  if (!item) { show(panel, false); renderInboxList(); return; }
+  clear(panel);
+
+  const actions = el('div', { class: 'actions' });
+  if (can('tech')) {
+    actions.appendChild(el('button', {
+      type: 'button',
+      class: 'button',
+      text: 'Claim this ticket',
+      onclick: async () => {
+        try {
+          await api('/api/v1/claims', { method: 'POST', body: { ticket_id: item.ticket_id, note: 'picked up from the inbox' } });
+          toast('Claimed ' + item.ticket_id);
+          if (state.view === 'overview') await loadClaims();
+        } catch (err) {
+          toast(err.status === 409 ? 'Someone else has it' : 'Claim failed: ' + err.message);
+        }
+      },
+    }));
+  }
+  actions.appendChild(el('button', {
+    type: 'button',
+    class: 'button ghost',
+    text: 'Copy agent brief',
+    onclick: async () => {
+      const ok = await copyText(agentBrief(item));
+      toast(ok ? 'Brief copied — paste it into your own agent' : 'Copy failed; select the evidence by hand');
+    },
+  }));
+
+  panel.append(
+    el('div', { class: 'detail-head' },
+      el('h2', null, '#' + text(item.ticket_id, '?')),
+      badge(item.status === 'needs_human' ? 'warn' : 'info', statusLabel(item.status))),
+    el('p', { class: 'site', text: text(item.site, 'no site resolved') }),
+    (() => {
+      const facts = el('dl', { class: 'facts' });
+      fillFacts(facts, [
+        ['Raised', timeAgo(item.ts) + ' ago'],
+        ['Category', text(item.category)],
+        ['Priority', text(item.priority)],
+        ['Complexity', text(item.complexity)],
+        ['Confidence', item.confidence === null || item.confidence === undefined ? '—' : item.confidence + '%'],
+        ['Escalation', text(item.escalation_reason)],
+        ['Analyzer site', text(item.analyzer_site)],
+        ['Analysis', text(item.bottleneck_analysis)],
+        ['Operator', text(item.operator)],
+      ]);
+      return facts;
+    })(),
+    actions,
+  );
+
+  if (Array.isArray(item.evidence) && item.evidence.length) {
+    panel.append(el('h3', { style: 'margin-top:16px', text: 'Evidence' }));
+    const list = el('ul', { class: 'evidence' });
+    for (const line of item.evidence) list.appendChild(el('li', null, line));
+    panel.append(list);
+  }
+  show(panel, true);
+  renderInboxList();
+}
+
+async function renderInbox(select) {
+  if (select) state.inboxSelected = String(select);
+  try {
+    const payload = await api('/api/v1/inbox?limit=100');
+    state.inbox = Array.isArray(payload.items) ? payload.items : [];
+    state.inboxTotal = Number.isFinite(Number(payload.total)) ? Number(payload.total) : state.inbox.length;
+    updateNavCount();
+    if (state.inboxSelected && !state.inbox.some((item) => item.ticket_id === state.inboxSelected)) {
+      state.inboxSelected = null;
+      show($('inbox-detail'), false);
+    }
+    renderInboxList();
+    if (state.inboxSelected) openInboxItem(state.inboxSelected);
+  } catch (err) {
+    if (err && (err.message === 'unauthorized' || err.message === 'not_registered')) return;
+    setStatus('Could not load the inbox: ' + err.message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Activity
+// ---------------------------------------------------------------------------
+
+function activityMatches(event) {
+  // A bounce is a ticket decision: it belongs under Tickets, not in a filter of its own.
+  const source = event.source === 'bounce' ? 'ticket' : event.source;
+  if (state.activitySource !== 'all' && source !== state.activitySource) return false;
+  // A viewer has no device or security chips, and the server sends no such events to them.
+  if (!can('tech') && (source === 'device' || source === 'security')) return false;
+  const q = state.activityQuery.trim().toLowerCase();
+  if (!q) return true;
+  return [event.title, event.detail, event.ticket_id, event.site, event.operator, event.source]
+    .filter(Boolean).some((value) => String(value).toLowerCase().includes(q));
+}
+
+function renderActivityList() {
+  const node = $('activity-list');
+  clear(node);
+  const events = state.activity.filter(activityMatches);
+  for (const event of events) {
+    node.appendChild(el('li', {
+      class: event.ticket_id ? 'clickable' : null,
+      onclick: event.ticket_id && event.source !== 'device' ? () => setView('inbox') : null,
+    },
+    el('span', { class: 'dot ' + (event.severity || 'info') }),
+    el('span', { class: 'what' },
+      el('span', { class: 'title', text: event.source === 'ticket' ? statusLabel(event.title) : text(event.title) }),
+      el('span', { class: 'meta', text: [
+        event.ticket_id ? 'ticket ' + event.ticket_id : null,
+        event.site,
+        event.operator ? 'by ' + event.operator : null,
+        event.detail,
+        event.confidence === null || event.confidence === undefined ? null : event.confidence + '%',
+      ].filter(Boolean).join(' · ') })),
+    el('span', { class: 'when', text: timeAgo(event.ts) }),
+    ));
+  }
+  $('activity-count').textContent = events.length + ' shown';
+  show($('activity-empty'), events.length === 0);
+}
+
+async function renderActivity() {
+  try {
+    const payload = await api('/api/v1/activity?limit=120');
+    const fetched = Array.isArray(payload.events) ? payload.events : [];
+    // Keep anything the stream already delivered that the fetch may have missed.
+    const seen = new Set(fetched.map((event) => event.id));
+    const extra = state.activity.filter((event) => !seen.has(event.id));
+    state.activity = fetched.concat(extra)
+      .sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts))
+      .slice(0, ACTIVITY_KEEP);
+    renderActivityList();
+  } catch (err) {
+    if (err && (err.message === 'unauthorized' || err.message === 'not_registered')) return;
+    setStatus('Could not load the feed: ' + err.message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Sites
+// ---------------------------------------------------------------------------
+
+async function renderSites(select) {
+  if (select) state.siteSelected = String(select);
+  try {
+    const query = state.sitesQuery.trim() ? '?q=' + encodeURIComponent(state.sitesQuery.trim().slice(0, 40)) : '';
+    const payload = await api('/api/v1/sites' + query);
+    state.sites = Array.isArray(payload.sites) ? payload.sites : [];
+    const body = $('sites-body');
+    clear(body);
+    for (const site of state.sites) {
+      const row = el('tr', {
+        class: 'clickable',
+        onclick: () => openSite(site.site),
+      },
+      el('td', null, site.site),
+      el('td', null, String(site.tickets)),
+      el('td', null, site.needing_human ? el('span', { class: 'badge warn', text: String(site.needing_human) }) : '0'),
+      el('td', null, site.last_status ? statusLabel(site.last_status) : '—'),
+      el('td', null, timeAgo(site.last_ts) + ' ago'),
+      );
+      body.appendChild(row);
+    }
+    $('sites-count').textContent = state.sites.length + ' sites' + (payload.total && payload.total > state.sites.length ? ' of ' + payload.total : '');
+    show($('sites-empty'), state.sites.length === 0);
+    if (state.siteSelected) openSite(state.siteSelected);
+  } catch (err) {
+    if (err && (err.message === 'unauthorized' || err.message === 'not_registered')) return;
+    setStatus('Could not load sites: ' + err.message);
+  }
+}
+
+async function openSite(name) {
+  state.siteSelected = name;
+  setHash('sites', name);
+  const panel = $('site-detail');
+  try {
+    const payload = await api('/api/v1/site/' + encodeURIComponent(name));
+    clear(panel);
+    const counts = payload.counts || {};
+    const facts = el('dl', { class: 'facts' });
+    fillFacts(facts, [
+      ['Tickets seen', String(text(counts.tickets, '0'))],
+      ['Records', String(text(counts.records, '0'))],
+      ['Needs a human', String(text(counts.needing_human, '0'))],
+      ['Queued for peak', String(text(counts.peak_queued, '0'))],
+    ]);
+    panel.append(
+      el('div', { class: 'detail-head' }, el('h2', null, name)),
+      el('p', { class: 'site', text: 'from the decision log' }),
+      facts,
+    );
+    if (Array.isArray(payload.peak) && payload.peak.length) {
+      panel.append(el('h3', { style: 'margin-top:16px', text: 'Peak queue' }));
+      const list = el('ul', { class: 'evidence' });
+      for (const item of payload.peak) {
+        list.appendChild(el('li', null, 'ticket ' + text(item.ticket_id, '?')
+          + (item.enqueued_at ? ' · queued ' + timeAgo(item.enqueued_at) + ' ago' : '')));
+      }
+      panel.append(list);
+    }
+    if (Array.isArray(payload.recent) && payload.recent.length) {
+      panel.append(el('h3', { style: 'margin-top:16px', text: 'Recent outcomes' }));
+      const list = el('ul', { class: 'feed' });
+      for (const row of payload.recent) {
+        list.appendChild(el('li', null,
+          el('span', { class: 'dot ' + (row.status === 'needs_human' ? 'warn' : (row.kind === 'bounce' ? 'ok' : 'info')) }),
+          el('span', { class: 'what' },
+            el('span', { class: 'title', text: row.kind === 'bounce'
+              ? 'Bounce · ' + text(row.reason, '')
+              : statusLabel(row.status) }),
+            el('span', { class: 'meta', text: [
+              row.ticket_id ? 'ticket ' + row.ticket_id : null,
+              row.category,
+              row.confidence === null || row.confidence === undefined ? null : row.confidence + '%',
+              row.escalation_reason,
+            ].filter(Boolean).join(' · ') })),
+          el('span', { class: 'when', text: timeAgo(row.ts) }),
+        ));
+      }
+      panel.append(list);
+    }
+    show(panel, true);
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    toast('Could not load that site: ' + err.message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Security: tickets the agent declined as a suspected injection
+// ---------------------------------------------------------------------------
+
+function stamp(iso) {
+  const when = iso ? new Date(iso) : null;
+  return when && !Number.isNaN(when.getTime()) ? when.toLocaleString() : '—';
+}
+
+function securityMatches(item) {
+  const q = state.securityQuery.trim().toLowerCase();
+  if (!q) return true;
+  const origin = item.origin || {};
+  return [item.ticket_id, item.subject, origin.remote, origin.forwarded_for, origin.real_ip,
+    origin.user_agent, origin.job_id, origin.source]
+    .filter(Boolean).some((value) => String(value).toLowerCase().includes(q));
+}
+
+function renderSecurityList() {
+  const body = $('security-body');
+  clear(body);
+  const items = state.security.filter(securityMatches);
+  for (const item of items) {
+    const origin = item.origin || {};
+    body.appendChild(el('tr', { class: 'clickable', onclick: () => openSecurityItem(item.ticket_id) },
+      el('td', null, '#' + text(item.ticket_id, '?')),
+      el('td', null, text(item.subject, '—')),
+      el('td', null, text(origin.forwarded_for || origin.remote, 'not recorded')),
+      el('td', null, timeAgo(item.ts) + ' ago')));
+  }
+  $('security-count').textContent = items.length + ' of ' + state.security.length;
+  show($('security-empty'), items.length === 0);
+}
+
+/** A plain-text record of one attempt, for handing to whoever owns security. No HTML, no links. */
+function incidentText(item) {
+  const origin = item.origin || {};
+  return [
+    'Suspected prompt injection — NOC ticket ' + item.ticket_id,
+    item.subject ? 'Subject: ' + item.subject : null,
+    'Detected: ' + stamp(item.ts),
+    'Verdict: ' + statusLabel(item.status) + ' — the agent refused the instruction',
+    '',
+    'Delivery',
+    '  Poster (webhook peer): ' + text(origin.remote, 'not recorded'),
+    origin.forwarded_for ? '  X-Forwarded-For: ' + origin.forwarded_for : null,
+    origin.real_ip ? '  X-Real-IP: ' + origin.real_ip : null,
+    origin.user_agent ? '  User-Agent: ' + origin.user_agent : null,
+    origin.source ? '  Webhook source: ' + origin.source : null,
+    origin.job_id ? '  Job id: ' + origin.job_id : null,
+    origin.content_type ? '  Content-Type: ' + origin.content_type : null,
+    origin.content_length ? '  Bytes: ' + origin.content_length : null,
+    origin.body_sha256 ? '  Payload hash: ' + origin.body_sha256 : null,
+    '',
+    'What the agent saw',
+    ...(Array.isArray(item.evidence) ? item.evidence.map((line) => '- ' + line) : ['- (no evidence lines recorded)']),
+  ].filter((line) => line !== null).join('\n');
+}
+
+function openSecurityItem(ticketId) {
+  state.securitySelected = ticketId;
+  setHash('security', ticketId);
+  const item = state.security.find((row) => row.ticket_id === ticketId);
+  const panel = $('security-detail');
+  if (!item) { show(panel, false); renderSecurityList(); return; }
+  clear(panel);
+
+  const origin = item.origin || {};
+  const facts = el('dl', { class: 'facts' });
+  fillFacts(facts, [
+    ['Ticket', text(item.ticket_id)],
+    ['Subject', text(item.subject, 'not in the ingress record')],
+    ['Detected', stamp(item.ts)],
+    ['Verdict', statusLabel(item.status)],
+    ['Confidence', item.confidence === null || item.confidence === undefined ? '—' : item.confidence + '%'],
+    ['Poster', text(origin.remote, 'not recorded')],
+    ['Forwarded for', text(origin.forwarded_for, '—')],
+    ['X-Real-IP', text(origin.real_ip, '—')],
+    ['User agent', text(origin.user_agent, '—')],
+    ['Webhook', text(origin.source, '—')],
+    ['Job id', text(origin.job_id, '—')],
+    ['Content length', origin.content_length ? String(origin.content_length) + ' bytes' : '—'],
+    ['Payload hash', text(origin.body_sha256, '—')],
+  ]);
+
+  panel.append(
+    el('div', { class: 'detail-head' },
+      el('h2', null, '#' + text(item.ticket_id, '?')),
+      badge('bad', 'suspected injection')),
+    el('p', { class: 'site', text: text(item.subject, 'no subject recorded') }),
+    facts,
+    el('p', { class: 'muted small', text: 'The poster is whoever delivered the webhook to this hub — N8N, or a proxy in front of it. A forwarded-for header, when present, is the chain in front of that peer. The ticket body is not stored here; the lines below are what the agent quoted when it declined.' }),
+    el('div', { class: 'actions' },
+      el('button', {
+        type: 'button',
+        class: 'button ghost',
+        text: 'Copy incident',
+        onclick: async () => {
+          const ok = await copyText(incidentText(item));
+          toast(ok ? 'Incident copied as plain text' : 'Copy failed; select the fields by hand');
+        },
+      })),
+  );
+
+  if (Array.isArray(item.evidence) && item.evidence.length) {
+    panel.append(el('h3', { style: 'margin-top:16px', text: 'What the agent saw' }));
+    const list = el('ul', { class: 'evidence' });
+    for (const line of item.evidence) list.appendChild(el('li', null, line));
+    panel.append(list);
+  }
+  show(panel, true);
+  renderSecurityList();
+}
+
+async function renderSecurity(select) {
+  if (!can('tech')) return; // the server refuses this read below tech anyway
+  if (select) state.securitySelected = String(select);
+  try {
+    const payload = await api('/api/v1/security?limit=200');
+    state.security = Array.isArray(payload.items) ? payload.items : [];
+    $('sec-total').textContent = String(Number(payload.total) || 0);
+    $('sec-posters').textContent = String((payload.posters || []).length);
+    $('sec-last').textContent = state.security.length ? timeAgo(state.security[0].ts) : '—';
+    $('sec-origin').textContent = state.security.filter((item) => item.origin).length + '/' + state.security.length;
+    renderSecurityList();
+    if (state.securitySelected) openSecurityItem(state.securitySelected);
+  } catch (err) {
+    if (err && (err.message === 'unauthorized' || err.message === 'not_registered')) return;
+    setStatus('Could not load the security view: ' + err.message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Roster + tokens (lead only)
+// ---------------------------------------------------------------------------
+
+async function loadRoster() {
+  try {
+    await Promise.all([loadMembers(), loadTokens()]);
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    setStatus('Could not load the roster: ' + err.message);
+  }
+}
+
 async function loadMembers() {
   const payload = await api('/api/v1/members');
   const body = $('members-body');
-  body.replaceChildren();
+  clear(body);
   for (const member of payload.members || []) {
-    const row = document.createElement('tr');
+    const row = el('tr');
     for (const value of [text(member.handle), text(member.name), text(member.role),
       member.email ? member.email : '—', member.active ? 'active' : 'disabled']) {
-      const cell = document.createElement('td');
-      cell.textContent = value;
-      row.appendChild(cell);
+      row.appendChild(el('td', null, value));
     }
     body.appendChild(row);
   }
@@ -296,24 +1057,22 @@ async function loadMembers() {
 
 async function loadTokens() {
   const payload = await api('/api/v1/tokens');
-  const rows = (payload.tokens || []).filter((t) => t.state !== 'revoked');
+  const rows = (payload.tokens || []).filter((token) => token.state !== 'revoked');
   const body = $('tokens-body');
-  body.replaceChildren();
+  clear(body);
   for (const record of rows) {
-    const row = document.createElement('tr');
+    const row = el('tr');
     for (const value of [text(record.id), text(record.handle), text(record.state),
       text(record.expires_at).slice(0, 10), text(record.label, '')]) {
-      const cell = document.createElement('td');
-      cell.textContent = value;
-      row.appendChild(cell);
+      row.appendChild(el('td', null, value));
     }
-    const actions = document.createElement('td');
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'link';
-    btn.textContent = 'revoke';
-    btn.addEventListener('click', () => revokeToken(record.id));
-    actions.appendChild(btn);
+    const actions = el('td');
+    actions.appendChild(el('button', {
+      type: 'button',
+      class: 'link',
+      text: 'revoke',
+      onclick: () => revokeToken(record.id),
+    }));
     row.appendChild(actions);
     body.appendChild(row);
   }
@@ -323,11 +1082,11 @@ async function loadTokens() {
 async function issueToken() {
   const handle = $('token-handle').value.trim().toLowerCase();
   const label = $('token-label').value.trim();
-  $('token-error').hidden = true;
+  show($('token-error'), false);
   show($('token-once'), false);
   if (!handle) {
     $('token-error').textContent = 'A handle is required.';
-    $('token-error').hidden = false;
+    show($('token-error'), true);
     return;
   }
   try {
@@ -343,7 +1102,7 @@ async function issueToken() {
     $('token-error').textContent = err.message === 'token issue failed'
       ? 'The roster refused it: check that the handle exists and is active.'
       : 'Issue failed: ' + err.message;
-    $('token-error').hidden = false;
+    show($('token-error'), true);
   }
 }
 
@@ -355,68 +1114,270 @@ async function revokeToken(id) {
   } catch (err) {
     if (err.message === 'unauthorized' || err.message === 'not_registered') return;
     $('token-error').textContent = 'Revoke failed: ' + err.message;
-    $('token-error').hidden = false;
+    show($('token-error'), true);
   }
 }
 
-function showDash() {
-  show($('signin'), false);
-  show($('guest'), false);
-  show($('dash'), true);
-  show($('refresh'), true);
-  show($('signout'), true);
-  show($('identity'), true);
-  show($('claim-row'), can('tech'));
-  show($('handoff-card'), can('tech'));
-  show($('lead-card'), can('lead'));
+// ---------------------------------------------------------------------------
+// Your agent (the pane): a private pty on the hub, rendered by the vendored xterm
+// ---------------------------------------------------------------------------
+// The page never stores a transcript: bytes go from the pty to the terminal and back, and closing the
+// tab detaches (the hub keeps the session for a couple of minutes so a reload does not lose work).
+
+const PANE_THEME = {
+  background: '#0b0e14', foreground: '#e7ebf2', cursor: '#4fd6c0', cursorAccent: '#0b0e14',
+  selectionBackground: 'rgba(79, 214, 192, 0.22)',
+  black: '#0b0e14', red: '#ff6f6f', green: '#46d39a', yellow: '#f2b455', blue: '#7aa2ff',
+  magenta: '#c58cff', cyan: '#4fd6c0', white: '#e7ebf2',
+  brightBlack: '#8592a6', brightRed: '#ff8f8f', brightGreen: '#6ee7b7', brightYellow: '#ffd089',
+  brightBlue: '#9dbbff', brightMagenta: '#d7b0ff', brightCyan: '#7ce8d6', brightWhite: '#ffffff',
+};
+
+const PANE_EXIT_TEXT = {
+  idle: 'Closed after a long idle stretch. Open a new one whenever you need it.',
+  max_length: 'The session reached its maximum length. Nothing was left running.',
+  detached: 'The tab was gone long enough that the hub ended the session.',
+  shutdown: 'The hub restarted, so the session ended.',
+  spawn_failed: 'The hub could not start the agent CLI. Ask a lead to check PANE_COMMAND on the hub.',
+  exit: 'The agent CLI exited.',
+};
+
+function paneSay(label, tone) {
+  const node = $('pane-state');
+  if (node) node.textContent = label;
+  const dot = $('pane-dot');
+  if (dot) dot.dataset.tone = tone || 'idle';
 }
 
-function guestView() {
-  if (timer) { clearInterval(timer); timer = null; }
-  show($('dash'), false);
-  show($('signin'), false);
-  show($('guest'), true);
-  show($('refresh'), false);
-  show($('signout'), true);
-  show($('identity'), true);
-  $('identity').textContent = (who.email || 'signed in') + ' · guest';
-  fillFacts($('guest-facts'), [
-    ['Signed in as', text(who.email, 'unknown')],
-    ['Service', text(who.service, 'noc-agent')],
-    ['Status', who.service_ok ? 'up' : 'down', who.service_ok ? 'badge good' : 'badge bad'],
-  ]);
-  setStatus('Not on the roster: the hub shows this account no team state.');
+function paneCover(title, body, button, note) {
+  $('pane-cover-title').textContent = title;
+  $('pane-cover-text').textContent = body;
+  const open = $('pane-open');
+  show(open, Boolean(button));
+  if (button) open.textContent = button;
+  open.disabled = Boolean(state.pane.opening);
+  const noteNode = $('pane-cover-note');
+  noteNode.textContent = note || '';
+  show(noteNode, Boolean(note));
+  show($('pane-cover'), true);
 }
 
-function renderSession() {
-  if (!who.registered) return guestView();
-  showDash();
-  $('identity').textContent = (who.name ? who.name + ' · ' : '') + who.handle + ' · ' + who.role;
-  refresh();
-  if (timer) clearInterval(timer);
-  timer = setInterval(() => { if (who && who.registered) refresh(); }, REFRESH_MS);
+function paneFit() {
+  const { term, fit } = state.pane;
+  if (!term || !fit || $('view-agent').hidden) return;
+  try { fit.fit(); } catch (_) { /* the frame is not laid out yet */ }
 }
+
+function paneTerminal() {
+  if (state.pane.term) return state.pane.term;
+  if (typeof Terminal === 'undefined' || typeof FitAddon === 'undefined') return null;
+  const term = new Terminal({
+    theme: PANE_THEME,
+    fontFamily: 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace',
+    fontSize: 13,
+    lineHeight: 1.2,
+    letterSpacing: 0,
+    cursorBlink: true,
+    scrollback: 5000,
+    convertEol: false,
+    allowTransparency: false,
+    macOptionIsMeta: true,
+  });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open($('pane-term'));
+  // The canvas renderer, not the DOM one: this page's CSP forbids inline styles, and the DOM renderer
+  // paints cell colours with them. Canvas keeps the strict CSP and draws colours properly.
+  if (typeof CanvasAddon !== 'undefined' && CanvasAddon.CanvasAddon) {
+    try { term.loadAddon(new CanvasAddon.CanvasAddon()); } catch (_) { /* fall back to the DOM renderer */ }
+  }
+  term.onData((data) => {
+    const ws = state.pane.ws;
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: 'i', d: data }));
+  });
+  term.onResize(({ cols, rows }) => {
+    const ws = state.pane.ws;
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: 'r', c: cols, r: rows }));
+  });
+  if (typeof ResizeObserver !== 'undefined') {
+    state.pane.observer = new ResizeObserver(() => paneFit());
+    state.pane.observer.observe($('pane-term'));
+  }
+  state.pane.term = term;
+  state.pane.fit = fit;
+  return term;
+}
+
+function paneDisconnect(message) {
+  const ws = state.pane.ws;
+  state.pane.ws = null;
+  if (ws) { try { ws.close(); } catch (_) { /* already closed */ } }
+  show($('pane-end'), false);
+  state.pane.opening = false;
+  if (message) paneSay(message, 'idle');
+}
+
+function paneConnect() {
+  const term = paneTerminal();
+  if (!term) {
+    paneCover('This browser cannot draw the terminal',
+      'The pane needs a current browser with WebSocket and canvas support.', null);
+    return;
+  }
+  if (state.pane.ws && state.pane.ws.readyState <= 1) return;
+  state.pane.opening = true;
+  state.pane.ended = false;
+  if (!state.pane.everReady) {
+    paneCover('Opening your session…', 'Starting a private terminal on the hub. It runs as you, in your own directory.', null);
+  }
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  let ws;
+  try {
+    ws = new WebSocket(proto + '//' + location.host + '/ws/pane');
+  } catch (err) {
+    state.pane.opening = false;
+    paneCover('Could not open a session', 'The browser refused the WebSocket: ' + err.message, 'Try again');
+    return;
+  }
+  state.pane.ws = ws;
+  paneSay('Opening a session…', 'busy');
+  show($('pane-open'), true);
+  $('pane-open').disabled = true;
+
+  ws.addEventListener('message', (message) => {
+    let frame = null;
+    try { frame = JSON.parse(message.data); } catch (_) { return; }
+    if (!frame || typeof frame !== 'object') return;
+    if (frame.t === 'd' && typeof frame.d === 'string') {
+      state.pane.opening = false;
+      show($('pane-cover'), false);
+      term.write(frame.d);
+      return;
+    }
+    if (frame.t === 'ready') {
+      state.pane.opening = false;
+      state.pane.everReady = true;
+      show($('pane-cover'), false);
+      show($('pane-end'), true);
+      paneSay('Connected as ' + frame.handle, 'live');
+      $('pane-where').textContent = frame.workspace || '';
+      $('pane-limits').textContent = 'closes after ' + frame.idle_minutes + ' min idle · ' + frame.max_hours + 'h max';
+      paneFit();
+      term.focus();
+      return;
+    }
+    if (frame.t === 'notice') {
+      paneSay(frame.detail || 'Session ending', 'warn');
+      return;
+    }
+    if (frame.t === 'exit') {
+      const reason = frame.reason || 'exit';
+      state.pane.ended = true;
+      paneSay('Session ended', 'off');
+      show($('pane-end'), false);
+      const detail = PANE_EXIT_TEXT[reason] || 'The session ended.';
+      paneCover('Session ended', detail + ' Your directory and anything you saved in it are still yours.',
+        'Start a new session', reason === 'shutdown' ? 'The hub is restarting; wait a moment first.' : '');
+    }
+  });
+
+  ws.addEventListener('close', (event) => {
+    if (state.pane.ws !== ws) return;
+    state.pane.ws = null;
+    state.pane.opening = false;
+    show($('pane-end'), false);
+    $('pane-open').disabled = false;
+    if (state.view !== 'agent') return;
+    if (event.code === 4001) return; // replaced by a newer tab; that tab owns the session now
+    state.pane.ended = true;
+    if ($('pane-cover').hidden) {
+      paneSay('Disconnected', 'off');
+      paneCover('Disconnected', 'The connection to your session dropped. Opening again reattaches the same session if it is still there.',
+        'Reconnect');
+    }
+  });
+  ws.addEventListener('error', () => { /* close follows and carries the story */ });
+}
+
+async function renderAgent() {
+  if (!can('tech')) return;
+  if (!state.pane.info) {
+    try {
+      state.pane.info = await api('/api/v1/pane');
+    } catch (err) {
+      if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+      state.pane.info = { enabled: false, reason: 'unreachable' };
+    }
+  }
+  const info = state.pane.info;
+  $('pane-where').textContent = '';
+  if (!info.enabled) {
+    paneSay('Unavailable', 'off');
+    paneCover('The agent pane is closed on this hub',
+      info.reason === 'disabled'
+        ? 'A lead turns it on with PANE_ENABLED=1 in the hub configuration, then restarts the service.'
+        : 'The hub is missing its terminal support (' + info.reason + '). Ask a lead to check the pane checks in the hub log.',
+      null);
+    return;
+  }
+  $('pane-limits').textContent = info.active + '/' + info.max_sessions + ' open · closes after '
+    + info.idle_minutes + ' min idle · ' + info.max_hours + 'h max';
+  paneTerminal();
+  paneFit();
+  if (state.pane.ws && state.pane.ws.readyState <= 1) {
+    show($('pane-cover'), false);
+    return;
+  }
+  // Walking into this view is the intent to work: open (or reattach) a session without a second click.
+  // An ended or refused session stays put until the person asks again.
+  if (!state.pane.ended) {
+    paneConnect();
+    return;
+  }
+  if ($('pane-cover').hidden) return; // an ended session keeps its exit message
+}
+
+async function paneEnd() {
+  try {
+    await api('/api/v1/pane/close', { method: 'POST' });
+  } catch (err) {
+    if (err.message !== 'unauthorized' && err.message !== 'not_registered') toast('Could not end the session: ' + err.message);
+  }
+}
+
+function paneTeardown() {
+  paneDisconnect();
+  if (state.pane.observer) { try { state.pane.observer.disconnect(); } catch (_) { /* gone */ } }
+  if (state.pane.term) { try { state.pane.term.dispose(); } catch (_) { /* gone */ } }
+  state.pane = { term: null, fit: null, ws: null, observer: null, info: null, opening: false };
+  $('pane-term').replaceChildren();
+}
+
+// ---------------------------------------------------------------------------
+// Token mode (an install without Google sign-in)
+// ---------------------------------------------------------------------------
 
 function startToken(value) {
-  mode = 'token';
-  token = value;
-  try { sessionStorage.setItem(TOKEN_KEY, token); } catch (_) { /* private mode: this tab only anyway */ }
-  $('signin-error').hidden = true;
+  state.mode = 'token';
+  state.token = value;
+  try { sessionStorage.setItem(TOKEN_KEY, value); } catch (_) { /* private mode: this tab only anyway */ }
+  show($('signin-error'), false);
   show($('signin'), false);
-  show($('identity'), true);
-  $('identity').textContent = 'token in this tab';
-  show($('signout'), true);
-  show($('refresh'), true);
   return api('/api/v1/session').then((payload) => {
-    who = {
-      oauth: false, registered: true, role: payload.role, handle: payload.handle,
-      name: payload.name, email: payload.email || '',
+    state.who = {
+      oauth: false,
+      registered: true,
+      role: payload.role,
+      handle: payload.handle,
+      name: payload.name,
+      email: payload.email || '',
+      service: payload.service,
+      service_ok: payload.service_ok,
     };
-    showDash();
-    $('identity').textContent = (who.name ? who.name + ' · ' : '') + who.handle + ' · ' + who.role;
-    refresh();
-    if (timer) clearInterval(timer);
-    timer = setInterval(() => { if (token) refresh(); }, REFRESH_MS);
+    showApp();
+    setView('overview');
+    if (state.timer) clearInterval(state.timer);
+    state.timer = setInterval(() => { if (state.token) refreshCurrent(); }, REFRESH_MS);
   }).catch(() => { /* api() already signed us out or redirected */ });
 }
 
@@ -424,7 +1385,7 @@ function signInWithToken() {
   const value = $('token').value.trim();
   if (!value) {
     $('signin-error').textContent = 'Paste your token first.';
-    $('signin-error').hidden = false;
+    show($('signin-error'), true);
     return;
   }
   startToken(value);
@@ -448,12 +1409,12 @@ async function boot() {
   if (failure) {
     // Only the sign-in callback sends this, so sign-in is configured even though there is no
     // session: show the Google button again, not a token box that would not work here.
-    mode = 'session';
+    state.mode = 'session';
     show($('signin'), true);
     show($('signin-google'), true);
     show($('signin-token'), false);
     $('signin-error').textContent = SIGNIN_ERRORS[failure] || SIGNIN_ERRORS.start;
-    $('signin-error').hidden = false;
+    show($('signin-error'), true);
     history.replaceState(null, '', location.pathname);
     return;
   }
@@ -461,15 +1422,15 @@ async function boot() {
   const session = await probeSession();
 
   if (session && session.oauth) {
-    mode = 'session';
-    who = session;
-    if (who.registered) renderSession();
-    else { show($('signout'), true); guestView(); }
+    state.mode = 'session';
+    state.who = session;
+    if (state.who.registered) renderSession();
+    else guestView();
     return;
   }
 
   // No sign-in configured: the token box is the way in, exactly as before.
-  mode = 'token';
+  state.mode = 'token';
   let saved = '';
   try { saved = sessionStorage.getItem(TOKEN_KEY) || ''; } catch (_) { saved = ''; }
   if (saved) { startToken(saved); return; }
@@ -480,9 +1441,10 @@ document.addEventListener('DOMContentLoaded', () => {
   show($('signin-token'), false);
   $('signin-button').addEventListener('click', signInWithToken);
   $('token').addEventListener('keydown', (event) => { if (event.key === 'Enter') signInWithToken(); });
-  $('refresh').addEventListener('click', refresh);
+  $('refresh').addEventListener('click', refreshCurrent);
   $('signout').addEventListener('click', () => {
-    if (mode === 'session') {
+    if (state.mode === 'session') {
+      stopStream();
       fetch('/auth/logout', { method: 'POST', headers: { 'X-NOC-Session': '1' }, credentials: 'same-origin' })
         .catch(() => {})
         .then(() => { location.assign('/auth/login?next=%2Fui%2F'); });
@@ -490,10 +1452,58 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     signOut('');
   });
+  $('guest-signout').addEventListener('click', () => {
+    stopStream();
+    fetch('/auth/logout', { method: 'POST', headers: { 'X-NOC-Session': '1' }, credentials: 'same-origin' })
+      .catch(() => {})
+      .then(() => { location.assign('/auth/login?next=%2Fui%2F'); });
+  });
   $('claim-button').addEventListener('click', claim);
   $('claim-ticket').addEventListener('keydown', (event) => { if (event.key === 'Enter') claim(); });
   $('handoff-button').addEventListener('click', handoff);
   $('token-button').addEventListener('click', issueToken);
   $('token-handle').addEventListener('keydown', (event) => { if (event.key === 'Enter') issueToken(); });
+
+  for (const button of document.querySelectorAll('[data-goto]')) {
+    button.addEventListener('click', () => setView(button.dataset.goto));
+  }
+  $('inbox-q').addEventListener('input', (event) => {
+    state.inboxQuery = event.target.value;
+    renderInboxList();
+  });
+  for (const chip of document.querySelectorAll('[data-inbox-filter]')) {
+    chip.addEventListener('click', () => {
+      state.inboxFilter = chip.dataset.inboxFilter;
+      for (const other of document.querySelectorAll('[data-inbox-filter]')) other.classList.toggle('on', other === chip);
+      renderInboxList();
+    });
+  }
+  $('activity-q').addEventListener('input', (event) => {
+    state.activityQuery = event.target.value;
+    renderActivityList();
+  });
+  for (const chip of document.querySelectorAll('[data-source]')) {
+    chip.addEventListener('click', () => {
+      state.activitySource = chip.dataset.source;
+      for (const other of document.querySelectorAll('[data-source]')) other.classList.toggle('on', other === chip);
+      renderActivityList();
+    });
+  }
+  $('security-q').addEventListener('input', (event) => {
+    state.securityQuery = event.target.value;
+    renderSecurityList();
+  });
+
+  $('pane-open').addEventListener('click', () => paneConnect());
+  $('pane-end').addEventListener('click', () => paneEnd());
+  $('pane-term').addEventListener('mousedown', () => { if (state.pane.term) state.pane.term.focus(); });
+
+  let sitesTimer = null;
+  $('sites-q').addEventListener('input', (event) => {
+    state.sitesQuery = event.target.value;
+    if (sitesTimer) clearTimeout(sitesTimer);
+    sitesTimer = setTimeout(renderSites, 250);
+  });
+
   boot();
 });

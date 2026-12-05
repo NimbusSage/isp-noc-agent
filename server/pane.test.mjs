@@ -1,0 +1,255 @@
+'use strict';
+// The agent pane's gate and plumbing, without spawning a real CLI: a fake pty stands in for the
+// terminal so these tests exercise exactly what the server does — env scrubbing, the WebSocket
+// credential/origin/role checks, reattach, capacity and the exit path.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const require = createRequire(import.meta.url);
+const { WebSocket } = require('ws');
+const { createPane, paneEnv, makeRing, clampInt, PANE_PATH } = require('./pane.js');
+
+const PUBLIC_URL = 'https://hub.example';
+const COOKIE = '__Host-noc_session=stub';
+
+function fakePty() {
+  const state = { data: null, exit: null, writes: [], resizes: [], killed: 0 };
+  return {
+    state,
+    onData(cb) { state.data = cb; },
+    onExit(cb) { state.exit = cb; },
+    write(d) { state.writes.push(d); },
+    resize(c, r) { state.resizes.push([c, r]); },
+    kill() { state.killed += 1; },
+  };
+}
+
+async function harness(opts = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pane-test-'));
+  const ptys = [];
+  const roles = opts.roles || { alice: 'tech', bob: 'tech', vera: 'viewer' };
+  const pane = createPane({
+    cfg: {
+      enabled: opts.enabled !== false,
+      command: 'fake-agent',
+      args: [],
+      cols: 100,
+      rows: 30,
+      maxSessions: opts.maxSessions || 2,
+      idleMs: 60000,
+      maxMs: 3600000,
+      detachGraceMs: 50,
+      envExtra: opts.envExtra || [],
+      dir: path.join(dir, 'pane'),
+      publicUrl: PUBLIC_URL,
+    },
+    log: () => {},
+    authorize: async (req) => {
+      const raw = String(req.headers.cookie || '');
+      if (!raw.includes(COOKIE)) return null;
+      const handle = opts.handle || raw.split('handle=')[1];
+      if (!handle) return null;
+      return { handle, role: roles[handle] || 'guest', email: `${handle}@example.com` };
+    },
+    auditFile: path.join(dir, 'pane_audit.jsonl'),
+    spawnPty: () => {
+      const p = fakePty();
+      ptys.push(p);
+      return p;
+    },
+  });
+  pane.load();
+  const server = http.createServer((req, res) => { res.writeHead(404); res.end(); });
+  server.on('upgrade', (req, socket, head) => { pane.handleUpgrade(req, socket, head); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const sockets = new Set();
+  server.on('connection', (socket) => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
+  const close = async () => {
+    pane.closeAll('test_over');
+    pane.killAllSync();
+    if (server.closeAllConnections) server.closeAllConnections();
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  };
+  return { pane, server, port, ptys, dir, close };
+}
+
+function connect(port, { origin = PUBLIC_URL, cookie = COOKIE, handle = 'alice' } = {}) {
+  const headers = {};
+  if (cookie) headers.cookie = cookie;
+  if (handle) headers.cookie = `${headers.cookie || ''}${headers.cookie ? '; ' : ''}handle=${handle}`;
+  // `origin: null` means the client sends no Origin header at all.
+  return new WebSocket(`ws://127.0.0.1:${port}${PANE_PATH}`, { ...(origin ? { origin } : {}), headers });
+}
+
+function rejected(ws) {
+  return new Promise((resolve, reject) => {
+    ws.on('unexpected-response', (_req, res) => resolve(res.statusCode));
+    ws.on('open', () => reject(new Error('connection was accepted, expected a refusal')));
+    ws.on('error', () => {});
+  });
+}
+
+function frames(ws) {
+  const list = [];
+  const waiters = [];
+  ws.on('message', (raw) => {
+    const frame = JSON.parse(String(raw));
+    list.push(frame);
+    for (const w of waiters.splice(0)) w();
+  });
+  return {
+    list,
+    async until(predicate, label) {
+      const deadline = Date.now() + 2000;
+      for (;;) {
+        const hit = list.find(predicate);
+        if (hit) return hit;
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+        await new Promise((resolve) => { waiters.push(resolve); setTimeout(resolve, 25); });
+      }
+    },
+  };
+}
+
+test('the pane environment cannot carry write flags, secrets or a redefined identity', () => {
+  const env = paneEnv({
+    PATH: '/usr/bin', LANG: 'C.UTF-8', TERM: 'screen', HOME: '/root',
+    NOC_WRITE_ALLOWED_HOSTS: '10.0.0.1', NOC_WRITE_POE: '1', NOC_MCP_PASSPHRASE: 'x',
+    NOC_TICKET_WEBHOOK_AUTH_TOKEN: 'x', HUB_SESSION_SECRET: 'x', SONAR_TOKEN: 'x', WAVE_PASSWORD: 'x',
+    NOC_PANE_STATE: 'kept-though-not-listed',
+  }, { home: '/srv/pane/alice/home', tmp: '/srv/pane/alice/tmp', user: 'alice', sessionId: 'ses_pane_x', extra: ['NOC_WRITE_ALLOWED_HOSTS', 'SONAR_BASE_URL'] });
+
+  assert.equal(env.PATH, `${path.dirname(process.execPath)}:/usr/bin`, 'the hub\'s node comes first, then the inherited PATH');
+  assert.equal(env.LANG, 'C.UTF-8');
+  assert.equal(env.TERM, 'xterm-256color', 'the pane sets its own TERM');
+  assert.equal(env.HOME, '/srv/pane/alice/home', 'the pane gets a private home');
+  assert.equal(env.USER, 'alice');
+  assert.equal(env.NOC_PANE, '1');
+  assert.equal(env.NOC_OPERATOR, 'alice');
+  for (const name of ['NOC_WRITE_ALLOWED_HOSTS', 'NOC_WRITE_POE', 'NOC_MCP_PASSPHRASE',
+    'NOC_TICKET_WEBHOOK_AUTH_TOKEN', 'HUB_SESSION_SECRET', 'SONAR_TOKEN', 'WAVE_PASSWORD', 'NOC_PANE_STATE']) {
+    assert.equal(env[name], undefined, `${name} must never reach a pane, even when PANE_ENV names it`);
+  }
+});
+
+test('the output ring keeps the newest screen and drops the oldest', () => {
+  const ring = makeRing(10);
+  ring.push('abcd');
+  ring.push('efgh');
+  ring.push('ijkl');
+  assert.equal(ring.text(), 'efghijkl');
+  assert.equal(ring.bytes, 8);
+  ring.push('0123456789ABCDEF');
+  assert.equal(ring.text(), '6789ABCDEF', 'a chunk bigger than the ring keeps only its tail');
+  assert.equal(ring.bytes, 10);
+});
+
+test('terminal geometry is clamped to something a pty can use', () => {
+  assert.equal(clampInt(0, 20, 400, 80), 20);
+  assert.equal(clampInt('900', 20, 400, 80), 400);
+  assert.equal(clampInt('abc', 20, 400, 80), 80);
+});
+
+test('the pane is closed when it is not enabled', async () => {
+  const h = await harness({ enabled: false });
+  const ws = connect(h.port);
+  assert.equal(await rejected(ws), 503);
+  await h.close();
+});
+
+test('a browser without a session, a viewer and a foreign origin are all refused', async () => {
+  const h = await harness();
+  assert.equal(await rejected(connect(h.port, { cookie: null })), 401, 'no session cookie');
+  assert.equal(await rejected(connect(h.port, { handle: 'vera' })), 403, 'viewer role');
+  assert.equal(await rejected(connect(h.port, { origin: 'https://evil.example' })), 403, 'origin');
+  assert.equal(await rejected(connect(h.port, { origin: null })), 403, 'a browser always sends an origin');
+  assert.equal(h.ptys.length, 0, 'no pty is spawned for a refused connection');
+  await h.close();
+});
+
+test('a tech gets a private workspace, input and resize reach the pty, output reaches the tab', async () => {
+  const h = await harness();
+  const ws = connect(h.port);
+  const seen = frames(ws);
+  const ready = await seen.until((f) => f.t === 'ready', 'ready');
+  assert.equal(ready.handle, 'alice');
+  assert.equal(ready.role, 'tech');
+  assert.equal(ready.cols, 100);
+  assert.equal(h.ptys.length, 1);
+  assert.match(ready.workspace, /pane\/alice$/, 'the pty runs in the tech\'s own directory');
+  // The workspace and home exist and are private.
+  assert.equal(fs.statSync(ready.workspace).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(path.join(ready.workspace, 'home')).mode & 0o777, 0o700);
+
+  ws.send(JSON.stringify({ t: 'i', d: 'hello\r' }));
+  ws.send(JSON.stringify({ t: 'r', c: 132, r: 40 }));
+  ws.send(JSON.stringify({ t: 'i', d: 'x'.repeat(9000) }), () => {});
+  await seen.until(() => h.ptys[0].state.writes.length > 0, 'pty input');
+  assert.deepEqual(h.ptys[0].state.writes, ['hello\r'], 'an oversized frame is dropped, not truncated into the pty');
+  assert.deepEqual(h.ptys[0].state.resizes, [[132, 40]]);
+
+  h.ptys[0].state.data('prompt> ');
+  const out = await seen.until((f) => f.t === 'd', 'terminal output');
+  assert.equal(out.d, 'prompt> ');
+  await h.close();
+});
+
+test('a reload reattaches the same session and replays the screen', async () => {
+  const h = await harness();
+  const first = connect(h.port);
+  const a = frames(first);
+  await a.until((f) => f.t === 'ready', 'ready');
+  h.ptys[0].state.data('still here');
+  await a.until((f) => f.t === 'd', 'output');
+
+  const second = connect(h.port);
+  const b = frames(second);
+  await b.until((f) => f.t === 'ready', 'ready on the new socket');
+  assert.equal(h.ptys.length, 1, 'the pty is kept, not restarted');
+  const replay = await b.until((f) => f.t === 'd', 'replayed screen');
+  assert.equal(replay.d, 'still here');
+  await h.close();
+});
+
+test('capacity is a hard limit across people, not per person', async () => {
+  const h = await harness({ maxSessions: 1 });
+  const first = connect(h.port, { handle: 'alice' });
+  await frames(first).until((f) => f.t === 'ready', 'ready');
+  assert.equal(await rejected(connect(h.port, { handle: 'bob' })), 503);
+  await h.close();
+});
+
+test('ending a session closes the pty and the socket says why', async () => {
+  const h = await harness();
+  const ws = connect(h.port);
+  const seen = frames(ws);
+  await seen.until((f) => f.t === 'ready', 'ready');
+  assert.equal(h.pane.closeHandle('alice', 'closed'), true);
+  const exit = await seen.until((f) => f.t === 'exit', 'exit frame');
+  assert.equal(exit.reason, 'closed');
+  assert.equal(h.ptys[0].state.killed >= 1, true);
+  const audit = fs.readFileSync(path.join(h.dir, 'pane_audit.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(audit.map((a) => a.event), ['open', 'close']);
+  assert.equal(audit[1].reason, 'closed');
+  await h.close();
+});
+
+test('an exited pty ends the session instead of leaving a dead pane', async () => {
+  const h = await harness();
+  const ws = connect(h.port);
+  const seen = frames(ws);
+  await seen.until((f) => f.t === 'ready', 'ready');
+  h.ptys[0].state.exit({ exitCode: 0 });
+  const exit = await seen.until((f) => f.t === 'exit', 'exit frame');
+  assert.equal(exit.reason, 'exit');
+  assert.equal(h.pane.status().sessions.length, 0);
+  await h.close();
+});

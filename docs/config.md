@@ -17,6 +17,17 @@ All secrets live in `.env` at the repo root. This file is gitignored and never c
 | `TICKET_WEBHOOK_AUTH_TOKEN` | Yes | — | Bearer or Basic auth token for the webhook server; the Basic username is ignored, only the password field is compared |
 | `WEBHOOK_PORT` | No | `65333` | Port for the webhook server |
 | `WEBHOOK_BIND` | No | `127.0.0.1` | Bind address for the webhook server; a cleartext token warning is logged when the address is not loopback and `WEBHOOK_TLS_PROXY=1` is not set |
+| `PANE_ENABLED` | No | off | `1` adds **Agent** to the dashboard: a private terminal on the hub per tech and lead, running `PANE_COMMAND` in a directory of their own. Needs the `HUB_OAUTH_*` sign-in (a WebSocket cannot carry a pasted token) and `npm ci` in `server/` once (adds `node-pty` and `ws`; `node-pty` compiles, so the host needs a toolchain). The pane environment is an allowlist that can never carry `NOC_WRITE_*`, `PANE_ENV`-granted secrets or the credential passphrase, so no device write can be planned from a pane; every open, refusal and close lands in `<NOC_LOG_DIR>/pane_audit.jsonl`, never the terminal contents |
+| `PANE_COMMAND` | No | `freebuff` | The CLI one pane runs: one name or path, no spaces. Point it at a wrapper (for example `systemd-run --uid=<pane user>`) if the install wants OS-level separation |
+| `PANE_ARGS` | No | — | Extra arguments for `PANE_COMMAND`, split as a shell would but without running one; an unquoted shell operator is refused |
+| `PANE_COLS` | No | `120` | Initial terminal width (40-400); the browser refits it to the frame and resizes the pty |
+| `PANE_ROWS` | No | `34` | Initial terminal height (10-200) |
+| `PANE_MAX_SESSIONS` | No | `2` | Panes the hub runs at once across everyone (1-20). One per person; a second tab takes the first over instead of starting another |
+| `PANE_IDLE_MINUTES` | No | `20` | Close a pane that has had no input this long (1-1440). Output alone does not keep it alive |
+| `PANE_MAX_HOURS` | No | `3` | Hard cap on one pane session (1-24), whatever the person is doing |
+| `PANE_DETACH_GRACE_SECONDS` | No | `120` | How long a closed tab may stay away before its session ends; a reload inside this window reattaches the same pty and replays the screen |
+| `PANE_ENV` | No | — | Extra variable names from the hub's environment to pass into a pane, comma separated. A name that looks like a secret, a write flag or a hub credential is refused even when listed |
+| `PANE_DIR` | No | `<state dir>/pane` | Per-person pane directory (workspace, private `HOME`, `TMPDIR`), created 0700 on first use |
 | `OPENCODE_PATH` | No | `~/.opencode/bin/opencode` | Path to the OpenCode CLI binary |
 | `AGENT_WORKSPACE` (or legacy `OPENCODE_WORKSPACE`) | No | install root | Workspace path passed to the agent harness via spawn `cwd` |
 | `AGENT_PERMISSION_PROFILE` | No | `deploy/opencode-batch.json` | Permission profile for unattended OpenCode runs, handed to the agent through OpenCode's own config-file variable so the owner's environment cannot loosen it. It allows edits only under `/tmp` and `logs/`, refuses reads of `.env`, the credential store and backups, and refuses git, package and service commands that change the checkout. Applied only when the OpenCode binary reports major version 2 (otherwise `--check-config` warns and nothing is applied); `off` disables it; a path uses your own file |
