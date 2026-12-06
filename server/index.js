@@ -517,6 +517,16 @@ function collectChecks(env, opts = {}) {
   // One tab per agent. `PANE_AGENTS=freebuff,opencode` offers both command names; `name=command`
   // pins an absolute path or a different binary. With no list the install keeps its single
   // PANE_COMMAND, so an existing hub gains tabs only by asking for them.
+  // A pane's CLI must not attach to a server the hub already runs for its own work: OpenCode keeps
+  // one on a fixed loopback port, and a second client on that port dies before the first prompt
+  // ("port 49374 is already in use"). A pane gets its own private server instead. An operator can
+  // still add flags through PANE_ARGS; these defaults come first so the flag cannot be dropped by
+  // accident.
+  const paneAgentDefaultArgs = { opencode: ['--standalone'] };
+  const agentDefaultArgs = (id, command) => {
+    const base = path.basename(String(command || '')).toLowerCase();
+    return [...(paneAgentDefaultArgs[id] || paneAgentDefaultArgs[base] || [])];
+  };
   const agentsRaw = envStr(env, 'PANE_AGENTS');
   if (agentsRaw) {
     const seen = new Set();
@@ -533,12 +543,13 @@ function collectChecks(env, opts = {}) {
       if (seen.has(id)) { add('FAIL', 'PANE_AGENTS', `${id} is listed twice`); continue; }
       if (!command || /\s/.test(command)) { add('FAIL', 'PANE_AGENTS', `${id} needs name=command with no spaces`); continue; }
       seen.add(id);
-      cfg.paneAgents.push({ id, label: id, command, args: [] });
+      cfg.paneAgents.push({ id, label: id, command, args: agentDefaultArgs(id, command) });
     }
   }
   if (!cfg.paneAgents.length) {
     const base = path.basename(cfg.paneCommand || 'agent');
-    cfg.paneAgents.push({ id: base === 'freebuff' ? 'freebuff' : 'agent', label: base, command: cfg.paneCommand, args: [] });
+    const id = base === 'freebuff' ? 'freebuff' : 'agent';
+    cfg.paneAgents.push({ id, label: base, command: cfg.paneCommand, args: agentDefaultArgs(id, cfg.paneCommand) });
   }
   cfg.paneDefaultAgent = cfg.paneAgents[0].id;
   cfg.paneCols = intVar('PANE_COLS', 120, 40, 400, true);
@@ -551,6 +562,13 @@ function collectChecks(env, opts = {}) {
   cfg.paneDir = envStr(env, 'PANE_DIR')
     ? path.resolve(REPO_ROOT, envStr(env, 'PANE_DIR'))
     : path.join(cfg.stateDir, 'pane');
+  // The shared account pane: the team's own agent CLI is signed in once in this directory, and a tech
+  // who does not want to spend their own quota opens a session against it. Opt-in, and it runs in the
+  // same sandbox as every other pane (read-only checkout, masked secrets, unprivileged user), so it can
+  // read the organization's work but cannot change the hub, reach a credential or write a device.
+  cfg.paneSharedHome = envStr(env, 'PANE_SHARED_HOME')
+    ? path.resolve(REPO_ROOT, envStr(env, 'PANE_SHARED_HOME'))
+    : '';
   cfg.paneAuditFile = path.join(cfg.logDir, 'pane_audit.jsonl');
   // The arcade's scoreboard: one best score per person per game, nothing operational in it.
   cfg.arcadeFile = envStr(env, 'ARCADE_FILE')
@@ -628,7 +646,7 @@ function collectChecks(env, opts = {}) {
     }
     // The first agent inherits PANE_ARGS; every agent is checked the same way, and under the sandbox
     // the server says which extra read-only directory it will bind for a binary outside the node tree.
-    cfg.paneAgents[0].args = cfg.paneArgs;
+    cfg.paneAgents[0].args = [...agentDefaultArgs(cfg.paneAgents[0].id, cfg.paneAgents[0].command), ...cfg.paneArgs];
     for (const agent of cfg.paneAgents) {
       if (/\s/.test(agent.command)) {
         add('FAIL', 'PANE_AGENTS', `${agent.id}: the command must be one name or path with no spaces`);
@@ -638,12 +656,39 @@ function collectChecks(env, opts = {}) {
         add('WARN', 'PANE_AGENTS', `${agent.id}: not found at that path; its tab will fail to start`);
         continue;
       }
+      if (agent.args.length) add('PASS', 'PANE_AGENTS', `${agent.id}: starts with ${agent.args.join(' ')}`);
       if (cfg.paneSandbox) {
         const inside = sandboxAgentCommand(agent.command, {
           id: agent.id, nodePrefix: path.dirname(path.dirname(process.execPath)),
           mount: cfg.paneSandboxMount, repo: cfg.paneRepoDir,
         });
         if (inside.bind) add('PASS', 'PANE_AGENTS', `${agent.id}: binds ${path.dirname(inside.bind.host)} read-only for this agent's binary`);
+      }
+    }
+    if (cfg.paneSharedHome) {
+      const base = cfg.paneAgents[0];
+      if (cfg.paneAgents.some((agent) => agent.id === 'shared')) {
+        add('FAIL', 'PANE_SHARED_HOME', 'PANE_AGENTS already has an agent named shared');
+      } else {
+        cfg.paneAgents.push({
+          id: 'shared', label: 'NOC agent (shared)', command: base.command,
+          args: [...base.args], home: cfg.paneSharedHome, shared: true,
+        });
+        if (!cfg.paneSandbox) {
+          add('WARN', 'PANE_SHARED_HOME', 'set without PANE_SANDBOX: the shared account would run outside the read-only sandbox');
+        } else {
+          const inside = path.relative(cfg.paneSandboxRoot, cfg.paneSharedHome);
+          if (!inside || inside.startsWith('..') || path.isAbsolute(inside)) {
+            add('FAIL', 'PANE_SHARED_HOME', `must be inside ${cfg.paneSandboxRoot}, which the sandbox can bind as a home`);
+          } else {
+            try {
+              fs.mkdirSync(cfg.paneSharedHome, { recursive: true, mode: 0o700 });
+              add('PASS', 'PANE_SHARED_HOME', `shared ${base.id} account in ${path.basename(cfg.paneSharedHome)}: read-only checkout, no secrets`);
+            } catch (err) {
+              add('FAIL', 'PANE_SHARED_HOME', `cannot create it (${err.code || 'error'})`);
+            }
+          }
+        }
       }
     }
     let ptyOk = true;
@@ -3066,6 +3111,36 @@ function createApp() {
   // the shared webhook/governance token is deliberately not accepted here. Reads are open to
   // every role, everything that changes team state needs `tech`, and an address that is not on
   // the roster reaches nothing but /session.
+  // A pane's own CLI asks here, with the token the session was started with, for the organizational
+  // context it may use: the checkout it already reads, the site pack on disk, and the connections the
+  // hub has registered (names and locations only — the table prints whether a credential is set, never
+  // its value). It is registered before the browser/agent auth on purpose: a scope token is not a person.
+  // Reads only, and the token dies with the session.
+  app.get('/api/v1/pane/context', (req, res) => {
+    const token = String(req.headers['x-noc-pane-token'] || '');
+    const session = pane && pane.findByToken ? pane.findByToken(token) : null;
+    if (!session) return res.status(401).json({ error: 'this endpoint is for a live pane session' });
+    const repo = CFG.paneRepoDir || REPO_ROOT;
+    const pack = path.join(repo, 'site-pack');
+    let files = 0;
+    try { files = fs.readdirSync(pack).length; } catch (_) { /* not localised on this install */ }
+    const connections = { table: [], error: null };
+    try {
+      connections.table = execFileSync('python3', [path.join(repo, 'scripts', 'resources.py'), 'list'], {
+        cwd: repo, timeout: 8000, encoding: 'utf8', maxBuffer: 1024 * 1024,
+      }).trim().split('\n');
+    } catch (err) {
+      connections.error = String(err && err.code || 'failed');
+    }
+    return res.json({
+      ok: true, handle: session.handle, role: session.role, agent: session.agent,
+      shared: Boolean(session.shared), as_of: new Date().toISOString(),
+      repo, site_pack: { dir: pack, present: files > 0, entries: files },
+      connections: connections.table, connections_error: connections.error,
+      note: 'Read-only context. Credentials stay on the hub: a pane never holds one, so no request here returns a value.',
+    });
+  });
+
   const teamAuth = makeTeamAuth();
   const teamLimiter = makeRateLimiter({ name: 'team', getLimit: () => CFG.teamRateLimit, getWindowMs: () => CFG.rateWindowMs });
   app.use('/api/v1', teamLimiter, teamAuth);
@@ -3112,7 +3187,7 @@ function createApp() {
       enabled: status.enabled,
       reason: status.reason,
       command: path.basename(CFG.paneCommand),
-      agents: (CFG.paneAgents || []).map((agent) => ({ id: agent.id, label: agent.label })),
+      agents: (CFG.paneAgents || []).map((agent) => ({ id: agent.id, label: agent.label, shared: Boolean(agent.shared) })),
       default_agent: CFG.paneDefaultAgent,
       active: status.sessions.length,
       max_sessions: status.max_sessions,
@@ -4139,6 +4214,10 @@ function startServer() {
       envExtra: CFG.paneEnvExtra,
       dir: CFG.paneDir,
       publicUrl: CFG.oauth.publicUrl,
+      // Where a pane's CLI reaches this hub for its read-only context. Loopback with the port the hub
+      // actually bound when no public URL is configured.
+      hubUrl: () => CFG.oauth.publicUrl
+        || ('http://127.0.0.1:' + ((httpServer && httpServer.address() && httpServer.address().port) || CFG.port)),
       sandbox: CFG.paneSandbox && CFG.paneSandboxScript
         ? {
           script: CFG.paneSandboxScript,

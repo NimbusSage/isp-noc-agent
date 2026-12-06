@@ -751,6 +751,11 @@ input:focus {
 .pane-tab[data-tone="live"] .tab-dot { background: var(--ok); }
 .pane-tab[data-tone="busy"] .tab-dot { background: var(--warn); }
 .pane-tab[data-tone="off"] .tab-dot { background: var(--bad); }
+.pane-tab .tab-badge {
+  font-size: 10.5px; letter-spacing: 0.04em; text-transform: uppercase;
+  padding: 1px 6px; border-radius: 999px;
+  color: var(--ok); border: 1px solid rgba(70, 211, 154, 0.35); background: rgba(70, 211, 154, 0.10);
+}
 .pane-tab .tab-close { color: var(--muted); font-size: 12px; margin-left: 2px; }
 .pane-tab .tab-close:hover { color: var(--bad); }
 
@@ -776,9 +781,12 @@ input:focus {
 .pane-menu button:hover { background: rgba(255,255,255,0.06); }
 .pane-menu .menu-note { padding: 5px 10px 2px; color: var(--muted); font-size: 11.5px; }
 
+/* Above the terminal: xterm's helper layer (its IME textarea) carries z-index 5 and spans the pane,
+   so an auto-z-index cover would paint under it and its buttons could never be clicked. */
 .pane-cover {
   position: absolute;
   inset: 0;
+  z-index: 20;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -790,6 +798,11 @@ input:focus {
     rgba(11, 14, 20, 0.97);
 }
 .pane-cover h2 { font-size: 18px; }
+.pane-cover[data-state="ended"] h2 { color: var(--warn); }
+.pane-cover[data-state="opening"] h2 { color: var(--muted); }
+.pane-cover[data-state="ended"] { background:
+  radial-gradient(120% 100% at 0% 0%, rgba(242, 180, 85, 0.10), transparent 62%),
+  rgba(11, 14, 20, 0.97); }
 .pane-cover p { max-width: 64ch; }
 .pane-compose { display: flex; gap: 8px; margin-top: 10px; }
 .pane-compose input { flex: 1; }

@@ -1957,14 +1957,15 @@ test('a suspected injection is traceable to the request that delivered it', asyn
 // ---------------------------------------------------------------------------
 
 /** A WebSocket upgrade on this hub, with the headers a browser would send. */
-function paneSocket(s, { origin = 'https://hub.test', cookie } = {}) {
+function paneSocket(s, { origin = 'https://hub.test', cookie, agent } = {}) {
+  const route = '/ws/pane' + (agent ? '?agent=' + encodeURIComponent(agent) : '');
   const headers = { connection: 'Upgrade', upgrade: 'websocket' };
   if (origin) headers.origin = origin;
   if (cookie) headers.cookie = cookie;
   headers['sec-websocket-key'] = crypto.randomBytes(16).toString('base64');
   headers['sec-websocket-version'] = '13';
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port: s.port, path: '/ws/pane', headers });
+    const req = http.request({ host: '127.0.0.1', port: s.port, path: route, headers });
     req.on('upgrade', (res, socket) => resolve({ socket, res }));
     req.on('response', (res) => {
       let body = '';
@@ -1994,6 +1995,88 @@ test('the pane is off unless the hub enables it, and a viewer never sees it', as
   // With the pane off, an upgrade is refused before anything is authenticated.
   const off = await paneSocket(s, { cookie: 'whatever=1' });
   assert.equal(off.status, 503);
+});
+
+test('the shared NOC account is one more tab, marked shared, and adds no new gate', async (t) => {
+  // PANE_SHARED_HOME is the one directory the team account is signed in to; the tab appears next to the
+  // personal ones and carries the same tech-role gate, so a viewer still never reaches a terminal.
+  const sharedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pane-shared-home-'));
+  try {
+    const { s, signIn } = await signInCase(t, {
+      PANE_ENABLED: '1', PANE_COMMAND: '/bin/cat', PANE_SHARED_HOME: sharedHome,
+    });
+    const tom = await signIn('tom');
+    const info = await (await fetch(`${s.base}/api/v1/pane`, { headers: { cookie: tom.session } })).json();
+    const entry = info.agents.find((agent) => agent.id === 'shared');
+    assert.ok(entry, 'the shared tab is offered: ' + JSON.stringify(info.agents));
+    assert.equal(entry.shared, true);
+    assert.equal(entry.label, 'NOC agent (shared)');
+    assert.equal(info.default_agent, 'agent', 'the personal tab stays the default');
+    const vic = await signIn('vic');
+    assert.equal((await fetch(`${s.base}/api/v1/pane`, { headers: { cookie: vic.session } })).status, 403);
+  } finally {
+    fs.rmSync(sharedHome, { recursive: true, force: true });
+  }
+});
+
+test('an OpenCode pane starts its own private server rather than sharing the hub one', async (t) => {
+  // The hub runs its own OpenCode for its agent work; that one holds a fixed loopback port. A pane
+  // that starts without --standalone dies there before the first prompt, so the default args carry it.
+  const { s, signIn } = await signInCase(t, {
+    PANE_ENABLED: '1', PANE_MAX_SESSIONS: '2',
+    PANE_AGENTS: 'freebuff=/bin/cat,opencode=/bin/echo',
+  });
+  const tom = await signIn('tom');
+  const live = await paneSocket(s, { cookie: tom.session, agent: 'opencode' });
+  assert.ok(live.socket, 'the upgrade was accepted');
+  let received = '';
+  live.socket.setEncoding('utf8');
+  live.socket.on('data', (chunk) => { received += chunk; });
+  const end = Date.now() + 8000;
+  while (!received.includes('--standalone')) {
+    if (Date.now() > end) throw new Error('the pane did not start with --standalone: ' + JSON.stringify(received.slice(-200)));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  live.socket.destroy();
+});
+
+test('a pane asks the hub for its read-only context with its own session token', async (t) => {
+  // The token is minted per session and handed to the child, never to the browser. Here the pane's command
+  // prints it so the test can use it exactly as scripts/hub_context.py would.
+  // A tiny pane command that prints its token and then stays alive, so the session is still there when
+  // the request arrives (a shell one-liner would exit first, and a token dies with its session).
+  const echoer = path.join(os.tmpdir(), `pane-token-${process.pid}.sh`);
+  fs.writeFileSync(echoer, '#!/bin/sh\necho pane-token=$NOC_HUB_TOKEN\nsleep 30\n', { mode: 0o755 });
+  const { s, signIn } = await signInCase(t, {
+    PANE_ENABLED: '1', PANE_MAX_SESSIONS: '2', PANE_COMMAND: '/bin/sh', PANE_ARGS: echoer,
+  });
+  const tom = await signIn('tom');
+  // Without a token the endpoint is closed to everything else, including a signed-in browser.
+  assert.equal((await fetch(`${s.base}/api/v1/pane/context`)).status, 401);
+  assert.equal((await fetch(`${s.base}/api/v1/pane/context`, { headers: { cookie: tom.session } })).status, 401);
+
+  const live = await paneSocket(s, { cookie: tom.session });
+  assert.ok(live.socket, 'the upgrade was accepted');
+  let received = '';
+  live.socket.setEncoding('utf8');
+  live.socket.on('data', (chunk) => { received += chunk; });
+  const deadline = Date.now() + 8000;
+  while (!/pane-token=[A-Za-z0-9_-]{20,}/.test(received)) {
+    if (Date.now() > deadline) throw new Error('no token in the pane output: ' + JSON.stringify(received.slice(-200)));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  const token = received.match(/pane-token=([A-Za-z0-9_-]{20,})/)[1];
+  const answer = await fetch(`${s.base}/api/v1/pane/context`, { headers: { 'x-noc-pane-token': token } });
+  assert.equal(answer.status, 200);
+  const context = await answer.json();
+  assert.equal(context.handle, 'tom');
+  assert.equal(context.role, 'tech');
+  assert.equal(context.agent, 'agent');
+  assert.equal(context.shared, false);
+  assert.ok(context.site_pack && typeof context.site_pack.present === 'boolean');
+  assert.ok(Array.isArray(context.connections), 'the registry is a table of names, never values');
+  live.socket.destroy();
+  fs.rmSync(echoer, { force: true });
 });
 
 test('the pane opens a real terminal for a tech and refuses a viewer, a stranger and another origin', async (t) => {

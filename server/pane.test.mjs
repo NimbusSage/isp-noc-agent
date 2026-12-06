@@ -290,6 +290,34 @@ test('each agent gets its own pty, and one agent ending does not touch the other
   await h.close();
 });
 
+test('a shared agent runs every session in one home and is audited as shared', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pane-shared-'));
+  const sharedHome = path.join(root, 'team');
+  const agents = [
+    { id: 'freebuff', label: 'freebuff', command: 'fake-freebuff', args: [] },
+    { id: 'shared', label: 'NOC agent (shared)', command: 'fake-freebuff', args: ['--standalone'],
+      home: sharedHome, shared: true },
+  ];
+  const h = await harness({ agents, maxSessions: 4 });
+  try {
+    const ws = connect(h.port, { agent: 'shared' });
+    const seen = frames(ws);
+    const ready = await seen.until((f) => f.t === 'ready', 'shared ready');
+    assert.equal(ready.shared, true, 'the browser is told this is the shared account');
+    assert.equal(ready.agent_label, 'NOC agent (shared)');
+    assert.equal(h.ptys[0].options.cwd, sharedHome, 'the session runs in the account home, not the person one');
+    assert.deepEqual(h.ptys[0].args, ['--standalone'], 'the agent args survive');
+
+    const open = fs.readFileSync(path.join(h.dir, 'pane_audit.jsonl'), 'utf8')
+      .trim().split('\n').map((line) => JSON.parse(line)).find((row) => row.event === 'open');
+    assert.equal(open.shared, true, 'the audit says a shared session, not just a handle');
+    assert.equal(open.agent, 'shared');
+  } finally {
+    await h.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('an unknown agent is refused before a pty exists', async () => {
   const agents = [{ id: 'freebuff', label: 'freebuff', command: 'fake-agent', args: [] }];
   const h = await harness({ agents });

@@ -208,10 +208,16 @@ function createPane(opts) {
     return path.join(cfg.dir, handle);
   }
 
-  /** Workspace + private home for one person, created 0700 the first time they open a pane. */
-  function prepareWorkspace(handle) {
-    const root = paneDir(handle);
-    const home = path.join(root, 'home');
+  /**
+   * Workspace + private home for one person, created 0700 the first time they open a pane. An agent that
+   * names its own `home` (the shared NOC account pane) keeps every session in that one directory instead,
+   * so the account is signed in there once. It is the same sandbox either way: the checkout stays
+   * read-only and the secrets stay masked.
+   */
+  function prepareWorkspace(handle, agent) {
+    const shared = Boolean(agent && agent.home);
+    const root = shared ? agent.home : paneDir(handle);
+    const home = shared ? root : path.join(root, 'home');
     const tmp = path.join(root, 'tmp');
     const work = path.join(root, 'work');
     for (const dir of [cfg.dir, root, home, tmp, work]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -234,6 +240,7 @@ function createPane(opts) {
   function kill(session, reason) {
     if (session.dead) return;
     session.dead = true;
+    session.token = null;
     clearTimeout(session.idleTimer);
     clearTimeout(session.maxTimer);
     clearTimeout(session.detachTimer);
@@ -244,7 +251,7 @@ function createPane(opts) {
       bytes_in: session.bytesIn, bytes_out: session.bytesOut,
     });
     audit({ event: 'close', handle: session.handle, role: session.role, agent: session.agent, reason, session_ms: ms,
-      bytes_in: session.bytesIn, bytes_out: session.bytesOut });
+      bytes_in: session.bytesIn, bytes_out: session.bytesOut, shared: session.shared || undefined });
     if (sessions.get(session.key) === session) sessions.delete(session.key);
     try { session.pty.kill(); } catch (_) { /* already gone */ }
     session.killTimer = setTimeout(() => {
@@ -331,6 +338,7 @@ function createPane(opts) {
       max_hours: Math.round((cfg.maxMs / 3600000) * 10) / 10,
       workspace: session.workspace,
       home: session.home,
+      shared: session.shared,
       sandboxed: session.sandboxed,
       agent: session.agent,
       agent_label: session.agentLabel,
@@ -343,8 +351,12 @@ function createPane(opts) {
     const agent = agentById.get(String(requestedAgent)) || agentById.get(defaultAgent);
     if (!agent) throw new Error('no agent is configured for this pane');
     const key = agentKey(handle, agent.id);
-    const { root, home, tmp } = prepareWorkspace(handle);
+    const { root, home, tmp } = prepareWorkspace(handle, agent);
     const sessionId = 'ses_pane_' + crypto.randomBytes(6).toString('hex');
+    // A token for this session alone: it lets the pane's CLI ask the hub for the organizational context it
+    // is entitled to (site pack on disk, the connection registry) without any secret entering the pane.
+    // The hub only ever answers reads, and the token dies with the session.
+    const paneToken = crypto.randomBytes(32).toString('base64url');
     const sandbox = cfg.sandbox || null;
     // Under the sandbox the CLI is not started directly: the wrapper builds a private mount namespace
     // (read-only checkout, masked secrets, this person's directory, private /tmp) and drops to the pane
@@ -361,6 +373,10 @@ function createPane(opts) {
       repo: visibleRepo,
       nodeBin: visibleNode ? path.join(visibleNode, 'bin') : undefined,
     });
+    if (cfg.hubUrl) {
+      try { env.NOC_HUB_URL = String(typeof cfg.hubUrl === 'function' ? cfg.hubUrl() : cfg.hubUrl); } catch (_) { /* the script reports it */ }
+      env.NOC_HUB_TOKEN = paneToken;
+    }
     // The wrapper reads this before it drops privileges: it is the host-side path of the runtime it has to
     // bind into the namespace.
     if (sandbox && sandbox.nodePrefix) env.PANE_SANDBOX_NODE = sandbox.nodePrefix;
@@ -395,7 +411,8 @@ function createPane(opts) {
       throw err;
     }
     const session = {
-      handle, key, role, agent: agent.id, agentLabel: agent.label, pty: child, ws: null, cols: cfg.cols, rows: cfg.rows,
+      handle, key, role, agent: agent.id, agentLabel: agent.label, shared: Boolean(agent.shared),
+      token: paneToken, pty: child, ws: null, cols: cfg.cols, rows: cfg.rows,
       ring: makeRing(RING_MAX_BYTES), startedAt: now(), lastInputAt: now(),
       bytesIn: 0, bytesOut: 0, dead: false,
       workspace: sandbox ? visibleRepo : cwd,
@@ -414,6 +431,7 @@ function createPane(opts) {
     child.onExit(({ exitCode }) => {
       if (session.dead) return;
       session.dead = true;
+      session.token = null;
       clearTimeout(session.idleTimer);
       clearTimeout(session.maxTimer);
       clearTimeout(session.detachTimer);
@@ -433,7 +451,7 @@ function createPane(opts) {
     armIdle(session);
     attachSocket(session, ws);
     log('Pane session started', { handle, agent: agent.id, role, command: path.basename(executable), cols: cfg.cols, rows: cfg.rows });
-    audit({ event: 'open', handle, role, agent: agent.id, remote: session.remote || null });
+    audit({ event: 'open', handle, role, agent: agent.id, remote: session.remote || null, shared: session.shared || undefined });
     return session;
   }
 
@@ -450,6 +468,18 @@ function createPane(opts) {
   }
 
   return {
+    /** The live session a pane CLI is presenting its own token for, or null. Constant time on the value. */
+    findByToken(value) {
+      if (!value || typeof value !== 'string' || value.length < 20) return null;
+      const given = Buffer.from(value);
+      for (const session of sessions.values()) {
+        if (session.dead || !session.token) continue;
+        const want = Buffer.from(session.token);
+        if (want.length === given.length && crypto.timingSafeEqual(want, given)) return session;
+      }
+      return null;
+    },
+
     /** True when a browser may open a pane at all (config + module availability). */
     get enabled() {
       return Boolean(cfg.enabled && pty && wss);
@@ -488,6 +518,7 @@ function createPane(opts) {
         rows.push({
           handle: session.handle,
           agent: session.agent,
+          shared: session.shared || undefined,
           started_at: new Date(session.startedAt).toISOString(),
           attached: Boolean(session.ws),
           idle_ms: now() - session.lastInputAt,
