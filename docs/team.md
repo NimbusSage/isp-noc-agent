@@ -33,6 +33,25 @@ The current operator is `NOC_OPERATOR`, else the handle saved by `python3 script
 
 On a person's own machine the roster is a file that person can edit. There, roles guard against mistakes and against an agent doing more than it was asked; they are not a defence against the person at the keyboard. The enforcing limits are the systems themselves: with a personal Sonar token, Sonar applies that person's own permissions, and a device accepts only the logins it was given.
 
+## Pane scopes on the hub
+
+The central hub runs each person's agent in a pane, and the roster also says what that pane may hold. A
+lead changes it on the dashboard's **Team** page or with `python3 scripts/team.py set-pane <handle>
+<read|write|admin|default>`; the person's role is still the ceiling.
+
+| Pane scope | The pane gets | Default for |
+|---|---|---|
+| `read` | The infrastructure credential pools, the site pack and the checkout; no customer CPE pools, no exact-device bindings, no `NOC_WRITE_*` | viewer, tech |
+| `write` | Also the `NOC_WRITE_*` flags and the exact-device bindings the gated write tools need | — |
+| `admin` | Also a writable clone of the checkout (`$HOME/nocagent`) and group write on the live `site-pack` for roster and settings changes; repo edits go to the clone and are pushed as a branch through the normal review process | lead |
+
+`default` removes the stored choice so the role decides again. The hub resolves the scope at each
+session start and clamps it to the role (a tech granted `admin` gets `write`), and the credential store
+is filtered and re-encrypted for that scope, so nobody holds a credential above their scope. `PANE_ORG_WRITE`
+can still force the question install-wide: `1` gives every personal pane at least `write`, `0` turns
+writes off for all of them, unset lets the roster decide. A roster change is audited in the hub log and
+takes effect on that person's next pane.
+
 ## Where to host the pack
 
 The pack is your organization's operating knowledge, so treat it as confidential: it holds service addresses, the device table, network topology, naming conventions, calendar names and the roster, and it can hold a golden eval set, which is built from real tickets (subjects and short snippets from your ticketing system) and may contain customer details.
@@ -300,7 +319,7 @@ At the end of a shift, `python3 scripts/handoff.py draft` prints what is claimed
 
 ## The dashboard (on the hub)
 
-The hub serves a console at `/ui/` (the bare host name redirects to it): Overview, Inbox, Activity, Sites and — for a lead — Roster. It is the browser view of the same team state and decision log the scripts write: the queue and breaker, what is claimed, the tickets the agent escalated with the evidence behind them, a live feed of every decision, device action and governance event, site history, and a shift handoff drafted on demand.
+The hub serves a console at `/ui/` (the bare host name redirects to it): Overview, Inbox, Activity, Sites and — for a lead — Team. It is the browser view of the same team state and decision log the scripts write: the queue and breaker, what is claimed, the tickets the agent escalated with the evidence behind them, a live feed of every decision, device action and governance event, site history, and a shift handoff drafted on demand.
 
 **Sign-in is Google, and it is opt-in.** With every `HUB_OAUTH_*`/`HUB_PUBLIC_URL`/`HUB_SESSION_SECRET` value set ([config.md](config.md)), `/ui/` asks for a company Google account and the server keeps the session; unset, the page asks for a pasted team token exactly as it did before. A partly configured group refuses to start rather than fall back to the weaker way in. Client setup and the redirect URI are [central-hub.md](central-hub.md) step 8c.
 
@@ -322,7 +341,7 @@ The hub serves a console at `/ui/` (the bare host name redirects to it): Overvie
 | Sites | `/api/v1/sites`, `/api/v1/site/<name>` | decision log and the peak queue |
 | Security | `/api/v1/security` | decision log, joined to `inbound.jsonl` by ticket id |
 | Agent | `/api/v1/pane`, `/ws/pane` | a live pty per person and per configured agent (not a file): the only view that runs something |
-| Roster | `/api/v1/members`, `/api/v1/tokens` | the roster file and the token records |
+| Team | `/api/v1/members`, `/api/v1/tokens` | the roster (roles, pane scopes, addresses), the token records |
 
 - **A ticket leaves the inbox by itself.** Its latest `batch_result` is its state, so a later settled outcome (a bounce, a close, a category) drops it without a separate resolved flag. Evidence lines come along, and **Copy agent brief** turns one item into a ready prompt for your own agent.
 - **The inbox follows the NOC queue.** **Open in NOC** (the default) asks Sonar for `OPEN` and `PENDING_INTERNAL` tickets in the NOC group, caches the answer for 60 seconds, and hides every ticket no longer there: a bounce, a close or a reassignment is handled, so there is nothing left to claim. If Sonar cannot be reached, the page says the queue check failed and shows all history instead of hiding work; **All history** is always available for a post-mortem.
@@ -339,7 +358,7 @@ The hub serves a console at `/ui/` (the bare host name redirects to it): Overvie
 - **Linking a Google account to a handle.** A lead runs `python3 scripts/team.py set-email <handle> <address>` (or `add … --email`). One address maps to one member and the person cannot claim their own; the role is re-read from the roster on every request, so a demotion or a `disable` lands on their next click.
 - **Sessions.** A signed cookie (`__Host-noc_session`, HttpOnly, Secure, SameSite=Lax, 8 hours by default, `HUB_SESSION_TTL_HOURS`) with the verified address inside and nothing else: no OAuth token and no ID token ever reaches the browser, and the client secret is only used in the server-to-server code exchange.
 - **Writes from the page** also need the `X-NOC-Session` header the page adds and, when the browser sends one, an `Origin` that is this hub, so another site cannot ride the cookie. Refusals are `403 csrf`.
-- **Tokens for agents stay separate.** They are bearer credentials on laptops (`NOC_BROKER_TOKEN`); the page never holds one. A lead issues them in the Roster card, which shows the value once and logs only its id; `team.py token issue|list|revoke` still works and needs no browser.
+- **Tokens for agents stay separate.** They are bearer credentials on laptops (`NOC_BROKER_TOKEN`); the page never holds one. A lead issues them on the Team page, which shows the value once and logs only its id; `team.py token issue|list|revoke` still works and needs no browser.
 
 **Without sign-in, or from a script,** the same API takes `Authorization: Bearer noc_…` and the page asks for that token: it lives in `sessionStorage` for the tab, is sent to `/api/v1` as a bearer credential, and never appears in a URL, a cookie or the page source.
 

@@ -443,15 +443,44 @@
       <section id="view-roster" class="view" hidden>
         <article class="card">
           <div class="card-head">
-            <h2>Roster</h2>
-            <span class="muted small">who a Google account signs in as</span>
+            <h2>Team</h2>
+            <span class="muted small">who signs in as what, and what their pane may do</span>
           </div>
           <p class="muted small">Linking an address to a handle is what turns a verified account into
-            a role; a member without one is only a guest.</p>
+            a role; a member without one is only a guest. <strong>Pane</strong> is that person's agent
+            pane on this hub: <em>read</em> holds the organization's read credentials, <em>write</em>
+            adds the device-write flags, and <em>admin</em> also gets a writable checkout for repo and
+            site-pack work. <em>default</em> follows the role (viewer and tech read, lead admin).</p>
           <table class="table" id="members">
-            <thead><tr><th>Handle</th><th>Name</th><th>Role</th><th>Email</th><th>Status</th></tr></thead>
+            <thead><tr><th>Handle</th><th>Name</th><th>Role</th><th>Pane</th><th>Email</th><th>Active</th><th></th></tr></thead>
             <tbody id="members-body"></tbody>
           </table>
+          <p id="members-error" class="error" role="alert" hidden></p>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h2>Add a member</h2>
+            <span class="muted small">a lead creates the first entry by hand</span>
+          </div>
+          <p class="muted small">The handle is the name the roster, the pane and the audit trail use;
+            the email links the Google account that signs in. A new member gets their role's default
+            pane scope until you change it.</p>
+          <div class="row">
+            <input id="member-handle" type="text" autocomplete="off" spellcheck="false"
+                   placeholder="handle" aria-label="Handle" size="12">
+            <input id="member-name" type="text" autocomplete="off" spellcheck="false"
+                   placeholder="full name" aria-label="Full name" size="22">
+            <select id="member-role" aria-label="Role">
+              <option value="tech">tech</option>
+              <option value="viewer">viewer</option>
+              <option value="lead">lead</option>
+            </select>
+            <input id="member-email" type="text" autocomplete="off" spellcheck="false"
+                   placeholder="work email (optional)" aria-label="Work email" size="26">
+            <button id="member-add" type="button" class="button">Add member</button>
+          </div>
+          <p id="member-add-error" class="error" role="alert" hidden></p>
         </article>
 
         <article class="card">

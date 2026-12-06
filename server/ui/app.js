@@ -45,7 +45,7 @@ const VIEWS = [
   { id: 'agent', label: 'Agent', icon: 'terminal', min: 'tech', title: 'Your agent', sub: 'A private terminal on the hub: your workspace, your session, your context.' },
   { id: 'board', label: 'Board', icon: 'board', title: 'Board', sub: 'A shared whiteboard for one incident: what we learned, what we suspect, what we do next.' },
   { id: 'arcade', label: 'Arcade', icon: 'game', title: 'Arcade', sub: 'Three small games for between tickets. Scores are yours, nothing here is operational.' },
-  { id: 'roster', label: 'Roster', icon: 'people', min: 'lead', title: 'Roster and tokens', sub: 'Who signs in as what, and the tokens their agents use.' },
+  { id: 'roster', label: 'Team', icon: 'people', min: 'lead', title: 'Team and access', sub: 'Who signs in as what, what their pane may do, and the tokens their agents use.' },
 ];
 
 const state = {
@@ -1075,7 +1075,7 @@ async function renderSecurity(select) {
 }
 
 // ---------------------------------------------------------------------------
-// Roster + tokens (lead only)
+// Team + tokens (lead only)
 // ---------------------------------------------------------------------------
 
 async function loadRoster() {
@@ -1087,17 +1087,99 @@ async function loadRoster() {
   }
 }
 
+function memberSelect(values, selected, field) {
+  const node = el('select', { 'data-field': field, 'aria-label': field });
+  for (const value of values) {
+    const option = el('option', { value, text: value });
+    if (value === selected) option.selected = true;
+    node.appendChild(option);
+  }
+  return node;
+}
+
 async function loadMembers() {
   const payload = await api('/api/v1/members');
   const body = $('members-body');
   clear(body);
   for (const member of payload.members || []) {
     const row = el('tr');
-    for (const value of [text(member.handle), text(member.name), text(member.role),
-      member.email ? member.email : '—', member.active ? 'active' : 'disabled']) {
-      row.appendChild(el('td', null, value));
-    }
+    row.dataset.handle = member.handle;
+    row.appendChild(el('td', null, text(member.handle)));
+    row.appendChild(el('td', null, text(member.name)));
+    row.appendChild(el('td', null, memberSelect(['viewer', 'tech', 'lead'], member.role, 'role')));
+    // `default` is what the role gives; the hub stores only an explicit choice.
+    row.appendChild(el('td', null, memberSelect(['default', 'read', 'write', 'admin'],
+      member.pane_explicit ? member.pane_scope : 'default', 'pane_scope')));
+    const email = el('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'data-field': 'email', size: '24' });
+    email.value = member.email || '';
+    row.appendChild(el('td', null, email));
+    const active = el('input', { type: 'checkbox', 'data-field': 'active', 'aria-label': 'Active' });
+    active.checked = member.active !== false;
+    row.appendChild(el('td', null, active));
+    const actions = el('td');
+    actions.appendChild(el('button', {
+      type: 'button', class: 'button ghost small', text: 'Save',
+      onclick: () => saveMember(row, member),
+    }));
+    row.appendChild(actions);
     body.appendChild(row);
+  }
+}
+
+/** Save only what this lead changed, one team.py command per field, through the hub. */
+async function saveMember(row, member) {
+  const field = (name) => row.querySelector('[data-field="' + name + '"]');
+  const body = {};
+  const role = field('role').value;
+  const scope = field('pane_scope').value;
+  const email = field('email').value.trim();
+  const active = field('active').checked;
+  if (role !== member.role) body.role = role;
+  if (scope !== (member.pane_explicit ? member.pane_scope : 'default')) body.pane_scope = scope;
+  if (email !== (member.email || '')) body.email = email;
+  if (active !== (member.active !== false)) body.active = active;
+  show($('members-error'), false);
+  if (!Object.keys(body).length) {
+    setStatus('No changes for ' + member.handle + '.');
+    return;
+  }
+  try {
+    await api('/api/v1/members/' + encodeURIComponent(member.handle), { method: 'PATCH', body });
+    await loadRoster();
+    setStatus('Saved ' + member.handle + ': ' + Object.keys(body).join(', ') + '.');
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    $('members-error').textContent = (err.payload && err.payload.detail)
+      ? err.payload.detail
+      : 'Could not save ' + member.handle + ': ' + err.message;
+    show($('members-error'), true);
+  }
+}
+
+async function addMember() {
+  const handle = $('member-handle').value.trim().toLowerCase();
+  const name = $('member-name').value.trim();
+  const role = $('member-role').value;
+  const email = $('member-email').value.trim();
+  show($('member-add-error'), false);
+  if (!handle || !name) {
+    $('member-add-error').textContent = 'A handle and a name are required.';
+    show($('member-add-error'), true);
+    return;
+  }
+  try {
+    await api('/api/v1/members', { method: 'POST', body: { handle, name, role, email } });
+    $('member-handle').value = '';
+    $('member-name').value = '';
+    $('member-email').value = '';
+    await loadRoster();
+    setStatus('Added ' + handle + ' as ' + role + '.');
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    $('member-add-error').textContent = (err.payload && err.payload.detail)
+      ? err.payload.detail
+      : 'Could not add ' + handle + ': ' + err.message;
+    show($('member-add-error'), true);
   }
 }
 
@@ -2349,6 +2431,8 @@ document.addEventListener('DOMContentLoaded', () => {
   $('claim-ticket').addEventListener('keydown', (event) => { if (event.key === 'Enter') claim(); });
   $('handoff-button').addEventListener('click', handoff);
   $('token-button').addEventListener('click', issueToken);
+  $('member-add').addEventListener('click', addMember);
+  $('member-name').addEventListener('keydown', (event) => { if (event.key === 'Enter') addMember(); });
   $('token-handle').addEventListener('keydown', (event) => { if (event.key === 'Enter') issueToken(); });
 
   for (const button of document.querySelectorAll('[data-goto]')) {

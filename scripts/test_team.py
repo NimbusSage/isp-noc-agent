@@ -413,5 +413,67 @@ class SignInEmails(Base):
         self.assertNotIn(payload["token"], out)
 
 
+class PaneScope(Base):
+    def members(self):
+        code, out, err = self.run_cli("members", "--json")
+        self.assertEqual(code, 0, err)
+        return {row["handle"]: row for row in json.loads(out)["members"]}
+
+    def test_defaults_follow_the_role(self):
+        self.write_roster()
+        rows = self.members()
+        self.assertEqual((rows["ada"]["pane_scope"], rows["ada"]["pane_explicit"]), ("admin", False))
+        self.assertEqual((rows["tom"]["pane_scope"], rows["tom"]["pane_explicit"]), ("read", False))
+        self.assertEqual(rows["vic"]["pane_scope"], "read")
+
+    def test_a_lead_grants_a_pane_scope_and_default_clears_it(self):
+        self.write_roster()
+        with self.as_operator("ada"):
+            self.assertEqual(self.run_cli("set-pane", "tom", "write")[0], 0)
+        row = self.members()["tom"]
+        self.assertEqual((row["pane_scope"], row["pane_explicit"]), ("write", True))
+        with self.as_operator("ada"):
+            self.assertEqual(self.run_cli("set-pane", "tom", "default")[0], 0)
+        row = self.members()["tom"]
+        self.assertEqual((row["pane_scope"], row["pane_explicit"]), ("read", False))
+
+    def test_admin_needs_the_lead_role_and_only_a_lead_changes_a_pane(self):
+        self.write_roster()
+        with self.as_operator("ada"):
+            code, _out, err = self.run_cli("set-pane", "tom", "admin")
+            self.assertEqual(code, 2)
+            self.assertIn("only a lead", err)
+            code, _out, err = self.run_cli("set-pane", "vic", "write")
+            self.assertEqual(code, 2)
+            self.assertIn("tech or lead", err)
+        with self.as_operator("tom"):
+            self.assertEqual(self.run_cli("set-pane", "vic", "write")[0], 1)
+        self.assertNotEqual(self.run_cli("set-pane", "nobody", "write")[0], 0)
+
+    def test_a_role_change_drops_a_scope_the_new_role_cannot_carry(self):
+        self.write_roster()
+        with self.as_operator("ada"):
+            self.assertEqual(self.run_cli("set-pane", "tom", "write")[0], 0)
+            self.assertEqual(self.run_cli("set-role", "tom", "viewer")[0], 0)
+        row = self.members()["tom"]
+        self.assertEqual(row["role"], "viewer")
+        self.assertEqual((row["pane_scope"], row["pane_explicit"]), ("read", False))
+        self.assertNotIn("pane", self.roster_payload()["members"]["tom"])
+
+    def test_check_refuses_scopes_the_role_cannot_carry(self):
+        for scope, role, wanted in (("admin", "tech", "only a lead"), ("write", "viewer", "tech or lead"),
+                                    ("nonsense", "lead", "pane.scope")):
+            roster = json.loads(json.dumps(ROSTER))
+            roster["members"]["tom"]["role"] = role
+            roster["members"]["tom"]["pane"] = {"scope": scope}
+            self.write_roster(roster)
+            code, out, _err = self.run_cli("check")
+            self.assertEqual(code, 1, scope)
+            self.assertIn(wanted, out)
+
+    def roster_payload(self):
+        return json.loads(self.roster.read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

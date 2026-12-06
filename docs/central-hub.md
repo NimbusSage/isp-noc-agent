@@ -213,6 +213,7 @@ All rows should be PASS or intentionally not configured. Then follow "Send a tes
 python3 scripts/team.py list
 python3 scripts/team.py add <handle> --name "<Full Name>"          # a colleague, as a viewer
 python3 scripts/team.py set-role <handle> tech
+python3 scripts/team.py set-pane <handle> read|write|admin|default  # that person's agent pane
 ```
 
 Edit `site-pack/team.json` for `approved_models` (the models you allow for ticket work, written as `<provider>/<model>`) and `pools` (whether each device credential pool is `shared` or `personal`), run `python3 scripts/team.py check`, then publish:
@@ -392,11 +393,28 @@ with `python3 scripts/pack.py join` (site pack, connections and the roster) so i
 same state.
 
 The hub's control secrets are not part of that context. `HUB_*`, the webhook and governance tokens, the
-broker and every `PANE_*` value stay behind the allowlist in `server/pane.js`, and `NOC_WRITE_*` stays
-out unless the operator sets `PANE_ORG_WRITE=1`: a pane reads, analyses and comments; a device change
-remains a deliberate act on the hub, where the typed executors keep their own gates. `PANE_ORG_CONTEXT=0`
-turns the whole thing off and makes every pane read-only. The shared tab below never takes this path —
-it is an account, not a person, so it holds no credential.
+broker and every `PANE_*` value stay behind the allowlist in `server/pane.js`. What else a pane may hold
+is a per-person **pane scope** in the roster, set from the dashboard's **Team** page or with
+`python3 scripts/team.py set-pane <handle> <read|write|admin|default>`:
+
+- `read` (the default for a viewer or a tech) is the read side: the infrastructure credential pools, the
+  site pack and the checkout. Customer CPE pools and exact-device bindings are left out. It reads,
+  analyses and comments.
+- `write` adds the `NOC_WRITE_*` device-write flags and the exact-device bindings those tools need, so a
+  lead can let one person's pane run the gated writes without opening it to everyone.
+- `admin` (the default for a lead) adds a writable clone of the checkout at `$HOME/nocagent` and makes
+  the live site pack writable by the pane account (group write; the code stays read-only), so that pane
+  can change the roster and settings the scripts own and push repo changes as a branch through the
+  normal remote-and-review process. It never runs from the checkout it edits.
+
+A pane scope never exceeds the person's role: the hub clamps it at session start, `admin` is refused to
+anyone who is not a lead, and a role change drops a stored scope the new role cannot carry. The
+credential store is filtered and re-encrypted for that scope at every session, so lowering a scope takes
+effect the next time the pane opens. `PANE_ORG_WRITE` remains an install-wide override: `1` gives every
+personal pane at least `write`, `0` takes writes away from all of them including a lead's, and unset (the
+default) lets the roster decide. `PANE_ORG_CONTEXT=0` turns the whole thing off and makes every pane
+read-only. The shared tab below never takes this path — it is an account, not a person, so it holds no
+credential.
 
 **What a read-only session may know.** The shared tab (and any pane with `PANE_ORG_CONTEXT=0`) can ask
 the hub, with the token that belongs to its own session (`NOC_HUB_URL`, `NOC_HUB_TOKEN`), for the context
@@ -418,10 +436,15 @@ What the pane is and is not, before you turn it on:
 - **Private per person.** Each handle gets `<NOC_STATE_DIR>/pane/<handle>/` with its own `HOME` and
   `TMPDIR`, created 0700. The relay pipes bytes and stores no transcript; the ring buffer that replays
   the screen after a reload lives in memory and dies with the session.
-- **It cannot change a device by default.** The pane environment is an allowlist that refuses the
-  hub's own secrets and anything secret-looking even when `PANE_ENV` names it, and `NOC_WRITE_*` stays
-  out unless the operator turns `PANE_ORG_WRITE` on for personal panes. Device work stays with the
-  deliberate, gated paths.
+- **Device changes follow the pane's scope.** The pane environment is an allowlist that refuses the
+  hub's own secrets and anything secret-looking even when `PANE_ENV` names it; `NOC_WRITE_*` arrives
+  only for a `write` or `admin` scope. The typed executors keep their own kill switch, transport check,
+  write scope and exact-device binding, so a scope decides who may plan a change, never whether the
+  change skips a gate.
+- **An admin pane writes the live site pack, not the running code.** Only `site-pack/` is rebound
+  writable (and given group write for the pane account); the checkout stays read-only, and repo changes
+  go to that pane's own clone. A pane's `team.py` edit is the live roster, so treat an admin pane like a
+  lead's shell — the audit line records the scope.
 - **The CLI runs as the hub's user.** `PANE_COMMAND` is the seam for OS-level separation: point it at
   your own wrapper (for example `systemd-run --uid=<pane user> --pipe …`) if you want the pane in a
   different account, and own that unit yourself.
@@ -474,7 +497,7 @@ employee who is not on the roster sees only the service status. It needs the hos
    page in a browser, sign in, and you land back on `/ui/`. `curl -sS https://<host>/api/v1/state` still
    answers `401` without a session or token.
 5. **Link the people**: `python3 scripts/team.py set-email <handle> <address>` for each member (a lead
-   can also issue their broker token from the dashboard's Roster card).
+   can also issue their broker token from the dashboard's Team page).
 
 `node server/index.js --check-config` prints one PASS line for the group; if only part of it is set the
 server refuses to start and names the missing values, rather than quietly dropping back to the token box.

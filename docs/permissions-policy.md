@@ -60,6 +60,27 @@ Agent acts, but a human must confirm outcome; these always notify.
 | Bypass `sonar_bounce.py` / `sonar_comment.py` with hand-rolled mutations | governance bypass |
 | Register or change a service address (`resources.py set`, `migrate --write`) as a batch agent; or send a credential to an address that is not registered | batch agents refused (NOC_UNATTENDED=1); MCP read-host policy enforces the host name restriction |
 
+## Hub agent panes (central hub only)
+
+A pane is a person's own agent, so its authority is per member and set by a lead. The role is the
+ceiling; the pane scope is only ever a narrowing or a delegated grant within it.
+
+| Pane scope | Agent pane may | Who may set it |
+|---|---|---|
+| `read` | Read credentials (infrastructure pools only), read-only checkout, site pack, Sonar/MCP reads, comments per role | Default for viewer and tech; a lead may choose it for anyone |
+| `write` | Also the `NOC_WRITE_*` device-write flags and the exact-device bindings; every write still passes its typed executor's kill switch, transport, host scope and binding | A lead, for a tech or lead |
+| `admin` | Also a writable clone of the checkout at `$HOME/nocagent` and group write on the live `site-pack` (roster, settings); repo edits go to the clone and through the remote-and-review process, never the running checkout | A lead, for a lead |
+
+- The hub filters and re-encrypts the credential store per session to the pane's scope; a credential
+  tagged for another person is never in it. Lowering a scope takes effect on that pane's next session.
+- A stored scope above the role is clamped at session start, and a role change drops a stored scope the
+  new role cannot carry (`team.py` refuses to write one in the first place).
+- The shared team-account tab and any pane with `PANE_ORG_CONTEXT=0` are always read-only.
+- Roster edits are a lead action, through `team.py` or the Team page; a pane editing its clone's
+  `team.json` changes only that clone until the change is reviewed, merged and deployed.
+- `PANE_ORG_WRITE=0` is an install-wide kill switch for pane writes; `PANE_ORG_WRITE=1` is an
+  install-wide grant (every personal pane at least `write`); unset lets the roster decide.
+
 ## Kill Switches (operator controls)
 
 | Control | Effect |

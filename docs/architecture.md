@@ -315,7 +315,8 @@ NocAgent/
 │   ├── package-lock.json
 │   ├── package.json
 │   ├── pane.js
-│   └── (4 test files)                        # matching *.test.mjs
+│   ├── roster.js
+│   └── (5 test files)                        # matching *.test.mjs
 ├── site-pack/                                # Your organization's own data; only the README and examples are tracked
 │   ├── example/                              # Fictional example data files to copy and fill in
 │   │   ├── bgp-rr-map.example.json
