@@ -272,8 +272,11 @@ function createPane(opts) {
    * which the sandbox already binds writable; the checkout stays read-only and the hub's `.env` stays
    * masked. Copied at every session, so a rotated credential is in the pane the next time it opens.
    */
-  function prepareOrgContext(home, visibleHome) {
-    const nocDir = path.join(home, '.noc');
+  function prepareOrgContext(orgHome, visibleHome) {
+    // `orgHome` is the directory that is this pane's HOME in the mode it runs in (the pane root under the
+    // sandbox, the person's home without one), so `.noc` sits where `$HOME` leads and the namespace path
+    // the environment names is the same file the hub just wrote.
+    const nocDir = path.join(orgHome, '.noc');
     const visibleNoc = path.join(visibleHome, '.noc');
     fs.mkdirSync(nocDir, { recursive: true, mode: 0o700 });
     const owned = [];
@@ -433,7 +436,7 @@ function createPane(opts) {
     // Only a personal pane of a tech or a lead is a working NOC agent. A viewer's pane and the shared
     // account tab run read-only: they are not that person's own work, so they hold no credential.
     const org = Boolean(cfg.orgContext) && !agent.shared && (role === 'tech' || role === 'lead');
-    const orgContext = org ? prepareOrgContext(home, visibleHome) : null;
+    const orgContext = org ? prepareOrgContext(sandbox ? root : home, visibleHome) : null;
     const env = paneEnv(process.env, {
       home: visibleHome,
       tmp: sandbox ? '/tmp' : tmp,
