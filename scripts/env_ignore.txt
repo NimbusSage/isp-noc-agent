@@ -7,6 +7,7 @@
 # --- per-session values the hub injects into a pane (never set in .env) ---
 NOC_HUB_URL  # the hub's own base URL, given to a pane session so its CLI can ask for read-only context
 NOC_HUB_TOKEN  # that one pane session's token; dies with the session, grants reads only
+NOC_PANE_CONTEXT  # org or readonly, set by the hub per pane: what the session was given
 
 # --- system / derived (set by the OS, systemd, CI or a shell, never in .env) ---
 PATH  # system executable search path

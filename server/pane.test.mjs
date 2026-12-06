@@ -12,7 +12,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const { WebSocket } = require('ws');
-const { createPane, paneEnv, makeRing, clampInt, sandboxAgentCommand, PANE_PATH } = require('./pane.js');
+const { createPane, paneEnv, orgEnv, makeRing, clampInt, sandboxAgentCommand, PANE_PATH } = require('./pane.js');
 
 const PUBLIC_URL = 'https://hub.example';
 const COOKIE = '__Host-noc_session=stub';
@@ -52,6 +52,11 @@ async function harness(opts = {}) {
       sandbox: opts.sandbox || null,
       sandboxUid: opts.sandboxUid,
       sandboxGid: opts.sandboxGid,
+      hubUrl: () => PUBLIC_URL,
+      orgContext: opts.orgContext,
+      orgWrite: opts.orgWrite,
+      credentialsFile: opts.credentialsFile,
+      passphrase: opts.passphrase,
     },
     log: () => {},
     authorize: async (req) => {
@@ -147,6 +152,87 @@ test('the pane environment cannot carry write flags, secrets or a redefined iden
     'NOC_TICKET_WEBHOOK_AUTH_TOKEN', 'HUB_SESSION_SECRET', 'SONAR_TOKEN', 'WAVE_PASSWORD', 'NOC_PANE_STATE']) {
     assert.equal(env[name], undefined, `${name} must never reach a pane, even when PANE_ENV names it`);
   }
+});
+
+test('the org context carries service credentials and never the hub\'s own secrets', () => {
+  const src = {
+    SONAR_API_TOKEN: 's', SONAR_BASE_URL: 'https://sonar.example', LIBRENMS_TOKEN: 'l', MYMATE_API_KEY: 'm',
+    NOC_MCP_PASSPHRASE: 'p', NOC_CREDENTIALS_ENC: '/opt/noc/credentials.enc', NOC_READ_ALLOWED_HOSTS: '10.0.0.0/8',
+    NOC_WRITE_ALLOWED_HOSTS: '10.0.0.1', NOC_WRITE_POE: '1',
+    HUB_SESSION_SECRET: 'x', HUB_OAUTH_CLIENT_SECRET: 'x', NOC_TICKET_WEBHOOK_AUTH_TOKEN: 'x',
+    WEBHOOK_TOKEN: 'x', GOVERNANCE_TOKEN: 'x', BROKER_TOKEN: 'x', PANE_SHARED_HOME: '/srv/noc/team',
+  };
+  const read = orgEnv(src);
+  assert.equal(read.SONAR_API_TOKEN, 's');
+  assert.equal(read.MYMATE_API_KEY, 'm');
+  assert.equal(read.NOC_MCP_PASSPHRASE, 'p');
+  assert.equal(read.NOC_READ_ALLOWED_HOSTS, '10.0.0.0/8');
+  for (const name of ['NOC_WRITE_ALLOWED_HOSTS', 'NOC_WRITE_POE', 'HUB_SESSION_SECRET', 'HUB_OAUTH_CLIENT_SECRET',
+    'NOC_TICKET_WEBHOOK_AUTH_TOKEN', 'WEBHOOK_TOKEN', 'GOVERNANCE_TOKEN', 'BROKER_TOKEN', 'PANE_SHARED_HOME']) {
+    assert.equal(read[name], undefined, `${name} is the hub's own control secret, not org context`);
+  }
+  assert.equal(orgEnv(src, { write: true }).NOC_WRITE_ALLOWED_HOSTS, '10.0.0.1', 'an operator can opt device writes in');
+});
+
+test('a tech pane gets the org context: a private store, its own state, and the handle as operator', async () => {
+  const store = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'pane-store-')), 'credentials.enc');
+  fs.writeFileSync(store, 'encrypted-blob');
+  const sandbox = { script: '/repo/deploy/pane-sandbox.sh', repo: '/srv/hub/NocAgent', mount: '/srv/noc/mnt', nodePrefix: '/opt/node' };
+  const h = await harness({ sandbox, sandboxUid: 0, sandboxGid: 0, orgContext: true, credentialsFile: store, passphrase: 'passphrase-value' });
+  const ws = connect(h.port);
+  const seen = frames(ws);
+  const ready = await seen.until((f) => f.t === 'ready', 'ready');
+
+  assert.equal(ready.context, 'org');
+  const env = h.ptys[0].options.env;
+  assert.equal(env.NOC_PANE_CONTEXT, 'org');
+  assert.equal(env.NOC_OPERATOR, 'alice', 'the roster knows who is working');
+  assert.equal(env.NOC_CREDENTIALS_ENC, '/srv/noc/mnt/home/.noc/credentials.enc');
+  assert.equal(env.NOC_MCP_CONFIG, '/srv/noc/mnt/home/.noc/server.json');
+  assert.equal(env.NOC_MCP_PASSPHRASE, 'passphrase-value');
+  assert.equal(env.NOC_STATE_DIR, '/srv/noc/mnt/home/.noc/state');
+  assert.equal(env.NOC_LOG_DIR, '/srv/noc/mnt/home/.noc/logs');
+  assert.equal(env.NOC_WRITE_POE, undefined, 'device writes stay off unless the operator opts in');
+  assert.equal(env.HUB_SESSION_SECRET, undefined);
+  assert.equal(env.NOC_HUB_URL, PUBLIC_URL);
+  assert.equal(typeof env.NOC_HUB_TOKEN, 'string');
+
+  const nocDir = path.join(h.dir, 'pane', 'alice', 'home', '.noc');
+  assert.equal(fs.readFileSync(path.join(nocDir, 'credentials.enc'), 'utf8'), 'encrypted-blob', 'the pane reads a copy, never the hub store');
+  const mcp = JSON.parse(fs.readFileSync(path.join(nocDir, 'server.json'), 'utf8'));
+  assert.equal(mcp.credentialStore.path, '/srv/noc/mnt/home/.noc/credentials.enc');
+  assert.equal(mcp.auditLog.path, '/srv/noc/mnt/home/.noc/mcp-audit.log');
+  assert.equal(fs.statSync(path.join(nocDir, 'server.json')).mode & 0o777, 0o600);
+  for (const dir of ['state', 'logs']) assert.equal(fs.statSync(path.join(nocDir, dir)).isDirectory(), true);
+
+  const audit = fs.readFileSync(path.join(h.dir, 'pane_audit.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(audit.find((e) => e.event === 'open').context, 'org');
+  await h.close();
+  fs.rmSync(path.dirname(store), { recursive: true, force: true });
+});
+
+test('the shared tab stays read-only, with no store and no passphrase', async () => {
+  const store = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'pane-store-')), 'credentials.enc');
+  fs.writeFileSync(store, 'encrypted-blob');
+  const sharedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pane-shared-'));
+  const agents = [
+    { id: 'freebuff', label: 'freebuff', command: 'fake-agent', args: [] },
+    { id: 'shared', label: 'NOC agent (shared)', command: 'fake-agent', args: [], home: sharedHome, shared: true },
+  ];
+  const h = await harness({ agents, orgContext: true, credentialsFile: store, passphrase: 'passphrase-value' });
+
+  const shared = connect(h.port, { handle: 'bob', agent: 'shared' });
+  const sharedReady = await frames(shared).until((f) => f.t === 'ready', 'shared ready');
+  assert.equal(sharedReady.shared, true);
+  assert.equal(sharedReady.context, 'readonly');
+  const sharedEnv = h.ptys[0].options.env;
+  assert.equal(typeof sharedEnv.NOC_HUB_TOKEN, 'string', 'a read-only session asks the hub instead');
+  assert.equal(sharedEnv.NOC_MCP_PASSPHRASE, undefined);
+  assert.equal(sharedEnv.NOC_CREDENTIALS_ENC, undefined);
+  assert.equal(fs.existsSync(path.join(sharedHome, '.noc')), false, 'the shared account keeps no credential');
+  await h.close();
+  fs.rmSync(path.dirname(store), { recursive: true, force: true });
+  fs.rmSync(sharedHome, { recursive: true, force: true });
 });
 
 test('the output ring keeps the newest screen and drops the oldest', () => {

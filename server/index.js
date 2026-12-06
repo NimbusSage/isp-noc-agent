@@ -569,6 +569,14 @@ function collectChecks(env, opts = {}) {
   cfg.paneSharedHome = envStr(env, 'PANE_SHARED_HOME')
     ? path.resolve(REPO_ROOT, envStr(env, 'PANE_SHARED_HOME'))
     : '';
+  // A personal pane is a working NOC agent, not a viewer: the tech already signed in to the hub, so the
+  // pane gets the organization's own context the hub holds -- the site pack in the checkout it reads, a copy
+  // of the encrypted credential store (refreshed at every session), its own state and log directories, and
+  // the handle the team roster knows. A viewer's pane and the shared tab stay read-only and secret-free.
+  cfg.paneOrgContext = !['0', 'false', 'no', 'off'].includes(String(envStr(env, 'PANE_ORG_CONTEXT') || '').toLowerCase());
+  cfg.paneOrgWrite = ['1', 'true', 'yes', 'on'].includes(String(envStr(env, 'PANE_ORG_WRITE') || '').toLowerCase());
+  cfg.paneCredentialsFile = path.resolve(REPO_ROOT, envStr(env, 'NOC_CREDENTIALS_ENC') || path.join('mcp-server', 'config', 'credentials.enc'));
+  cfg.panePassphrase = envStr(env, 'NOC_MCP_PASSPHRASE') || '';
   cfg.paneAuditFile = path.join(cfg.logDir, 'pane_audit.jsonl');
   // The arcade's scoreboard: one best score per person per game, nothing operational in it.
   cfg.arcadeFile = envStr(env, 'ARCADE_FILE')
@@ -690,6 +698,19 @@ function collectChecks(env, opts = {}) {
           }
         }
       }
+    }
+    if (cfg.paneOrgContext) {
+      let store = false;
+      try { store = fs.statSync(cfg.paneCredentialsFile).isFile(); } catch (_) { /* reported below */ }
+      if (!store) {
+        add('WARN', 'PANE_ORG_CONTEXT', `no credential store at ${path.relative(REPO_ROOT, cfg.paneCredentialsFile)}: a pane can analyse, not reach a device`);
+      } else if (!cfg.panePassphrase) {
+        add('WARN', 'PANE_ORG_CONTEXT', 'NOC_MCP_PASSPHRASE is not set: a pane gets the store but cannot decrypt it');
+      } else {
+        add('PASS', 'PANE_ORG_CONTEXT', `a tech or lead pane gets a private copy of the credential store and its own state${cfg.paneOrgWrite ? ', and the device-write flags (PANE_ORG_WRITE)' : ' (device writes stay off: PANE_ORG_WRITE)'}`);
+      }
+    } else {
+      add('PASS', 'PANE_ORG_CONTEXT', 'off: every pane is read-only and holds no secret');
     }
     let ptyOk = true;
     try { require.resolve('node-pty'); } catch (_) { ptyOk = false; }
@@ -4230,6 +4251,10 @@ function startServer() {
         : null,
       sandboxUid: CFG.paneSandboxUid,
       sandboxGid: CFG.paneSandboxGid,
+      orgContext: CFG.paneOrgContext,
+      orgWrite: CFG.paneOrgWrite,
+      credentialsFile: CFG.paneCredentialsFile,
+      passphrase: CFG.panePassphrase,
     },
     log,
     authorize: paneAuthorize,

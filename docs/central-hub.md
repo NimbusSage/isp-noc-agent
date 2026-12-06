@@ -379,8 +379,28 @@ shell on the hub, by contrast, is unrestricted, exactly like any other login the
 property of the pane, not of the account. Sign the account in by opening the tab once yourself; a pane
 that has never been signed in shows the CLI's own login prompt.
 
-**What a pane may know about the organization.** A pane's CLI can ask the hub, with the token that
-belongs to its own session (`NOC_HUB_URL`, `NOC_HUB_TOKEN`), for the context it is entitled to:
+**A personal pane is a working NOC agent.** A tech's or lead's own pane carries the organization's
+context, so the skills in `AGENTS.md` do what they say instead of stopping at a missing token: at every
+session the hub copies its encrypted credential store into that pane's `home/.noc/` (0600, owned by the
+pane account, pointed at by `NOC_CREDENTIALS_ENC` and `NOC_MCP_CONFIG`), gives the session writable
+`NOC_STATE_DIR` and `NOC_LOG_DIR` directories of its own, and sets `NOC_OPERATOR` to the handle the
+roster already knows — so `scripts/`, `node mcp-server/dist/tool-cli.js` and the Sonar tools work as they
+do on the box, and a comment is posted as the person who signed in. Nothing is transferred by hand and
+nothing goes stale: the checkout, the site pack and the store are the hub's own, re-read at every
+session. That is what "in sync" means here — the hub is the copy of record, and a laptop joins it once
+with `python3 scripts/pack.py join` (site pack, connections and the roster) so its agent works from the
+same state.
+
+The hub's control secrets are not part of that context. `HUB_*`, the webhook and governance tokens, the
+broker and every `PANE_*` value stay behind the allowlist in `server/pane.js`, and `NOC_WRITE_*` stays
+out unless the operator sets `PANE_ORG_WRITE=1`: a pane reads, analyses and comments; a device change
+remains a deliberate act on the hub, where the typed executors keep their own gates. `PANE_ORG_CONTEXT=0`
+turns the whole thing off and makes every pane read-only. The shared tab below never takes this path —
+it is an account, not a person, so it holds no credential.
+
+**What a read-only session may know.** The shared tab (and any pane with `PANE_ORG_CONTEXT=0`) can ask
+the hub, with the token that belongs to its own session (`NOC_HUB_URL`, `NOC_HUB_TOKEN`), for the context
+it is entitled to:
 
 ```bash
 python3 scripts/hub_context.py           # JSON: checkout, site pack, registered connections
@@ -389,18 +409,19 @@ python3 scripts/hub_context.py --check   # "ok", or why not
 
 The answer names the site pack's directory and size and prints the connection registry — the same table
 `scripts/resources.py list` prints, including whether a credential is configured, never the credential
-itself. That is deliberate: the hub is the only place a secret exists, so a pane (and anyone reading its
-scrollback) cannot walk away with one. The token is generated per session, is cleared when the session
-ends, and only ever opens this read-only endpoint.
+itself. A session that was given no credential can therefore still see what the organization has and
+where it lives, and cannot walk away with a value. The token is generated per session, is cleared when
+the session ends, and only ever opens this read-only endpoint.
 
 What the pane is and is not, before you turn it on:
 
 - **Private per person.** Each handle gets `<NOC_STATE_DIR>/pane/<handle>/` with its own `HOME` and
   `TMPDIR`, created 0700. The relay pipes bytes and stores no transcript; the ring buffer that replays
   the screen after a reload lives in memory and dies with the session.
-- **It cannot change a device.** The pane environment is an allowlist that always refuses
-  `NOC_WRITE_*`, the credential passphrase, hub secrets and anything secret-looking, even when
-  `PANE_ENV` names it. Device work stays with the batch agent and the gated executors.
+- **It cannot change a device by default.** The pane environment is an allowlist that refuses the
+  hub's own secrets and anything secret-looking even when `PANE_ENV` names it, and `NOC_WRITE_*` stays
+  out unless the operator turns `PANE_ORG_WRITE` on for personal panes. Device work stays with the
+  deliberate, gated paths.
 - **The CLI runs as the hub's user.** `PANE_COMMAND` is the seam for OS-level separation: point it at
   your own wrapper (for example `systemd-run --uid=<pane user> --pipe …`) if you want the pane in a
   different account, and own that unit yourself.
