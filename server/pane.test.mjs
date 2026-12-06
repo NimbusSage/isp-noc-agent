@@ -187,7 +187,9 @@ test('a tech pane gets the org context: a private store, its own state, and the 
   const env = h.ptys[0].options.env;
   assert.equal(env.NOC_PANE_CONTEXT, 'org');
   assert.equal(env.NOC_OPERATOR, 'alice', 'the roster knows who is working');
-  assert.equal(env.NOC_CREDENTIALS_ENC, '/srv/noc/mnt/home/.noc/credentials.enc');
+  assert.equal(env.NOC_CREDENTIALS_ENC, path.join('/srv/noc/mnt/home', '.noc', 'credentials.enc'));
+  assert.equal(fs.existsSync(path.join(h.dir, 'pane', 'alice', '.noc', 'credentials.enc')), true,
+    'the path the pane is told is the file the hub wrote');
   assert.equal(env.NOC_MCP_CONFIG, '/srv/noc/mnt/home/.noc/server.json');
   assert.equal(env.NOC_MCP_PASSPHRASE, 'passphrase-value');
   assert.equal(env.NOC_STATE_DIR, '/srv/noc/mnt/home/.noc/state');
@@ -197,7 +199,9 @@ test('a tech pane gets the org context: a private store, its own state, and the 
   assert.equal(env.NOC_HUB_URL, PUBLIC_URL);
   assert.equal(typeof env.NOC_HUB_TOKEN, 'string');
 
-  const nocDir = path.join(h.dir, 'pane', 'alice', 'home', '.noc');
+  // Under the sandbox the pane's HOME is its own directory, so .noc sits at its root host-side and at the
+  // namespace's home path inside it: the two names must be the same file.
+  const nocDir = path.join(h.dir, 'pane', 'alice', '.noc');
   assert.equal(fs.readFileSync(path.join(nocDir, 'credentials.enc'), 'utf8'), 'encrypted-blob', 'the pane reads a copy, never the hub store');
   const mcp = JSON.parse(fs.readFileSync(path.join(nocDir, 'server.json'), 'utf8'));
   assert.equal(mcp.credentialStore.path, '/srv/noc/mnt/home/.noc/credentials.enc');
