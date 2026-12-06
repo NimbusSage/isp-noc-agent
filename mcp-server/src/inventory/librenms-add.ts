@@ -1,6 +1,7 @@
 import { z } from 'zod/v3';
 import { Ipv4Schema, ReasonSchema } from '../security/validators.js';
 import { assertSafeBaseUrl, readResponseBodyLimited } from './librenms.js';
+import type { SnmpVersion } from './snmp-probe.js';
 
 /**
  * Add ONE device to LibreNMS.
@@ -19,11 +20,17 @@ import { assertSafeBaseUrl, readResponseBodyLimited } from './librenms.js';
  *    poller cannot tell apart. LibreNMS's refusal is surfaced verbatim.
  *  - The community comes from the environment (NOC_SNMP_COMMUNITY), never from a
  *    tool argument, and it is redacted from every message this module returns.
+ *  - The SNMP version is the caller's choice and must be the version the probe
+ *    PROVED the device answers on. airOS/airMAX radios (every `ubnt-airos`
+ *    device) answer v1 only; adding one as v2c produces exactly the device that
+ *    never polls this pre-flight exists to prevent — except LibreNMS accepts it.
  */
 
 export const LibrenmsAddSchema = z.object({
   host: Ipv4Schema,
   reason: ReasonSchema,
+  /** Must be the version the pre-flight answered on. airOS/airMAX is v1. */
+  version: z.enum(['v1', 'v2c']).default('v2c'),
   execute: z.boolean().default(false),
 });
 export type LibrenmsAdd = z.infer<typeof LibrenmsAddSchema>;
@@ -42,12 +49,12 @@ export interface LibrenmsAddOutcome {
 }
 
 /** The exact request this module will send, for the dry-run plan. Nothing secret. */
-export function librenmsAddRequestPreview(host: string): Record<string, unknown> {
+export function librenmsAddRequestPreview(host: string, version: SnmpVersion = 'v2c'): Record<string, unknown> {
   return {
     hostname: host,
     transport: 'udp',
     port: 161,
-    version: 'v2c',
+    version,
     community: '<from NOC_SNMP_COMMUNITY>',
     force_add: false,
   };
@@ -57,6 +64,7 @@ export async function postLibrenmsDevice(
   host: string,
   community: string,
   request: LibrenmsAddRequest,
+  version: SnmpVersion = 'v2c',
 ): Promise<LibrenmsAddOutcome> {
   const baseUrl = assertSafeBaseUrl(request.baseUrl);
   if (!request.token.trim()) throw new Error('LibreNMS API token is not configured');
@@ -68,7 +76,7 @@ export async function postLibrenmsDevice(
     hostname: host,
     transport: 'udp',
     port: 161,
-    version: 'v2c',
+    version,
     community,
     // Never true. See the module comment: a sysName collision is a signal, not
     // an obstacle.

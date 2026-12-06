@@ -1,6 +1,6 @@
 ---
 name: librenms
-description: Use when corroborating a tower or fiber router device via LibreNMS inventory — fetch sysName, hardware, OS, location/geolocation, or port list for a known IP — as a secondary source (not site truth) alongside MyMate and Sonar.
+description: Use when corroborating a tower or fiber router device via LibreNMS inventory — fetch sysName, hardware, OS, location/geolocation, or port list for a known IP — as a secondary source (not site truth) alongside MyMate and Sonar. Also the gated device-add path (`librenms-add-device`, SNMPv1 for airOS/airMAX).
 ---
 
 # LibreNMS — Device Inventory Corroboration
@@ -36,6 +36,21 @@ printf 'header = "X-Auth-Token: %s"\n' "$LIBRENMS_TOKEN" | curl -s -K - "$LIBREN
 ```
 
 LibreNMS `sysName` values observed: `zeta backhauls` dev 101, `zeta pppoe` reachable via `10.0.1.1`, `mikrotik theta` 102. Unknown transports (e.g., `10.0.4.1`, `10.0.3.1`) returned null — not in inventory, rely on traceroute instead.
+
+## Adding a device (gated)
+
+`librenms-add-device` is the only sanctioned add path — MCP, or
+`node mcp-server/dist/tool-cli.js librenms-add-device '<json>'`. It refuses an
+address that is already monitored, proves the device answers SNMP first, adds it
+with the version that answered, and never sets `force_add` (a sysName collision
+is surfaced for a human instead of being forced).
+
+**Pass `"version":"v1"` for every airOS/airMAX radio.** Rocket, LiteAP, Prism,
+PowerBeam and every other Ubiquiti airOS device answer SNMPv1 only: a v2c poll
+times out exactly like a wrong community, and a v2c add is accepted by LibreNMS
+and then never polls. RouterOS, Wave and servers keep the `v2c` default. SNMP
+must already be on (`snmp-config`, vendor `airos`); triage for one that still
+will not answer is `program-new-device/references/snmp-librenms.md`.
 
 ## When to Use (and Not)
 

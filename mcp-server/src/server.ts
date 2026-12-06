@@ -472,11 +472,12 @@ export class NocMcpServer {
     });
     definitions.push({
       name: 'librenms-add-device',
-      description: 'GATED LibreNMS device add for a device that already answers SNMP. Pre-flight is read-only: exact-IP lookup (refuses when the address is already monitored) and one SNMPv2c GET for sysName using NOC_SNMP_COMMUNITY — silence means no add, because LibreNMS would only create a device that never polls. The add request never sets force_add, so a sysName collision is refused by LibreNMS and reported verbatim rather than overridden. Needs NOC_WRITE_ENABLED=true, inventory.enabled with a token, a host in write scope, and execute:true. execute:false returns the plan for a device already proven to answer SNMP.',
+      description: 'GATED LibreNMS device add for a device that already answers SNMP. Pre-flight is read-only: exact-IP lookup (refuses when the address is already monitored) and one SNMP GET for sysName using NOC_SNMP_COMMUNITY at the requested version (default v2c; airOS/airMAX radios answer SNMPv1 only, so pass v1 for them), and the device is added with the version that answered — silence means no add, because LibreNMS would only create a device that never polls. The add request never sets force_add, so a sysName collision is refused by LibreNMS and reported verbatim rather than overridden. Needs NOC_WRITE_ENABLED=true, inventory.enabled with a token, a host in write scope, and execute:true. execute:false returns the plan for a device already proven to answer SNMP.',
       inputSchema: {
         type: 'object' as const,
         properties: {
           host: { type: 'string', description: 'Device management IPv4 to add' },
+          version: { type: 'string', description: 'SNMP version to prove and add with: v2c (default) | v1 (airOS/airMAX radios — SNMPv1 only)', enum: ['v1', 'v2c'] },
           reason: { type: 'string', description: 'Why this device belongs in monitoring now (audit trail)' },
           execute: { type: 'boolean', description: 'false/absent = dry-run plan; true = add' },
         },
@@ -920,8 +921,9 @@ export class NocMcpServer {
    * Add one device to LibreNMS — only after it proves it answers SNMP.
    *
    * Order is deliberate: the exact-IP lookup runs first (an address that is
-   * already monitored must never be re-added), then one SNMPv2c GET for sysName
-   * with the monitoring community. Silence ends the call with no request sent:
+   * already monitored must never be re-added), then one SNMP GET for sysName at
+   * the requested version (v1 for airOS/airMAX radios, v2c otherwise) with the
+   * monitoring community. Silence ends the call with no request sent:
    * LibreNMS accepts nearly anything and then creates a device that never polls,
    * which is the failure mode this pre-flight exists to prevent.
    *
@@ -974,13 +976,17 @@ export class NocMcpServer {
       }
 
       const probe = await snmpGetSysName(input.host, settings.settings.community, {
+        version: input.version,
         timeoutMs: Math.min(5000, Math.max(2000, this.config.inventory.lookupTimeoutMs)),
       });
-      const snmp = { answered: probe.answered, sysName: probe.sysName ?? null, error: probe.error ?? null };
+      const snmp = { version: input.version, answered: probe.answered, sysName: probe.sysName ?? null, error: probe.error ?? null };
       if (!probe.ok) {
         this.auditWith(args, { ...baseAudit, outcome: 'blocked', durationMs: Date.now() - startedAt, metadata: { reason: 'device did not answer SNMP' } });
         const why = redactCommunity(probe.error ?? 'no response', settings.settings.community);
-        return { content: [{ type: 'text', text: `Not added: ${input.host} did not answer SNMPv2c with the monitoring community (${why}). Enable SNMP first with snmp-config (vendor mikrotik|airos|wave), then retry — LibreNMS would otherwise create a device that never polls.` }], isError: true };
+        const v1Hint = input.version === 'v2c'
+          ? ' airOS/airMAX radios answer SNMPv1 only: if this is one, retry with version v1.'
+          : ' airOS/airMAX expects SNMPv1, so the version is not the problem here: check that SNMP is enabled and the community/poller allow list covers this poller.';
+        return { content: [{ type: 'text', text: `Not added: ${input.host} did not answer SNMP${input.version} with the monitoring community (${why}). Enable SNMP first with snmp-config (vendor mikrotik|airos|wave), then retry — LibreNMS would otherwise create a device that never polls.${v1Hint}` }], isError: true };
       }
 
       if (input.execute !== true) {
@@ -989,7 +995,7 @@ export class NocMcpServer {
           wouldAdd: true,
           host: input.host,
           snmp,
-          request: librenmsAddRequestPreview(input.host),
+          request: librenmsAddRequestPreview(input.host, input.version),
           note: 'execute was not true: dry-run plan only, nothing added. The device answered SNMP with the monitoring community, which is the precondition for adding it.',
         }, null, 2) }] };
       }
@@ -1007,7 +1013,7 @@ export class NocMcpServer {
         baseUrl: this.config.inventory.libreNmsBaseUrl,
         token,
         timeoutMs: this.config.inventory.lookupTimeoutMs,
-      });
+      }, input.version);
       if (result.status !== 'added') {
         this.auditWith(args, { ...baseAudit, outcome: 'error', durationMs: Date.now() - startedAt, metadata: { reason: result.message.slice(0, 200) } });
         return { content: [{ type: 'text', text: `LibreNMS refused to add ${input.host}: ${redactCommunity(result.message, settings.settings.community)}. force_add was not used: a sysName collision or a discovery failure needs a human decision, not an override.` }], isError: true };
@@ -1019,6 +1025,7 @@ export class NocMcpServer {
       const payload = {
         added: true,
         host: input.host,
+        version: input.version,
         deviceId: result.deviceId,
         message: result.message,
         snmp,

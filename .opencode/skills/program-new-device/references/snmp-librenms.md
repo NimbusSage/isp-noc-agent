@@ -45,11 +45,22 @@ through the internet, the device sees the poller as the public source address of
 the edge that NATs it, not a private one — that is the address the community
 list and the firewall rule must allow.
 
-## 4. SNMP version
+## 4. SNMP version — airOS/airMAX is ALWAYS v1
 
-Many UBNT/airOS radios and older devices answer **v1 only**; a v2c-only poll
-fails with a timeout that looks identical to a wrong community. Set the version
-per device in LibreNMS (`v1` for those), not globally.
+**Org rule: every Ubiquiti airOS/airMAX radio is registered in LibreNMS as SNMP
+`v1`.** Rocket, LiteAP, Prism, PowerBeam, NanoBeam — if it is a `ubnt-airos`
+device, it is v1. Do not try v2c "to check first" and do not go looking at the
+community: a v2c poll of a v1 agent times out exactly like a wrong community,
+and a v2c add is ACCEPTED by LibreNMS and then never polls.
+
+- Prove it: `snmp-config snmp-verify` (vendor `airos`) reports SNMP enabled, or a
+  `librenms-add-device` pre-flight with `"version":"v1"` returns the sysName.
+- Add it: `librenms-add-device` with `"version":"v1"` — the pre-flight probes v1
+  and the device is added with that same version. Fix an existing wrong entry's
+  version per device in the LibreNMS UI; never set a global default.
+- Non-airos devices (RouterOS, Wave/WaveOS, servers) are `v2c`.
+
+If v1 times out too, the version is not the problem: work steps 1-3 and 5.
 
 ## 5. Firewall on the router in front of the device
 

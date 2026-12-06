@@ -174,11 +174,18 @@ GUI Settings page order (rows visible): `HTTPS Server Port`, `SNMP Agent`,
 
 ## LibreNMS + MyMate registration
 
-- **LibreNMS** `POST <LIBRENMS_URL>/api/v0/devices` (address from
-  `python3 scripts/resources.py get librenms`; token through a stdin curl config as in the
-  `librenms` skill) with
-  `{"hostname":"<ip>","version":"v2c","community":"<snmp-community>"}` carried the
-  full config (auto `os: airos-af60`, sysName from SNMP).
+- **LibreNMS** — the gated `librenms-add-device` tool is the only add path
+  (`node mcp-server/dist/tool-cli.js librenms-add-device
+  '{"host":"<ip>","version":"v1","reason":"<why>","execute":true}'`; address from
+  `python3 scripts/resources.py get librenms`). Never hand-roll a
+  `POST <LIBRENMS_URL>/api/v0/devices`.
+  **airOS/airMAX is SNMPv1, always:** Rocket, LiteAP, Prism, PowerBeam — every
+  Ubiquiti airOS device answers v1 only, and a v2c poll of one times out exactly
+  like a wrong community (LibreNMS then accepts the device and never polls it).
+  Order: `snmp-config snmp-enable` (vendor `airos`) so SNMP is on, then
+  `librenms-add-device` with `"version":"v1"` — it probes v1 first and adds the
+  device with that same version (auto `os: airos`, sysName from SNMP). RouterOS,
+  Wave and servers keep the `v2c` default.
 - **MyMate** login flow (mymate skill): Sanctum + Origin/Referer + CSRF.
   `POST /api/sites {name,latitude,longitude}` works for new in-town sites
   (`kind:"other"`). `POST /api/devices {name,mgmt_ip,poll_method:
