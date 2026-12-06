@@ -244,6 +244,7 @@ NocAgent/
 │   ├── handoff.py                            # Shift handoff in one command: what is claimed, what just happened, what is queued (stdlib only)
 │   ├── harness_setup.py                      # Harness portability setup for NocAgent (stdlib only, Python 3.9+)
 │   ├── hermetic_env.py                       # Import this from any test that runs git: it removes repository-local GIT_* variables
+│   ├── hub_context.py                        # Print the organizational context this pane session is allowed to use
 │   ├── hub_tls.py                            # Trusted HTTPS for the central hub, issued over ACME DNS-01
 │   ├── install.sh                            # Deploy NocAgent at ANY path (no hardcoded install location)
 │   ├── inventory_resolve.mjs                 # Resolve a radio/site name to device IDs + management IPs with MyMate's server-side device search…

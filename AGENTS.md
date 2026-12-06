@@ -22,7 +22,9 @@ AI agent for an ISP NOC: automates ticket analysis, triage and resolution (goal:
 
 - Every address, host name and ID written in a skill is a placeholder or an example. It is never this organization's real resource.
 - This organization's own services (UISP, LibreNMS, MyMate, Oxidized, Sonar, its sheets) are in a registry: `python3 scripts/resources.py get <name>` prints one, `python3 scripts/resources.py list` shows all. Device and topology data live in `site-pack/` (`devices.md`, `topology/`).
-- If `get` says a resource is not registered, stop and ask the operator for it (in a batch, return `needs_human`). Never take the address from a skill example, another system's device list, DNS or a guess, and never send a credential to an address that is not registered. You may suggest a candidate you found; using it needs the operator's yes.
+- Inside a hub pane (`NOC_PANE=1`) the session is read-only and holds no secret: `python3 scripts/hub_context.py` prints the checkout, the site pack and the registered connections that session may use (names and locations, never a value).
+
+If `get` says a resource is not registered, stop and ask the operator for it (in a batch, return `needs_human`). Never take the address from a skill example, another system's device list, DNS or a guess, and never send a credential to an address that is not registered. You may suggest a candidate you found; using it needs the operator's yes.
 - Register, change or remove a resource (`resources.py set`, `unset`, `migrate --write`) only when the operator asks in this conversation. Batch runs never do.
 - `<name>` in angle brackets is a placeholder: replace it with a looked-up value before you run the command. Any other address in a skill is an example.
 

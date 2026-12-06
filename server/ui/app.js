@@ -1195,6 +1195,7 @@ const PANE_MOUSE_OFF = /\x1b\[\?(?:1000|1002|1003)l/g;
 
 function paneAgentName(id) {
   if (id === 'opencode') return 'OpenCode';
+  if (id === 'shared') return 'NOC agent (shared)';
   if (id === 'freebuff') return 'Freebuff';
   return String(id || 'agent').replace(/(^|-)([a-z0-9])/g, (_m, dash, ch) => (dash ? ' ' : '') + ch.toUpperCase());
 }
@@ -1300,10 +1301,16 @@ function paneRenderCover() {
   const fallback = s && s.ended
     ? { title: 'Session ended', body: PANE_EXIT_TEXT.exit, button: 'Start a new session', note: '' }
     : { title: 'Your own agent, your own session',
-      body: 'A private terminal on the hub, running the team\'s agent CLI in a directory only you can see. '
-        + 'Nothing it shows is stored on the hub and no other tech can attach to it.',
+      body: s && s.shared
+        ? 'The team\'s own agent account, signed in once on the hub, in the same read-only sandbox as every '
+          + 'pane: the checkout is read-only, the secrets are masked and a device write has no credential to '
+          + 'use. Use it when you would rather not spend your own quota.'
+        : 'A private terminal on the hub, running the team\'s agent CLI in a directory only you can see. '
+          + 'Nothing it shows is stored on the hub and no other tech can attach to it.',
       button: 'Open ' + name, note: '' };
   const coverData = s && s.cover ? s.cover : fallback;
+  // The title carries the state, so "it failed" does not look the same as "it is starting".
+  cover.dataset.state = s.opening ? 'opening' : (s.ended ? 'ended' : 'idle');
   $('pane-cover-title').textContent = coverData.title;
   $('pane-cover-text').textContent = coverData.body;
   const open = $('pane-open');
@@ -1337,6 +1344,10 @@ function paneBuildTabs() {
   if (!info.enabled) return;
   for (const agent of (info.agents || [])) {
     const session = state.pane.agents[agent.id];
+    const label = agent.label || paneAgentName(agent.id);
+    const children = [el('span', { class: 'tab-dot', 'aria-hidden': 'true' }), el('span', { text: label })];
+    // The shared tab is the team's own account: say so on the tab, not only in the cover text.
+    if (agent.shared) children.push(el('span', { class: 'tab-badge', text: 'read-only' }));
     tabs.appendChild(el('button', {
       type: 'button',
       class: 'pane-tab',
@@ -1344,8 +1355,11 @@ function paneBuildTabs() {
       'aria-selected': state.pane.active === agent.id ? 'true' : 'false',
       'data-agent': agent.id,
       'data-tone': paneTone(session),
+      title: agent.shared
+        ? 'The team account, signed in once on the hub. Runs in the read-only sandbox: no secrets, no device writes.'
+        : undefined,
       onclick: () => paneSelect(agent.id, { connect: true }),
-    }, el('span', { class: 'tab-dot', 'aria-hidden': 'true' }), el('span', { text: paneAgentName(agent.id) })));
+    }, ...children));
   }
 }
 
@@ -1658,6 +1672,7 @@ function paneConnect(id) {
       session.opening = false;
       session.status = 'ready';
       session.ended = false;
+      session.shared = Boolean(frame.shared);
       session.everReady = true;
       session.workspace = frame.workspace || '';
       session.cover = null;
@@ -1680,9 +1695,10 @@ function paneConnect(id) {
       session.ended = true;
       session.status = 'ended';
       session.opening = false;
+      const codeNote = reason === 'exit' && Number.isFinite(frame.code) && frame.code !== 0 ? ` It exited with code ${frame.code}.` : '';
       session.cover = {
         title: 'Session ended',
-        body: (PANE_EXIT_TEXT[reason] || 'The session ended.') + ' Your directory and anything you saved in it are still yours.',
+        body: (PANE_EXIT_TEXT[reason] || 'The session ended.') + codeNote + ' Your directory and anything you saved in it are still yours.',
         button: 'Start a new session',
         note: reason === 'shutdown' ? 'The hub is restarting; wait a moment first.' : '',
       };

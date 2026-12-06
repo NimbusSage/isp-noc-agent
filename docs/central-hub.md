@@ -361,6 +361,38 @@ It also requires the Google sign-in below: the pane is a WebSocket, and a browse
 on one, so the signed session cookie is the only credential it accepts. Without sign-in the check
 refuses to start with `PANE_ENABLED` set, rather than fall back to the token box.
 
+**A shared account for techs who would rather not spend their own quota.** Sign the team's CLI in once
+in one directory and name it:
+
+```bash
+# .env
+# PANE_SHARED_HOME=/srv/noc/home/team    # must sit inside PANE_SANDBOX_ROOT
+```
+
+That adds one more tab, `NOC agent (shared)`, next to the personal ones, and every session on it runs in
+that one home, so the login is done once. It is the same sandbox as every other pane — read-only
+checkout, masked secrets, unprivileged user, private `/tmp` — which is what makes it safe to hand out:
+the shared account can read the organization's work, and has no credential with which to change a device,
+post to Sonar or reach the hub's own login. The audit line for those sessions carries `"shared": true`
+next to the handle, so the operator can see who used the team account. The same account used from a
+shell on the hub, by contrast, is unrestricted, exactly like any other login there: the sandbox is a
+property of the pane, not of the account. Sign the account in by opening the tab once yourself; a pane
+that has never been signed in shows the CLI's own login prompt.
+
+**What a pane may know about the organization.** A pane's CLI can ask the hub, with the token that
+belongs to its own session (`NOC_HUB_URL`, `NOC_HUB_TOKEN`), for the context it is entitled to:
+
+```bash
+python3 scripts/hub_context.py           # JSON: checkout, site pack, registered connections
+python3 scripts/hub_context.py --check   # "ok", or why not
+```
+
+The answer names the site pack's directory and size and prints the connection registry — the same table
+`scripts/resources.py list` prints, including whether a credential is configured, never the credential
+itself. That is deliberate: the hub is the only place a secret exists, so a pane (and anyone reading its
+scrollback) cannot walk away with one. The token is generated per session, is cleared when the session
+ends, and only ever opens this read-only endpoint.
+
 What the pane is and is not, before you turn it on:
 
 - **Private per person.** Each handle gets `<NOC_STATE_DIR>/pane/<handle>/` with its own `HOME` and
