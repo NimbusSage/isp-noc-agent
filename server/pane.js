@@ -14,8 +14,9 @@
  * hold beyond that is a per-member scope the roster decides (scripts/team.py `set-pane`): `read` gets the
  * organization's read credentials, `write` adds the device-write flags, `admin` adds a writable checkout
  * for repo and site-pack work. The scope is resolved here, at session start, and the hub never accepts
- * one above the person's role. A viewer's pane and the shared account tab are always read-only. Reads of
- * the checkout are the point; writes are the person's own workspace (or, for admin, their own clone).
+ * one above the person's role. A viewer's pane is always read-only, and the shared account tab is always
+ * read-scope: it gets the organization's read credentials, never a write flag or an exact-device binding.
+ * Reads of the checkout are the point; writes are the person's own workspace (or, for admin, their own clone).
  *
  * With `PANE_SANDBOX=1` that model is enforced by the kernel, not by convention: each session starts
  * through deploy/pane-sandbox.sh, which builds a private mount namespace holding a read-only checkout
@@ -97,12 +98,14 @@ function sandboxAgentCommand(command, opts) {
 
 // The pane's environment, by allowlist. TERM/HOME/USER/TMPDIR are set below, never taken from the hub's
 // own environment. Nothing matching PANE_ENV_DENY can be forwarded, not even when PANE_ENV names it: the
-// write flags, the credential passphrase and the hub's own secrets stay out of a pane by construction.
-// A personal pane is a working NOC agent, so it also gets the organization's own service credentials: the
-// ones a tech needs to read a device, a ticket, a route or a sheet. The hub's control secrets never travel
-// with them -- no HUB_*, webhook, governance, broker or pane setting -- and the device-write flags stay out
-// unless the operator turns PANE_ORG_WRITE on. A viewer's pane and the shared account tab never take this
-// path at all: they keep the read-only sandbox and the `NOC_HUB_TOKEN` context instead.
+// hub's own secrets stay out of the allowlist by construction, and the organization's credentials are
+// added afterwards only for a pane that has an org context.
+// A tech's or lead's pane is a working NOC agent, so it also gets the organization's own service
+// credentials: the ones a tech needs to read a device, a ticket, a route or a sheet. The shared account
+// tab takes the same path, always in read scope, so the team's one signed-in CLI works as it does on the
+// box. The hub's control secrets never travel with them -- no HUB_*, webhook, governance, broker or pane
+// setting -- and the device-write flags stay out of a read pane. A viewer's pane never takes this path:
+// it keeps the read-only sandbox and the `NOC_HUB_TOKEN` context instead.
 const PANE_ORG_PREFIX = [
   'SONAR_', 'LIBRENMS_', 'MYMATE_', 'UISP_', 'OXIDIZED_', 'GOOGLE_', 'SHEETS_',
   'BTEST_', 'WAVE_GUI_', 'HETRIXTOOLS_', 'TEMP_OSPF_', 'RF_', 'NOC_SNMP_', 'NOC_MIKROTIK_', 'NOC_UBNT_',
@@ -130,7 +133,8 @@ function orgEnv(srcEnv, opts = {}) {
 // read tools use (and never the customer CPE pools or the exact-device bindings, which only the gated
 // writes need); a write pane gets the whole store; an admin pane gets an untouched copy. Both scoped
 // variants drop credentials tagged `user:<someone-else>`, so a personal pool stays personal even though
-// everyone's copy is encrypted with the shared passphrase.
+// everyone's copy is encrypted with the shared passphrase. The shared account tab passes no handle, which
+// drops every `user:*` credential: it is an account, not a person, and must not carry one tech's pool.
 const READ_DEVICE_TYPES = new Set(['mikrotik-ssh', 'mikrotik-rest', 'ubnt-airos', 'ubnt-wave', 'ubnt-uisp']);
 
 function filterStore(store, scope, handle) {
@@ -310,7 +314,7 @@ function createPane(opts) {
    * Workspace + private home for one person, created 0700 the first time they open a pane. An agent that
    * names its own `home` (the shared NOC account pane) keeps every session in that one directory instead,
    * so the account is signed in there once. It is the same sandbox either way: the checkout stays
-   * read-only and the secrets stay masked.
+   * read-only and the hub's own secrets stay masked; the pane's scoped store lives in its own `.noc`.
    */
   function prepareWorkspace(handle, agent) {
     const shared = Boolean(agent && agent.home);
@@ -336,8 +340,9 @@ function createPane(opts) {
   }
 
   /**
-   * The organization's own context for one personal pane: the credential store limited to this session's
-   * scope (never a link to the hub's, so a session cannot change what the next one reads), the MCP config
+   * The organization's own context for one working pane (a person's, or the shared account): the
+   * credential store limited to this session's scope (never a link to the hub's, so a session cannot
+   * change what the next one reads), the MCP config
    * that points at that copy, and the state and log directories a run writes to. It all lives in the
    * pane's own home, which the sandbox already binds writable; the checkout stays read-only and the hub's
    * `.env` stays masked. Rebuilt at every session, so a rotated credential -- or a scope a lead just
@@ -553,15 +558,20 @@ function createPane(opts) {
     const visibleHome = sandbox ? path.join(sandbox.mount, 'home') : home;
     const visibleRepo = sandbox ? path.join(sandbox.mount, 'repo') : null;
     const visibleNode = sandbox ? path.join(sandbox.mount, 'node') : null;
-    // Only a personal pane of a tech or a lead is a working NOC agent. A viewer's pane and the shared
-    // account tab run read-only: they are not that person's own work, so they hold no credential.
-    const org = Boolean(cfg.orgContext) && !agent.shared && (role === 'tech' || role === 'lead');
-    const scope = org ? scopeFor(handle, role) : 'read';
+    // A tech's or lead's pane is a working NOC agent, and so is the shared account tab: it runs in the
+    // team's own home (signed in once) and needs the organization's read credentials to do a task. It is
+    // always `read`, whatever the opener's role or stored scope: no device-write flags and no
+    // exact-device bindings, so every gated write still needs a personal pane allowed to plan it. A
+    // viewer's pane stays credential-free and asks the hub for read-only context instead.
+    const org = Boolean(cfg.orgContext) && (role === 'tech' || role === 'lead');
+    const scope = agent.shared ? 'read' : (org ? scopeFor(handle, role) : 'read');
     // The directory that IS this pane's HOME in the mode it runs in: the pane root under the sandbox
     // (the wrapper binds it at <mount>/home), the private home without one. `.noc` and an admin clone
     // both sit here, so the path the environment names is the same file the hub wrote.
     const orgHome = sandbox ? root : home;
-    const orgContext = org ? await prepareOrgContext(orgHome, visibleHome, scope, handle) : null;
+    // The shared account is not a person: an empty handle drops every personal (`user:*`) pool from its
+    // copy, and keeps that copy the same whoever opens the tab.
+    const orgContext = org ? await prepareOrgContext(orgHome, visibleHome, scope, agent.shared ? '' : handle) : null;
     const env = paneEnv(process.env, {
       home: visibleHome,
       tmp: sandbox ? '/tmp' : tmp,

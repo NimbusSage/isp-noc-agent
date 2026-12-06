@@ -350,27 +350,43 @@ test('the store filter keeps only the scope and never another person\'s credenti
   assert.equal(filterStore(data, 'admin', 'alice'), data, 'admin is the untouched store');
 });
 
-test('the shared tab stays read-only, with no store and no passphrase', async () => {
-  const store = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'pane-store-')), 'credentials.enc');
-  fs.writeFileSync(store, 'encrypted-blob');
+test('the shared tab carries the hub\'s read-only credentials, never a write', async () => {
+  const store = storeFixture();
   const sharedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pane-shared-'));
   const agents = [
     { id: 'freebuff', label: 'freebuff', command: 'fake-agent', args: [] },
     { id: 'shared', label: 'NOC agent (shared)', command: 'fake-agent', args: [], home: sharedHome, shared: true },
   ];
-  const h = await harness({ agents, orgContext: true, credentialsFile: store, passphrase: 'passphrase-value' });
+  // A lead with an admin scope still gets a read-only tab: the shared account is not that person.
+  const h = await harness({
+    roles: { alice: 'lead' }, agents, orgContext: true, credentialsFile: store.file, passphrase: PASSPHRASE,
+    memberScope: () => 'admin',
+  });
 
-  const shared = connect(h.port, { handle: 'bob', agent: 'shared' });
+  const shared = connect(h.port, { handle: 'alice', agent: 'shared' });
   const sharedReady = await frames(shared).until((f) => f.t === 'ready', 'shared ready');
   assert.equal(sharedReady.shared, true);
-  assert.equal(sharedReady.context, 'readonly');
+  assert.equal(sharedReady.context, 'org', 'the shared account works like a session on the box');
+  assert.equal(sharedReady.scope, 'read', 'the shared account never writes');
   const sharedEnv = h.ptys[0].options.env;
-  assert.equal(typeof sharedEnv.NOC_HUB_TOKEN, 'string', 'a read-only session asks the hub instead');
-  assert.equal(sharedEnv.NOC_MCP_PASSPHRASE, undefined);
-  assert.equal(sharedEnv.NOC_CREDENTIALS_ENC, undefined);
-  assert.equal(fs.existsSync(path.join(sharedHome, '.noc')), false, 'the shared account keeps no credential');
+  assert.equal(sharedEnv.NOC_PANE_CONTEXT, 'org');
+  assert.equal(sharedEnv.NOC_PANE_SCOPE, 'read');
+  assert.equal(sharedEnv.NOC_OPERATOR, 'alice', 'a post is still the person who opened the tab');
+  assert.equal(typeof sharedEnv.NOC_HUB_TOKEN, 'string');
+  assert.equal(sharedEnv.NOC_MCP_PASSPHRASE, PASSPHRASE);
+  assert.equal(sharedEnv.NOC_CREDENTIALS_ENC, path.join(sharedHome, '.noc', 'credentials.enc'));
+  for (const name of ['NOC_WRITE_POE', 'NOC_WRITE_ALLOWED_HOSTS']) {
+    assert.equal(sharedEnv[name], undefined, `${name} never reaches the shared account`);
+  }
+
+  const scoped = readStore(path.join(sharedHome, '.noc', 'credentials.enc'), PASSPHRASE).data;
+  assert.deepEqual(scoped.deviceTypes.map((g) => g.deviceType).sort(), ['mikrotik-ssh', 'ubnt-wave'],
+    'the shared account gets the infrastructure pools, not customer CPE');
+  assert.deepEqual(scoped.deviceTypes.find((g) => g.deviceType === 'mikrotik-ssh').credentials.map((c) => c.name), ['infra'],
+    'no personal pool travels into the shared account');
+  assert.equal(scoped.exactDeviceCredentials.length, 0, 'exact bindings are only for the gated writes');
   await h.close();
-  fs.rmSync(path.dirname(store), { recursive: true, force: true });
+  fs.rmSync(store.dir, { recursive: true, force: true });
   fs.rmSync(sharedHome, { recursive: true, force: true });
 });
 

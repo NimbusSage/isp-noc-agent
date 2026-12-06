@@ -565,15 +565,17 @@ function collectChecks(env, opts = {}) {
     : path.join(cfg.stateDir, 'pane');
   // The shared account pane: the team's own agent CLI is signed in once in this directory, and a tech
   // who does not want to spend their own quota opens a session against it. Opt-in, and it runs in the
-  // same sandbox as every other pane (read-only checkout, masked secrets, unprivileged user), so it can
-  // read the organization's work but cannot change the hub, reach a credential or write a device.
+  // same sandbox as every other pane (read-only checkout, masked hub secrets, unprivileged user). It gets
+  // the same read-scope organization context as a personal pane -- service credentials and a filtered
+  // copy of the store -- but never the device-write flags or exact-device bindings.
   cfg.paneSharedHome = envStr(env, 'PANE_SHARED_HOME')
     ? path.resolve(REPO_ROOT, envStr(env, 'PANE_SHARED_HOME'))
     : '';
-  // A personal pane is a working NOC agent, not a viewer: the tech already signed in to the hub, so the
-  // pane gets the organization's own context the hub holds -- the site pack in the checkout it reads, a copy
-  // of the encrypted credential store (refreshed at every session), its own state and log directories, and
-  // the handle the team roster knows. A viewer's pane and the shared tab stay read-only and secret-free.
+  // A tech's or lead's pane is a working NOC agent, not a viewer: the tech already signed in to the hub, so
+  // the pane gets the organization's own context the hub holds -- the site pack in the checkout it reads, a
+  // copy of the encrypted credential store (refreshed at every session), its own state and log directories,
+  // and the handle the team roster knows. The shared account tab gets the same context in read scope; a
+  // viewer's pane stays secret-free.
   cfg.paneOrgContext = !['0', 'false', 'no', 'off'].includes(String(envStr(env, 'PANE_ORG_CONTEXT') || '').toLowerCase());
   // PANE_ORG_WRITE is a three-way switch now that the roster carries a per-member pane scope: unset
   // means the roster (or the role default) decides, 1 means every personal pane gets write, and 0 turns
@@ -689,7 +691,7 @@ function collectChecks(env, opts = {}) {
           args: [...base.args], home: cfg.paneSharedHome, shared: true,
         });
         if (!cfg.paneSandbox) {
-          add('WARN', 'PANE_SHARED_HOME', 'set without PANE_SANDBOX: the shared account would run outside the read-only sandbox');
+          add('WARN', 'PANE_SHARED_HOME', 'set without PANE_SANDBOX: the shared account would run outside the read-only sandbox, with the credential passphrase in its environment');
         } else {
           const inside = path.relative(cfg.paneSandboxRoot, cfg.paneSharedHome);
           if (!inside || inside.startsWith('..') || path.isAbsolute(inside)) {
@@ -697,7 +699,7 @@ function collectChecks(env, opts = {}) {
           } else {
             try {
               fs.mkdirSync(cfg.paneSharedHome, { recursive: true, mode: 0o700 });
-              add('PASS', 'PANE_SHARED_HOME', `shared ${base.id} account in ${path.basename(cfg.paneSharedHome)}: read-only checkout, no secrets`);
+              add('PASS', 'PANE_SHARED_HOME', `shared ${base.id} account in ${path.basename(cfg.paneSharedHome)}: read-only checkout, read-scope credentials`);
             } catch (err) {
               add('FAIL', 'PANE_SHARED_HOME', `cannot create it (${err.code || 'error'})`);
             }
@@ -716,7 +718,7 @@ function collectChecks(env, opts = {}) {
         const writePolicy = cfg.paneOrgWriteMode === 'off' ? 'device writes are off for every pane (PANE_ORG_WRITE=0)'
           : cfg.paneOrgWriteMode === 'on' ? 'every personal pane gets the device-write flags (PANE_ORG_WRITE=1)'
             : 'the roster pane scope decides: read, write, or admin';
-        add('PASS', 'PANE_ORG_CONTEXT', `a personal pane gets a private copy of the credential store, filed to its scope, and its own state; ${writePolicy}`);
+        add('PASS', 'PANE_ORG_CONTEXT', `a tech or lead pane (including the shared account, always read) gets a private copy of the credential store, filed to its scope, and its own state; ${writePolicy}`);
       }
     } else {
       add('PASS', 'PANE_ORG_CONTEXT', 'off: every pane is read-only and holds no secret');
