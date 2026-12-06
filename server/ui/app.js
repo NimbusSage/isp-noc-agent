@@ -18,6 +18,11 @@ const SIGNIN_ERRORS = {
   claims: 'Your Google account could not be verified for this hub. Use your company account.',
   code: 'That sign-in link was incomplete. Start again.',
   start: 'The hub could not start the sign-in. Check its configuration.',
+  connect_email: 'You approved a different Google account than the one signed in to the hub. Start again and choose your own account.',
+  connect_role: 'Only a tech or lead can connect a Google account for their pane.',
+  connect_no_token: 'Google did not return offline access. Remove the hub from your Google permissions and connect again.',
+  connect_scope: 'The consent did not include both Calendar and Sheets access. Connect again and leave every requested permission on.',
+  connect_store: 'The hub could not save the Google connection. Ask a lead to check the hub log.',
 };
 
 const STATUS_LABEL = {
@@ -44,6 +49,7 @@ const VIEWS = [
   { id: 'security', label: 'Security', icon: 'shield', min: 'tech', title: 'Suspected injections', sub: 'Tickets whose text tried to instruct the agent, with who delivered them.' },
   { id: 'agent', label: 'Agent', icon: 'terminal', min: 'tech', title: 'Your agent', sub: 'A private terminal on the hub: your workspace, your session, your context.' },
   { id: 'board', label: 'Board', icon: 'board', title: 'Board', sub: 'A shared whiteboard for one incident: what we learned, what we suspect, what we do next.' },
+  { id: 'settings', label: 'Settings', icon: 'gear', title: 'Settings and connections', sub: 'Connect your own services once; the hub fills in the rest.' },
   { id: 'arcade', label: 'Arcade', icon: 'game', title: 'Arcade', sub: 'Three small games for between tickets. Scores are yours, nothing here is operational.' },
   { id: 'roster', label: 'Team', icon: 'people', min: 'lead', title: 'Team and access', sub: 'Who signs in as what, what their pane may do, and the tokens their agents use.' },
 ];
@@ -75,6 +81,7 @@ const state = {
   arcade: null,
   board: { list: [], board: null, id: null, stream: null, editing: null, pending: false },
   pane: { info: null, active: null, agents: {}, prefill: null },
+  settings: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -113,6 +120,7 @@ const ICONS = {
   terminal: 'M4 5h16v14H4zM7.5 10l2.5 2-2.5 2M12.5 14h4',
   game: 'M8 6h8a5 5 0 0 1 4.6 7l-1 2.4a2.4 2.4 0 0 1-4 .6L14 14h-4l-1.6 2a2.4 2.4 0 0 1-4-.6L3.4 13A5 5 0 0 1 8 6zM8.5 10v2M7.5 11h2M15 10.5h.01M16.5 12h.01',
   board: 'M4 5h16v14H4zM4 9.5h16M9.5 9.5V19',
+  gear: 'M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM19.4 13.5l1.7 1-2 3.4-1.9-.7a7.4 7.4 0 0 1-1.7 1l-.3 2h-4l-.3-2a7.4 7.4 0 0 1-1.7-1l-1.9.7-2-3.4 1.7-1a7.6 7.6 0 0 1 0-2l-1.7-1 2-3.4 1.9.7a7.4 7.4 0 0 1 1.7-1l.3-2h4l.3 2a7.4 7.4 0 0 1 1.7 1l1.9-.7 2 3.4-1.7 1a7.6 7.6 0 0 1 0 2z',
 };
 
 function icon(name) {
@@ -284,6 +292,7 @@ function setView(id, arg) {
   if (view.id === 'agent') renderAgent();
   if (view.id === 'board') renderBoard(arg);
   else if (state.board.stream && state.view !== 'board') boardClose();
+  if (view.id === 'settings') loadSettings();
   if (view.id === 'arcade') renderArcade();
   if (view.id === 'roster') loadRoster();
 }
@@ -401,6 +410,7 @@ function refreshCurrent() {
   if (state.view === 'sites') return renderSites();
   if (state.view === 'security') return renderSecurity();
   if (state.view === 'arcade') return loadArcade().then(paintArcade);
+  if (state.view === 'settings') return loadSettings();
   if (state.view === 'roster') return loadRoster();
   return Promise.resolve();
 }
@@ -1075,6 +1085,273 @@ async function renderSecurity(select) {
 }
 
 // ---------------------------------------------------------------------------
+// Settings: your own connections, and what the hub provides
+// ---------------------------------------------------------------------------
+
+const SETTINGS_REASON = {
+  no_passphrase: 'The hub has no credential passphrase yet, so it cannot store personal tokens. Ask a lead to set NOC_MCP_PASSPHRASE, then restart the service.',
+  no_store_path: 'The hub has no path for its member connection store. Ask a lead to check NOC_MEMBER_SECRETS_ENC.',
+  store_unreadable: 'The hub could not read its member connection store. Ask a lead to check NOC_MCP_PASSPHRASE and the encrypted file.',
+  unavailable: 'Personal connections are not available on this hub right now.',
+};
+
+async function loadSettings() {
+  try {
+    state.settings = await api('/api/v1/settings');
+    renderSettings();
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    setStatus('Could not load your settings: ' + err.message);
+  }
+}
+
+function setupStep(title, severity, label, detail) {
+  return el('li', { class: 'setup-step' },
+    el('div', { class: 'setup-step-head' }, el('strong', null, title), badge(severity, label)),
+    el('p', { class: 'muted small', text: detail }));
+}
+
+function renderSettings() {
+  const s = state.settings;
+  if (!s) return;
+  fillFacts($('settings-who'), [
+    ['Handle', text(s.handle)],
+    ['Role', text(s.role)],
+    ['Roster email', s.email || 'not linked (ask a lead)'],
+    ['Agent pane', s.agent && s.agent.pane_enabled ? s.agent.scope : 'off'],
+  ]);
+  $('settings-agent-note').textContent = s.agent && s.agent.pane_enabled
+    ? 'The Agent tab is a private terminal on the hub. Open it once and sign in there; that login stays in your own pane home, not in this page.'
+    : 'The agent pane is not enabled on this hub.';
+
+  const sonar = s.sonar || { connected: false };
+  const mymate = s.mymate || { connected: false };
+  const google = s.google || { connected: false };
+  const shared = s.shared || [];
+  const sharedReady = shared.filter((item) => item.status === 'ready').length;
+  const stepState = (connected) => (connected ? ['ok', 'done'] : (s.can_connect ? ['warn', 'to do'] : ['info', 'not needed']));
+  $('setup-steps').replaceChildren(
+    setupStep('Connect Sonar', ...(sonar.connected ? ['ok', 'done'] : stepState(false)),
+      sonar.connected
+        ? 'Your comments, categories and bounces post as ' + (sonar.email || 'you') + '.'
+        : (s.can_connect
+          ? 'Paste a personal access token below so your work is attributed to you. It takes about a minute.'
+          : 'A viewer reads and analyses; only a tech or lead posts to Sonar.')),
+    setupStep('Connect MyMate', ...(mymate.connected ? ['ok', 'done'] : stepState(false)),
+      mymate.connected
+        ? 'Monitor changes and notes are made as ' + (mymate.user || 'you') + '.'
+        : (s.can_connect
+          ? 'Use your own MyMate login so changes there show your account.'
+          : 'A viewer does not change the monitor.')),
+    setupStep('Connect Google', ...(google.connected ? ['ok', 'done'] : (s.can_connect && s.google_connect && s.google_connect.available ? ['warn', 'to do'] : ['info', 'not available'])),
+      google.connected
+        ? 'Calendar and Sheets act as ' + (google.email || 'your Google account') + '.'
+        : (s.google_connect && s.google_connect.available
+          ? 'Grant Calendar and Sheets once so they act as you, not the shared account.'
+          : 'Google consent is not configured on this hub.')),
+    setupStep('Team tools', 'ok', 'provided',
+      sharedReady + ' of ' + shared.length + ' shared services are ready from the hub; there is nothing for you to configure.'),
+    setupStep('Sign in to your agent', 'info', 'once',
+      s.agent && s.agent.pane_enabled
+        ? 'Open the Agent tab and sign in the first time you use it. It stays signed in for that pane.'
+        : 'The agent pane is off on this hub.'),
+  );
+
+  $('sonar-status').replaceChildren(badge(sonar.connected ? 'ok' : 'warn', sonar.connected ? 'connected' : 'not connected'));
+  const storeReady = Boolean(s.store && s.store.ready);
+  const note = $('sonar-store-note');
+  let noteText = '';
+  if (!storeReady) noteText = SETTINGS_REASON[s.store && s.store.reason] || SETTINGS_REASON.unavailable;
+  else if (!s.sonar_base_url) noteText = 'The hub has no Sonar URL configured, so it cannot verify a token. Ask a lead to register Sonar.';
+  note.textContent = noteText;
+  show(note, Boolean(noteText));
+
+  show($('sonar-connected'), Boolean(sonar.connected));
+  show($('sonar-form'), !sonar.connected);
+  if (sonar.connected) {
+    fillFacts($('sonar-facts'), [
+      ['Signed in as', (sonar.name ? sonar.name + ' · ' : '') + (sonar.email || 'unknown')],
+      ['Connected', sonar.connected_at ? timeAgo(sonar.connected_at) + ' ago' : '—'],
+      ['Roster check', sonar.verified ? 'email matches' : (s.email_linked ? 'not verified' : 'roster email not linked')],
+    ]);
+  }
+
+  $('sonar-token-name').textContent = 'NOC hub - ' + s.handle;
+  const link = $('sonar-link');
+  if (s.sonar_base_url) {
+    link.href = s.sonar_base_url + '/profile';
+    link.textContent = 'your Sonar profile';
+  } else {
+    link.removeAttribute('href');
+    link.textContent = 'your Sonar profile (address not configured)';
+  }
+  const canConnect = Boolean(s.can_connect) && storeReady && Boolean(s.sonar_base_url) && !sonar.connected;
+  $('sonar-token').disabled = !canConnect;
+  $('sonar-save').disabled = !canConnect;
+
+  // MyMate: a personal login, verified by an actual login before it is stored.
+  $('mymate-status').replaceChildren(badge(mymate.connected ? 'ok' : 'warn', mymate.connected ? 'connected' : 'not connected'));
+  const mymateNote = $('mymate-store-note');
+  const mymateNoteText = !storeReady
+    ? (SETTINGS_REASON[s.store && s.store.reason] || SETTINGS_REASON.unavailable)
+    : (!s.can_connect ? 'Only a tech or lead can connect a MyMate account.' : '');
+  mymateNote.textContent = mymateNoteText;
+  show(mymateNote, Boolean(mymateNoteText));
+  show($('mymate-connected'), Boolean(mymate.connected));
+  show($('mymate-form'), !mymate.connected);
+  if (mymate.connected) {
+    fillFacts($('mymate-facts'), [
+      ['MyMate login', mymate.user || 'unknown'],
+      ['Connected', mymate.connected_at ? timeAgo(mymate.connected_at) + ' ago' : '—'],
+    ]);
+  }
+  const mymateCan = Boolean(s.can_connect) && storeReady && !mymate.connected;
+  $('mymate-user').disabled = !mymateCan;
+  $('mymate-password').disabled = !mymateCan;
+  $('mymate-save').disabled = !mymateCan;
+
+  // Google: a real incremental consent, separate from the dashboard session.
+  $('google-status').replaceChildren(badge(google.connected ? 'ok' : 'warn', google.connected ? 'connected' : 'not connected'));
+  const googleAvailable = Boolean(s.google_connect && s.google_connect.available);
+  const googleNote = $('google-note');
+  let googleNoteText = '';
+  if (!storeReady) googleNoteText = SETTINGS_REASON[s.store && s.store.reason] || SETTINGS_REASON.unavailable;
+  else if (!s.can_connect) googleNoteText = 'Only a tech or lead can connect a Google account.';
+  else if (!googleAvailable) googleNoteText = 'The hub has no Google sign-in configured, so it cannot request your consent.';
+  googleNote.textContent = googleNoteText;
+  show(googleNote, Boolean(googleNoteText));
+  show($('google-connected'), Boolean(google.connected));
+  show($('google-form'), !google.connected);
+  if (google.connected) {
+    fillFacts($('google-facts'), [
+      ['Google account', google.email || 'unknown'],
+      ['Connected', google.connected_at ? timeAgo(google.connected_at) + ' ago' : '—'],
+    ]);
+  }
+  $('google-connect').disabled = !(s.can_connect && googleAvailable && !google.connected);
+
+  const body = $('shared-body');
+  clear(body);
+  for (const item of shared) {
+    body.appendChild(el('tr', null,
+      el('td', null, text(item.label)),
+      el('td', { class: 'muted small' }, text(item.used_for)),
+      el('td', null, badge(item.status === 'ready' ? 'ok' : 'warn', item.status === 'ready' ? 'ready' : 'missing')),
+      el('td', { class: 'muted small' }, text(item.note, ''))));
+  }
+}
+
+async function connectSonar() {
+  const input = $('sonar-token');
+  const token = input.value.trim();
+  show($('sonar-error'), false);
+  if (!token) {
+    $('sonar-error').textContent = 'Paste the token Sonar showed you.';
+    show($('sonar-error'), true);
+    return;
+  }
+  const button = $('sonar-save');
+  button.disabled = true;
+  button.textContent = 'Checking…';
+  try {
+    const out = await api('/api/v1/settings/sonar', { method: 'POST', body: { token } });
+    input.value = '';
+    if (state.settings) state.settings.sonar = out.sonar;
+    renderSettings();
+    toast('Sonar connected');
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    $('sonar-error').textContent = (err.payload && err.payload.detail) || ('Could not connect: ' + err.message);
+    show($('sonar-error'), true);
+  } finally {
+    button.textContent = 'Connect Sonar';
+    button.disabled = !(state.settings && state.settings.can_connect && state.settings.store.ready
+      && state.settings.sonar_base_url && !(state.settings.sonar && state.settings.sonar.connected));
+  }
+}
+
+async function disconnectSonar() {
+  if (!confirm('Disconnect your Sonar token from this hub? Your panes fall back to the team token.')) return;
+  show($('sonar-disconnect-error'), false);
+  try {
+    const out = await api('/api/v1/settings/sonar', { method: 'DELETE' });
+    if (state.settings) state.settings.sonar = out.sonar;
+    renderSettings();
+    toast('Sonar disconnected');
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    $('sonar-disconnect-error').textContent = (err.payload && err.payload.detail) || ('Could not disconnect: ' + err.message);
+    show($('sonar-disconnect-error'), true);
+  }
+}
+
+async function connectMyMate() {
+  const userInput = $('mymate-user');
+  const passInput = $('mymate-password');
+  const user = userInput.value.trim();
+  const password = passInput.value;
+  show($('mymate-error'), false);
+  if (!user || !password) {
+    $('mymate-error').textContent = 'Enter the email and password you use for MyMate.';
+    show($('mymate-error'), true);
+    return;
+  }
+  const button = $('mymate-save');
+  button.disabled = true;
+  button.textContent = 'Checking…';
+  try {
+    const out = await api('/api/v1/settings/mymate', { method: 'POST', body: { user, password } });
+    passInput.value = '';
+    userInput.value = '';
+    if (state.settings) state.settings.mymate = out.mymate;
+    renderSettings();
+    toast('MyMate connected');
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    $('mymate-error').textContent = (err.payload && err.payload.detail) || ('Could not connect: ' + err.message);
+    show($('mymate-error'), true);
+  } finally {
+    button.textContent = 'Connect MyMate';
+    button.disabled = !(state.settings && state.settings.can_connect && state.settings.store.ready
+      && !(state.settings.mymate && state.settings.mymate.connected));
+  }
+}
+
+async function disconnectMyMate() {
+  if (!confirm('Disconnect your MyMate account from this hub? Your panes fall back to the shared account.')) return;
+  show($('mymate-disconnect-error'), false);
+  try {
+    const out = await api('/api/v1/settings/mymate', { method: 'DELETE' });
+    if (state.settings) state.settings.mymate = out.mymate;
+    renderSettings();
+    toast('MyMate disconnected');
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    $('mymate-disconnect-error').textContent = (err.payload && err.payload.detail) || ('Could not disconnect: ' + err.message);
+    show($('mymate-disconnect-error'), true);
+  }
+}
+
+function connectGoogle() {
+  location.assign('/auth/google/connect');
+}
+
+async function disconnectGoogle() {
+  if (!confirm('Disconnect your Google account from this hub? Calendar and Sheets fall back to the team file.')) return;
+  show($('google-disconnect-error'), false);
+  try {
+    const out = await api('/api/v1/settings/google', { method: 'DELETE' });
+    if (state.settings) state.settings.google = out.google;
+    renderSettings();
+    toast('Google disconnected');
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    $('google-disconnect-error').textContent = (err.payload && err.payload.detail) || ('Could not disconnect: ' + err.message);
+    show($('google-disconnect-error'), true);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Team + tokens (lead only)
 // ---------------------------------------------------------------------------
 
@@ -1113,6 +1390,24 @@ async function loadMembers() {
     const email = el('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'data-field': 'email', size: '24' });
     email.value = member.email || '';
     row.appendChild(el('td', null, email));
+    // A personal connection belongs to that person: a lead sees only whether it is connected and can
+    // remove it during offboarding. No value ever leaves the hub.
+    const connectionCell = (connected, field) => {
+      const cell = el('td');
+      if (connected) {
+        cell.append(badge('ok', 'connected'));
+        cell.append(el('button', {
+          type: 'button', class: 'link', text: 'disconnect',
+          onclick: () => disconnectMemberConnection(member.handle, field),
+        }));
+      } else {
+        cell.append(el('span', { class: 'muted small', text: '—' }));
+      }
+      return cell;
+    };
+    row.appendChild(connectionCell(member.sonar_connected, 'sonar'));
+    row.appendChild(connectionCell(member.mymate_connected, 'mymate'));
+    row.appendChild(connectionCell(member.google_connected, 'google'));
     const active = el('input', { type: 'checkbox', 'data-field': 'active', 'aria-label': 'Active' });
     active.checked = member.active !== false;
     row.appendChild(el('td', null, active));
@@ -1152,6 +1447,24 @@ async function saveMember(row, member) {
     $('members-error').textContent = (err.payload && err.payload.detail)
       ? err.payload.detail
       : 'Could not save ' + member.handle + ': ' + err.message;
+    show($('members-error'), true);
+  }
+}
+
+const CONNECTION_LABEL = { sonar: 'Sonar', mymate: 'MyMate', google: 'Google' };
+
+async function disconnectMemberConnection(handle, field) {
+  const label = CONNECTION_LABEL[field] || field;
+  if (!confirm('Disconnect ' + handle + '\'s personal ' + label + ' connection from this hub? Their panes fall back to the team account.')) return;
+  try {
+    await api('/api/v1/members/' + encodeURIComponent(handle) + '/connections/' + encodeURIComponent(field), { method: 'DELETE' });
+    await loadRoster();
+    setStatus('Disconnected ' + handle + ' from ' + label + '.');
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    $('members-error').textContent = (err.payload && err.payload.detail)
+      ? err.payload.detail
+      : 'Could not disconnect ' + handle + ': ' + err.message;
     show($('members-error'), true);
   }
 }
@@ -2432,6 +2745,14 @@ document.addEventListener('DOMContentLoaded', () => {
   $('claim-ticket').addEventListener('keydown', (event) => { if (event.key === 'Enter') claim(); });
   $('handoff-button').addEventListener('click', handoff);
   $('token-button').addEventListener('click', issueToken);
+  $('sonar-save').addEventListener('click', connectSonar);
+  $('sonar-token').addEventListener('keydown', (event) => { if (event.key === 'Enter') connectSonar(); });
+  $('sonar-disconnect').addEventListener('click', disconnectSonar);
+  $('mymate-save').addEventListener('click', connectMyMate);
+  $('mymate-password').addEventListener('keydown', (event) => { if (event.key === 'Enter') connectMyMate(); });
+  $('mymate-disconnect').addEventListener('click', disconnectMyMate);
+  $('google-connect').addEventListener('click', connectGoogle);
+  $('google-disconnect').addEventListener('click', disconnectGoogle);
   $('member-add').addEventListener('click', addMember);
   $('member-name').addEventListener('keydown', (event) => { if (event.key === 'Enter') addMember(); });
   $('token-handle').addEventListener('keydown', (event) => { if (event.key === 'Enter') issueToken(); });

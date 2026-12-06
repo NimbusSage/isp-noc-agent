@@ -108,6 +108,7 @@ function sandboxAgentCommand(command, opts) {
 // it keeps the read-only sandbox and the `NOC_HUB_TOKEN` context instead.
 const PANE_ORG_PREFIX = [
   'SONAR_', 'LIBRENMS_', 'MYMATE_', 'UISP_', 'OXIDIZED_', 'GOOGLE_', 'SHEETS_',
+  'CALENDAR_', 'TRACKER_', 'DISPATCH_',
   'BTEST_', 'WAVE_GUI_', 'HETRIXTOOLS_', 'TEMP_OSPF_', 'RF_', 'NOC_SNMP_', 'NOC_MIKROTIK_', 'NOC_UBNT_',
 ];
 const PANE_ORG_EXACT = new Set([
@@ -583,6 +584,35 @@ function createPane(opts) {
     });
     if (orgContext) {
       Object.assign(env, orgEnv(process.env, { write: scope !== 'read' }));
+      // What this person connected for their own agent (Sonar, MyMate) replaces the organization's value
+      // for the same name. Only their own session takes it: the shared account tab passes no handle and
+      // keeps the team connections.
+      if (cfg.memberEnv && !agent.shared) {
+        try {
+          const mine = await cfg.memberEnv(handle);
+          if (mine && typeof mine === 'object') {
+            for (const [name, value] of Object.entries(mine)) {
+              if (typeof value === 'string' && value) env[name] = value;
+            }
+          }
+        } catch (err) {
+          log('Pane member connection unavailable', { error: err && err.message });
+        }
+      }
+      // A per-person Google refresh token becomes a private OAuth file in this pane's own .noc; the
+      // hook returns the file paths the Google scripts read. The shared account tab never takes it.
+      if (cfg.memberFiles && !agent.shared) {
+        try {
+          const files = await cfg.memberFiles(handle, { dir: orgContext.nocDir, visibleDir: orgContext.visibleNoc });
+          if (files && typeof files === 'object') {
+            for (const [name, value] of Object.entries(files)) {
+              if (typeof value === 'string' && value) env[name] = value;
+            }
+          }
+        } catch (err) {
+          log('Pane member files unavailable', { error: err && err.message });
+        }
+      }
       env.NOC_PANE_CONTEXT = 'org';
       env.NOC_PANE_SCOPE = scope;
       env.NOC_CREDENTIALS_ENC = path.join(orgContext.visibleNoc, 'credentials.enc');

@@ -52,6 +52,47 @@ can still force the question install-wide: `1` gives every personal pane at leas
 writes off for all of them, unset lets the roster decide. A roster change is audited in the hub log and
 takes effect on that person's next pane.
 
+## Connect your own accounts (dashboard)
+
+With the hub's Google sign-in on, each tech or lead connects their own accounts once from **Settings**.
+A viewer sees the status but cannot connect.
+
+**Sonar.** Open the **Sonar** card, follow the link to your Sonar profile, choose **Personal Access
+Tokens**, **Create Personal Access Token**, and name it (the card suggests `NOC hub - <handle>`). Copy
+the token, paste it, and press **Connect Sonar**. The hub asks Sonar who the token belongs to and refuses
+it when the address behind it is not the roster email on your handle.
+
+**MyMate.** Enter the email and password you use for MyMate and press **Connect MyMate**. The hub signs
+in with them first and only stores them after MyMate accepts the login. When you later change a monitor
+or add a note, MyMate records your account, not a shared NOC login; MyMate's own permissions for that
+account apply.
+
+**Google.** Press **Connect Google** and approve the consent screen with the same work account you use
+for the hub. Dashboard sign-in proves who you are; it does not let the hub call Google APIs for you, so
+this second consent is what lets Calendar and Sheets work run as you. It requests Calendar events and
+read access, Sheets, and read-only Drive, and asks for offline access so the hub can refresh it later.
+Revoke it any time with **Disconnect**, or at `myaccount.google.com/permissions`.
+
+After that your own agent panes use your connections from their next start (a pane that is already open
+keeps what it started with; reopen it). Sonar comments, categories and bounces carry your name and
+Sonar's permissions; MyMate changes show your account; Calendar and tracker writes use your Google
+grant through an owner-only OAuth file in that pane's `home/.noc`. Batch runs and the shared account tab
+keep the team connections, which is why the shared tab posts as the team account rather than as the
+person who opened it. No value is ever returned by the API or shown on any page: a card shows the
+address or login that was verified, when it was connected, and a **Disconnect** button.
+
+A lead can see **Sonar**, **MyMate** and **Google** status on the Team page and disconnect a member
+there during offboarding; that removes the hub's copy only. A Sonar token still exists in Sonar until
+the member or a Sonar admin revokes it there, MyMate keeps its own sessions, and a Google grant is
+revoked at `myaccount.google.com/permissions`. The copies live in
+`mcp-server/config/member-secrets.enc` (0600, NOCENC2, keyed by `NOC_MCP_PASSPHRASE`), beside — never
+inside — the device credential store, and the hub's `.env` and that file are masked from the pane
+sandbox.
+
+LibreNMS, UISP and HetrixTools are team services: the hub holds one read-mostly account for each and
+every pane uses it, so there is nothing personal to connect. The Settings page lists which of them this
+hub has configured, without showing a value.
+
 ## Where to host the pack
 
 The pack is your organization's operating knowledge, so treat it as confidential: it holds service addresses, the device table, network topology, naming conventions, calendar names and the roster, and it can hold a golden eval set, which is built from real tickets (subjects and short snippets from your ticketing system) and may contain customer details.
