@@ -2437,6 +2437,11 @@ test('settings: MyMate credentials are verified by a real login and scoped to th
     });
     assert.equal(wrong.status, 400);
 
+    const someoneElse = await api(s, 'POST', '/api/v1/settings/mymate', {
+      token: tokens.tom.token, body: { user: 'ada@example.com', password: 'good-mymate-pass' }, // secret-scan:allow(fake credential fixture for an offline test)
+    });
+    assert.equal(someoneElse.status, 403, 'a tech cannot attach another person\'s MyMate account');
+
     const saved = await api(s, 'POST', '/api/v1/settings/mymate', {
       token: tokens.tom.token, body: { user: 'tom@example.com', password: 'good-mymate-pass' }, // secret-scan:allow(fake credential fixture for an offline test)
     });

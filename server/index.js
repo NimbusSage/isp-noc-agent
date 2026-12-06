@@ -3728,8 +3728,7 @@ function createApp() {
     const verified = await sonarMe(token);
     if (!verified.ok) return res.status(verified.status).json({ error: verified.error, detail: verified.detail });
     const handle = req.broker.handle;
-    const member = memberEntry(handle, { env: process.env, repoRoot: REPO_ROOT }) || {};
-    const rosterEmail = normEmail(member.email);
+    const rosterEmail = normEmail((memberEntry(handle, { env: process.env, repoRoot: REPO_ROOT }) || {}).email);
     if (rosterEmail && verified.me.email !== rosterEmail) {
       return res.status(403).json({
         error: 'token_email_mismatch',
@@ -3769,6 +3768,14 @@ function createApp() {
     const password = typeof body.password === 'string' ? body.password : '';
     if (!/^\S{3,254}$/.test(user) || !password || password.length > 512 || /[\r\n]/.test(password)) {
       return res.status(400).json({ error: 'invalid_credentials', detail: 'Enter the email and password you use to sign in to MyMate.' });
+    }
+    const member = memberEntry(req.broker.handle, { env: process.env, repoRoot: REPO_ROOT }) || {};
+    const rosterEmail = normEmail(member.email);
+    if (rosterEmail && user.toLowerCase() !== rosterEmail) {
+      return res.status(403).json({
+        error: 'mymate_email_mismatch',
+        detail: 'Use the MyMate account for ' + rosterEmail + ', the address on your roster handle, so changes are attributed to you.',
+      });
     }
     const verified = await mymateLogin(user, password);
     if (!verified.ok) return res.status(verified.status).json({ error: verified.error, detail: verified.detail });
