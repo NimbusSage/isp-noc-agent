@@ -13,6 +13,9 @@
 #                      logs/pane (other people's sessions). The pane has no path to a secret at all, so
 #                      a prompt cannot talk it into one.
 #   /srv/noc/mnt/home  that tech's own directory, writable, and the only writable thing besides /tmp.
+#   /srv/noc/mnt/repo/site-pack
+#                      writable for an admin pane only (PANE_SANDBOX_RW): the organization's own data,
+#                      never the code the service runs. Every path is checked to be inside the checkout.
 #   /srv/noc/mnt/node  the hub's own node installation, read-only: the agent CLIs are node programs with
 #                      `#!/usr/bin/env node`, and they live under the hub's home where the pane user cannot
 #                      go. Binding just that tree is what lets a pane start at all.
@@ -112,6 +115,30 @@ if [ -n "${PANE_SANDBOX_BINDS:-}" ]; then
     [ -d "$host_path" ] || { echo "pane-sandbox: bind source is not a directory" >&2; exit 66; }
     mkdir -p "$guest_path"
     mount --bind -o ro "$host_path" "$guest_path"
+  done
+  IFS=$old_ifs
+fi
+
+# An admin pane may change the organization data: the hub asks for the site pack (or another directory
+# inside the checkout) to be rebound writable. The code stays read-only; a guest path outside the
+# checkout, or a host path outside the repository, is refused.
+if [ -n "${PANE_SANDBOX_RW:-}" ]; then
+  old_ifs=$IFS
+  IFS=";"
+  for pair in $PANE_SANDBOX_RW; do
+    [ -n "$pair" ] || continue
+    host_path=${pair%%=*}
+    guest_path=${pair#*=}
+    case "$guest_path" in
+      "$root"/repo/?*) : ;;
+      *) echo "pane-sandbox: writable guest path is outside $root/repo" >&2; exit 64 ;;
+    esac
+    case "$host_path" in
+      "$repo"/?*) : ;;
+      *) echo "pane-sandbox: writable host path is outside the repository" >&2; exit 64 ;;
+    esac
+    [ -d "$host_path" ] || { echo "pane-sandbox: writable source is not a directory" >&2; exit 66; }
+    mount --bind "$host_path" "$guest_path"
   done
   IFS=$old_ifs
 fi

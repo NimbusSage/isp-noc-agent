@@ -10,10 +10,12 @@
  *
  * Isolation model (model A): every person gets a PRIVATE pty, a PRIVATE workspace and a PRIVATE home, so
  * conversations, session files and credentials never cross between techs (the relay never stores a
- * transcript: it only pipes bytes). The pane's environment is an allowlist that structurally cannot carry
- * the write flags or the credential passphrase, so no device write can be planned or executed from inside
- * a pane even if a prompt tries. Reads of the checkout are the point; writes are the person's own
- * workspace.
+ * transcript: it only pipes bytes). The pane's environment is an allowlist, and what a personal pane may
+ * hold beyond that is a per-member scope the roster decides (scripts/team.py `set-pane`): `read` gets the
+ * organization's read credentials, `write` adds the device-write flags, `admin` adds a writable checkout
+ * for repo and site-pack work. The scope is resolved here, at session start, and the hub never accepts
+ * one above the person's role. A viewer's pane and the shared account tab are always read-only. Reads of
+ * the checkout are the point; writes are the person's own workspace (or, for admin, their own clone).
  *
  * With `PANE_SANDBOX=1` that model is enforced by the kernel, not by convention: each session starts
  * through deploy/pane-sandbox.sh, which builds a private mount namespace holding a read-only checkout
@@ -26,6 +28,9 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { execFileSync } = require('child_process');
+
+const { PANE_SCOPES, paneScopeFor, clampScope } = require('./roster');
 
 const PANE_TERM = 'xterm-256color';
 const PANE_PATH = '/ws/pane';
@@ -103,7 +108,7 @@ const PANE_ORG_PREFIX = [
   'BTEST_', 'WAVE_GUI_', 'HETRIXTOOLS_', 'TEMP_OSPF_', 'RF_', 'NOC_SNMP_', 'NOC_MIKROTIK_', 'NOC_UBNT_',
 ];
 const PANE_ORG_EXACT = new Set([
-  'NOC_CREDENTIALS_ENC', 'NOC_MCP_PASSPHRASE', 'NOC_READ_ALLOWED_HOSTS', 'NOC_SITE_PACK_DIR',
+  'NOC_CREDENTIALS_ENC', 'NOC_MCP_PASSPHRASE', 'NOC_READ_ALLOWED_HOSTS',
 ]);
 const PANE_ORG_DENY = /^(HUB_|WEBHOOK|GOVERNANCE|BROKER|PANE_)/;
 const PANE_ORG_WRITE = /^NOC_WRITE_/;
@@ -119,6 +124,71 @@ function orgEnv(srcEnv, opts = {}) {
     out[name] = value;
   }
   return out;
+}
+
+// What a scoped pane may reach in the credential store. A read pane gets the infrastructure pools the
+// read tools use (and never the customer CPE pools or the exact-device bindings, which only the gated
+// writes need); a write pane gets the whole store; an admin pane gets an untouched copy. Both scoped
+// variants drop credentials tagged `user:<someone-else>`, so a personal pool stays personal even though
+// everyone's copy is encrypted with the shared passphrase.
+const READ_DEVICE_TYPES = new Set(['mikrotik-ssh', 'mikrotik-rest', 'ubnt-airos', 'ubnt-wave', 'ubnt-uisp']);
+
+function filterStore(store, scope, handle) {
+  if (scope === 'admin') return store;
+  const own = 'user:' + String(handle || '').toLowerCase();
+  const mine = (credential) => {
+    const tags = Array.isArray(credential && credential.tags)
+      ? credential.tags.map((tag) => String(tag).toLowerCase()) : [];
+    const personal = tags.filter((tag) => tag.startsWith('user:'));
+    return personal.length === 0 || personal.includes(own);
+  };
+  const groups = (Array.isArray(store.deviceTypes) ? store.deviceTypes : [])
+    .filter((group) => group && (scope === 'write' || READ_DEVICE_TYPES.has(String(group.deviceType))))
+    .map((group) => ({
+      ...group,
+      credentials: (Array.isArray(group.credentials) ? group.credentials : []).filter(mine),
+    }))
+    .filter((group) => group.credentials.length > 0);
+  const kept = new Set(groups.map((group) => group.deviceType));
+  const pools = {};
+  for (const [deviceType, value] of Object.entries(store.pools || {})) {
+    if (kept.has(deviceType)) pools[deviceType] = value;
+  }
+  return {
+    ...store,
+    deviceTypes: groups,
+    exactDeviceCredentials: scope === 'write' && Array.isArray(store.exactDeviceCredentials)
+      ? store.exactDeviceCredentials : [],
+    pools,
+  };
+}
+
+/**
+ * Write the credential store this session may hold. An admin pane gets the store byte for byte; a
+ * read or write pane gets a filtered copy, re-encrypted with the same passphrase, so nothing outside
+ * its scope is in the file at all. When the copy cannot be scoped (no passphrase, unreadable store),
+ * the pane gets NO store rather than a broader one: an analysis that cannot reach a device is a
+ * visible limitation, a credential above the person's scope is not.
+ */
+async function writeScopedStore(srcFile, destFile, opts) {
+  const { scope, handle, passphrase, log } = opts;
+  if (scope === 'admin') {
+    fs.copyFileSync(srcFile, destFile);
+    fs.chmodSync(destFile, 0o600);
+    return true;
+  }
+  if (!passphrase) return false;
+  try {
+    const { readStore, encryptStore } = await import('../scripts/cred_store.mjs');
+    const { data } = readStore(srcFile, passphrase);
+    const image = encryptStore(filterStore(data, scope, handle), passphrase, 'v2');
+    fs.writeFileSync(destFile, image, { mode: 0o600 });
+    fs.chmodSync(destFile, 0o600);
+    return true;
+  } catch (err) {
+    log('Pane credential store could not be scoped', { error: err && err.message });
+    return false;
+  }
 }
 
 const PANE_ENV_EXACT = new Set([
@@ -266,13 +336,14 @@ function createPane(opts) {
   }
 
   /**
-   * The organization's own context for one personal pane: a copy of the encrypted credential store (never a
-   * link to the hub's, so a session cannot change what the next one reads), the MCP config that points at
-   * that copy, and the state and log directories a run writes to. It all lives in the pane's own home,
-   * which the sandbox already binds writable; the checkout stays read-only and the hub's `.env` stays
-   * masked. Copied at every session, so a rotated credential is in the pane the next time it opens.
+   * The organization's own context for one personal pane: the credential store limited to this session's
+   * scope (never a link to the hub's, so a session cannot change what the next one reads), the MCP config
+   * that points at that copy, and the state and log directories a run writes to. It all lives in the
+   * pane's own home, which the sandbox already binds writable; the checkout stays read-only and the hub's
+   * `.env` stays masked. Rebuilt at every session, so a rotated credential -- or a scope a lead just
+   * lowered -- is what the pane finds the next time it opens.
    */
-  function prepareOrgContext(orgHome, visibleHome) {
+  async function prepareOrgContext(orgHome, visibleHome, scope, handle) {
     // `orgHome` is the directory that is this pane's HOME in the mode it runs in (the pane root under the
     // sandbox, the person's home without one), so `.noc` sits where `$HOME` leads and the namespace path
     // the environment names is the same file the hub just wrote.
@@ -280,10 +351,14 @@ function createPane(opts) {
     const visibleNoc = path.join(visibleHome, '.noc');
     fs.mkdirSync(nocDir, { recursive: true, mode: 0o700 });
     const owned = [];
+    const storeFile = path.join(nocDir, 'credentials.enc');
+    let store = false;
     try {
-      fs.copyFileSync(cfg.credentialsFile, path.join(nocDir, 'credentials.enc'));
-      fs.chmodSync(path.join(nocDir, 'credentials.enc'), 0o600);
-      owned.push(path.join(nocDir, 'credentials.enc'));
+      fs.rmSync(storeFile, { force: true });
+      store = await writeScopedStore(cfg.credentialsFile, storeFile, {
+        scope, handle, passphrase: cfg.passphrase, log,
+      });
+      if (store) owned.push(storeFile);
     } catch (_) { /* an install without a store still analyses; the tool says why */ }
     // `NOC_MCP_CONFIG` is the MCP server's own config file, and its paths are the namespace's: the pane has
     // no other name for this directory.
@@ -302,7 +377,39 @@ function createPane(opts) {
         for (const file of owned) fs.chownSync(file, cfg.sandboxUid, cfg.sandboxGid);
       } catch (err) { log('Pane org context chown failed', { error: err && err.message }); }
     }
-    return { nocDir, visibleNoc };
+    return { nocDir, visibleNoc, store };
+  }
+
+  /**
+   * An admin pane's own checkout: a clone in the person's home, never the checkout the service runs from.
+   * It exists so a lead's pane can edit the repo and the site pack and push a branch through the normal
+   * remote-and-review process. Created once, refreshed from the hub checkout (read-only inside the
+   * namespace) at each session, never fetched over the network with a hub credential.
+   */
+  function prepareAdminCheckout(home) {
+    const dest = path.join(home, 'nocagent');
+    try {
+      if (!fs.existsSync(path.join(dest, '.git'))) {
+        fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
+        execFileSync('git', ['clone', '--quiet', '--no-hardlinks', repoRoot, dest], { timeout: 120000 });
+        // Pushes go where the team's pushes go, not back into the read-only checkout.
+        try {
+          const url = execFileSync('git', ['-C', repoRoot, 'remote', 'get-url', 'origin'],
+            { encoding: 'utf8', timeout: 20000 }).trim();
+          if (url) execFileSync('git', ['-C', dest, 'remote', 'set-url', 'origin', url], { timeout: 20000 });
+          else execFileSync('git', ['-C', dest, 'remote', 'remove', 'origin'], { timeout: 20000 });
+        } catch (_) { /* no origin: the clone is still useful for patches */ }
+      } else {
+        execFileSync('git', ['-C', dest, 'fetch', '--quiet', repoRoot], { timeout: 60000 });
+      }
+      if (cfg.sandbox && cfg.sandboxUid != null) {
+        execFileSync('chown', ['-R', cfg.sandboxUid + ':' + cfg.sandboxGid, dest], { timeout: 120000 });
+      }
+      return dest;
+    } catch (err) {
+      log('Pane admin checkout unavailable', { error: err && err.message });
+      return null;
+    }
   }
 
   function kill(session, reason) {
@@ -408,6 +515,7 @@ function createPane(opts) {
       home: session.home,
       shared: session.shared,
       context: session.context,
+      scope: session.scope,
       sandboxed: session.sandboxed,
       agent: session.agent,
       agent_label: session.agentLabel,
@@ -416,7 +524,19 @@ function createPane(opts) {
     if (screen) send(session, { t: 'd', d: screen });
   }
 
-  function startSession(handle, role, ws, requestedAgent) {
+  /** What a personal pane's session may hold: the roster's per-member scope, clamped to the role. */
+  function scopeFor(handle, role) {
+    const mode = cfg.orgWriteMode || (cfg.orgWrite === true ? 'on' : cfg.orgWrite === false ? 'off' : 'auto');
+    if (mode === 'off') return 'read';
+    const fromRoster = typeof cfg.memberScope === 'function' ? cfg.memberScope(handle, role) : null;
+    if (PANE_SCOPES.includes(fromRoster)) {
+      const scope = clampScope(role, fromRoster);
+      return mode === 'on' && role !== 'viewer' && scope === 'read' ? 'write' : scope;
+    }
+    return paneScopeFor(handle, role, { repoRoot, writeMode: mode });
+  }
+
+  async function startSession(handle, role, ws, requestedAgent) {
     const agent = agentById.get(String(requestedAgent)) || agentById.get(defaultAgent);
     if (!agent) throw new Error('no agent is configured for this pane');
     const key = agentKey(handle, agent.id);
@@ -436,7 +556,12 @@ function createPane(opts) {
     // Only a personal pane of a tech or a lead is a working NOC agent. A viewer's pane and the shared
     // account tab run read-only: they are not that person's own work, so they hold no credential.
     const org = Boolean(cfg.orgContext) && !agent.shared && (role === 'tech' || role === 'lead');
-    const orgContext = org ? prepareOrgContext(sandbox ? root : home, visibleHome) : null;
+    const scope = org ? scopeFor(handle, role) : 'read';
+    // The directory that IS this pane's HOME in the mode it runs in: the pane root under the sandbox
+    // (the wrapper binds it at <mount>/home), the private home without one. `.noc` and an admin clone
+    // both sit here, so the path the environment names is the same file the hub wrote.
+    const orgHome = sandbox ? root : home;
+    const orgContext = org ? await prepareOrgContext(orgHome, visibleHome, scope, handle) : null;
     const env = paneEnv(process.env, {
       home: visibleHome,
       tmp: sandbox ? '/tmp' : tmp,
@@ -447,15 +572,46 @@ function createPane(opts) {
       nodeBin: visibleNode ? path.join(visibleNode, 'bin') : undefined,
     });
     if (orgContext) {
-      Object.assign(env, orgEnv(process.env, { write: Boolean(cfg.orgWrite) }));
+      Object.assign(env, orgEnv(process.env, { write: scope !== 'read' }));
       env.NOC_PANE_CONTEXT = 'org';
+      env.NOC_PANE_SCOPE = scope;
       env.NOC_CREDENTIALS_ENC = path.join(orgContext.visibleNoc, 'credentials.enc');
       env.NOC_MCP_CONFIG = path.join(orgContext.visibleNoc, 'server.json');
       env.NOC_STATE_DIR = path.join(orgContext.visibleNoc, 'state');
       env.NOC_LOG_DIR = path.join(orgContext.visibleNoc, 'logs');
+      // The site pack lives inside the checkout the pane reads, never at the hub's host path (which the
+      // sandbox does not mount). An admin pane works on its own clone instead.
+      if (visibleRepo || repoRoot) env.NOC_SITE_PACK_DIR = path.join(visibleRepo || repoRoot, 'site-pack');
+      if (scope === 'admin' && prepareAdminCheckout(orgHome)) {
+        env.NOC_PANE_REPO = path.join(visibleHome, 'nocagent');
+        env.NOC_SITE_PACK_DIR = path.join(env.NOC_PANE_REPO, 'site-pack');
+      }
+      // A lead's pane also changes the organization's own data: the sandbox rebinds the live site pack
+      // writable (never the code), so a roster or settings change made in the pane is the hub's. The pack
+      // is handed to the pane account first, because the hub's checkout is root-owned and a mount cannot
+      // grant a permission the files do not have.
+      if (sandbox && scope === 'admin') {
+        const hostPack = path.join(sandbox.repo, 'site-pack');
+        try {
+          if (fs.statSync(hostPack).isDirectory()) {
+            // Group write, not ownership: the hub stays the owner (so git and the service keep working),
+            // and the pane account reaches the pack through its own group.
+            if (cfg.sandboxUid != null) {
+              try {
+                execFileSync('chgrp', ['-R', cfg.sandboxGid, hostPack], { timeout: 120000 });
+                execFileSync('chmod', ['-R', 'g+rwX', hostPack], { timeout: 120000 });
+              } catch (err) {
+                log('Pane site pack is not writable by the pane account', { error: err && err.message });
+              }
+            }
+            env.PANE_SANDBOX_RW = hostPack + '=' + path.join(sandbox.mount, 'repo', 'site-pack');
+          }
+        } catch (_) { /* an install without a site pack has nothing to rebind */ }
+      }
       if (cfg.passphrase) env.NOC_MCP_PASSPHRASE = cfg.passphrase;
     } else {
       env.NOC_PANE_CONTEXT = 'readonly';
+      env.NOC_PANE_SCOPE = 'read';
     }
     if (cfg.hubUrl) {
       try { env.NOC_HUB_URL = String(typeof cfg.hubUrl === 'function' ? cfg.hubUrl() : cfg.hubUrl); } catch (_) { /* the script reports it */ }
@@ -496,7 +652,7 @@ function createPane(opts) {
     }
     const session = {
       handle, key, role, agent: agent.id, agentLabel: agent.label, shared: Boolean(agent.shared),
-      context: orgContext ? 'org' : 'readonly',
+      context: orgContext ? 'org' : 'readonly', scope, store: Boolean(orgContext && orgContext.store),
       token: paneToken, pty: child, ws: null, cols: cfg.cols, rows: cfg.rows,
       ring: makeRing(RING_MAX_BYTES), startedAt: now(), lastInputAt: now(),
       bytesIn: 0, bytesOut: 0, dead: false,
@@ -535,9 +691,9 @@ function createPane(opts) {
     session.maxTimer.unref();
     armIdle(session);
     attachSocket(session, ws);
-    log('Pane session started', { handle, agent: agent.id, role, command: path.basename(executable), cols: cfg.cols, rows: cfg.rows });
+    log('Pane session started', { handle, agent: agent.id, role, scope, command: path.basename(executable), cols: cfg.cols, rows: cfg.rows });
     audit({ event: 'open', handle, role, agent: agent.id, remote: session.remote || null,
-      shared: session.shared || undefined, context: session.context });
+      shared: session.shared || undefined, context: session.context, scope });
     return session;
   }
 
@@ -605,6 +761,7 @@ function createPane(opts) {
           handle: session.handle,
           agent: session.agent,
           shared: session.shared || undefined,
+          scope: session.scope,
           started_at: new Date(session.startedAt).toISOString(),
           attached: Boolean(session.ws),
           idle_ms: now() - session.lastInputAt,
@@ -667,12 +824,12 @@ function createPane(opts) {
           audit({ event: 'attach', handle: who.handle, role: who.role, agent: session.agent, remote });
           return;
         }
-        try {
-          startSession(who.handle, who.role, ws, requestedAgent);
-        } catch (err) {
+        // Preparing the org context can await the credential store copy, so a failure arrives as a
+        // rejection rather than a throw: either way the tab gets an exit frame and no session.
+        startSession(who.handle, who.role, ws, requestedAgent).catch(() => {
           send({ ws }, { t: 'exit', reason: 'spawn_failed' });
           closeSocket({ ws }, 1011, 'spawn failed');
-        }
+        });
       });
     },
 
@@ -712,5 +869,6 @@ function createPane(opts) {
 
 module.exports = {
   createPane, paneEnv, orgEnv, paneAgents, sandboxAgentCommand, whichCommand, agentKey, makeRing,
+  filterStore, writeScopedStore,
   PANE_PATH, PANE_TERM, PANE_ENV_DENY, clampInt,
 };

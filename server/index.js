@@ -22,6 +22,7 @@ const os = require('os');
 const net = require('net');
 
 const { createPane, PANE_PATH, sandboxAgentCommand } = require('./pane');
+const { paneScopeFor } = require('./roster');
 const { createArcade } = require('./arcade');
 const { createBoards, writePlanFile } = require('./boards');
 
@@ -574,7 +575,12 @@ function collectChecks(env, opts = {}) {
   // of the encrypted credential store (refreshed at every session), its own state and log directories, and
   // the handle the team roster knows. A viewer's pane and the shared tab stay read-only and secret-free.
   cfg.paneOrgContext = !['0', 'false', 'no', 'off'].includes(String(envStr(env, 'PANE_ORG_CONTEXT') || '').toLowerCase());
-  cfg.paneOrgWrite = ['1', 'true', 'yes', 'on'].includes(String(envStr(env, 'PANE_ORG_WRITE') || '').toLowerCase());
+  // PANE_ORG_WRITE is a three-way switch now that the roster carries a per-member pane scope: unset
+  // means the roster (or the role default) decides, 1 means every personal pane gets write, and 0 turns
+  // writes off for every pane including a lead's.
+  const paneWriteRaw = String(envStr(env, 'PANE_ORG_WRITE') || '').toLowerCase();
+  cfg.paneOrgWriteMode = ['1', 'true', 'yes', 'on'].includes(paneWriteRaw) ? 'on'
+    : ['0', 'false', 'no', 'off'].includes(paneWriteRaw) ? 'off' : 'auto';
   cfg.paneCredentialsFile = path.resolve(REPO_ROOT, envStr(env, 'NOC_CREDENTIALS_ENC') || path.join('mcp-server', 'config', 'credentials.enc'));
   cfg.panePassphrase = envStr(env, 'NOC_MCP_PASSPHRASE') || '';
   cfg.paneAuditFile = path.join(cfg.logDir, 'pane_audit.jsonl');
@@ -707,7 +713,10 @@ function collectChecks(env, opts = {}) {
       } else if (!cfg.panePassphrase) {
         add('WARN', 'PANE_ORG_CONTEXT', 'NOC_MCP_PASSPHRASE is not set: a pane gets the store but cannot decrypt it');
       } else {
-        add('PASS', 'PANE_ORG_CONTEXT', `a tech or lead pane gets a private copy of the credential store and its own state${cfg.paneOrgWrite ? ', and the device-write flags (PANE_ORG_WRITE)' : ' (device writes stay off: PANE_ORG_WRITE)'}`);
+        const writePolicy = cfg.paneOrgWriteMode === 'off' ? 'device writes are off for every pane (PANE_ORG_WRITE=0)'
+          : cfg.paneOrgWriteMode === 'on' ? 'every personal pane gets the device-write flags (PANE_ORG_WRITE=1)'
+            : 'the roster pane scope decides: read, write, or admin';
+        add('PASS', 'PANE_ORG_CONTEXT', `a personal pane gets a private copy of the credential store, filed to its scope, and its own state; ${writePolicy}`);
       }
     } else {
       add('PASS', 'PANE_ORG_CONTEXT', 'off: every pane is read-only and holds no secret');
@@ -3155,7 +3164,8 @@ function createApp() {
     }
     return res.json({
       ok: true, handle: session.handle, role: session.role, agent: session.agent,
-      shared: Boolean(session.shared), as_of: new Date().toISOString(),
+      shared: Boolean(session.shared), scope: session.scope, store: Boolean(session.store),
+      as_of: new Date().toISOString(),
       repo, site_pack: { dir: pack, present: files > 0, entries: files },
       connections: connections.table, connections_error: connections.error,
       note: 'Read-only context. Credentials stay on the hub: a pane never holds one, so no request here returns a value.',
@@ -3214,6 +3224,10 @@ function createApp() {
       max_sessions: status.max_sessions,
       mine,
       mine_agents: status.sessions.filter((s) => s.handle === req.broker.handle).map((s) => s.agent),
+      // What this person's pane may hold, from the roster; the page shows it on the pane card.
+      scope: CFG.paneOrgContext
+        ? paneScopeFor(req.broker.handle, req.broker.role, { repoRoot: REPO_ROOT, env: process.env, writeMode: CFG.paneOrgWriteMode })
+        : 'read',
       idle_minutes: Math.round(CFG.paneIdleMs / 60000),
       max_hours: Math.round((CFG.paneMaxMs / 3600000) * 10) / 10,
       sandboxed: Boolean(CFG.paneSandbox && CFG.paneSandboxUid != null),
@@ -3995,6 +4009,71 @@ function createApp() {
     return res.json(payload);
   });
 
+  const MEMBER_ROLES = ['viewer', 'tech', 'lead'];
+  const MEMBER_PANE_SCOPES = ['read', 'write', 'admin', 'default'];
+
+  function rosterRefusal(res, out, fallback) {
+    const detail = String(out.stderr || '').trim().split('\n')[0].slice(0, 200);
+    const status = out.code === 3 ? 404 : 400;
+    return res.status(status).json({ error: fallback, detail: detail || undefined });
+  }
+
+  // A lead edits a member from the Team page. Every change is the same team.py command a lead would run
+  // by hand, with that lead's handle on it -- the hub never edits site-pack/team.json itself.
+  app.post('/api/v1/members', jsonParser, async (req, res) => {
+    if (!requireBrokerRole(req, res, 'lead')) return;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const handle = String(body.handle || '').trim().toLowerCase();
+    const name = String(body.name || '').trim();
+    const role = String(body.role || 'tech');
+    if (!HANDLE_ARG_RE.test(handle)) return res.status(400).json({ error: 'handle is required (lowercase letters, digits, . _ -)' });
+    if (!name) return res.status(400).json({ error: 'name is required' });
+    if (!MEMBER_ROLES.includes(role)) return res.status(400).json({ error: 'role must be viewer, tech or lead' });
+    const args = ['add', handle, '--name', name, '--role', role];
+    const email = String(body.email || '').trim();
+    if (email) args.push('--email', email);
+    const out = await runPy(TEAM_SCRIPT, args, { handle: req.broker.handle });
+    if (out.code !== 0) return rosterRefusal(res, out, 'the roster refused the new member');
+    log('Roster member added', { by: req.broker.handle, handle, role });
+    return res.json({ ok: true, handle });
+  });
+
+  app.patch('/api/v1/members/:handle', jsonParser, async (req, res) => {
+    if (!requireBrokerRole(req, res, 'lead')) return;
+    const handle = String(req.params.handle || '').trim().toLowerCase();
+    if (!HANDLE_ARG_RE.test(handle)) return res.status(400).json({ error: 'bad handle' });
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const allowed = ['role', 'pane_scope', 'email', 'active'];
+    const unknown = Object.keys(body).filter((key) => !allowed.includes(key));
+    if (unknown.length) return res.status(400).json({ error: 'unknown field', detail: unknown.join(', ') });
+    if (!allowed.some((key) => body[key] !== undefined)) return res.status(400).json({ error: 'nothing to change' });
+    if (body.role !== undefined && !MEMBER_ROLES.includes(String(body.role))) {
+      return res.status(400).json({ error: 'role must be viewer, tech or lead' });
+    }
+    if (body.pane_scope !== undefined && !MEMBER_PANE_SCOPES.includes(String(body.pane_scope))) {
+      return res.status(400).json({ error: 'pane_scope must be read, write, admin or default' });
+    }
+    if (body.active !== undefined && typeof body.active !== 'boolean') {
+      return res.status(400).json({ error: 'active must be true or false' });
+    }
+    if (body.email !== undefined && typeof body.email !== 'string') {
+      return res.status(400).json({ error: 'email must be a string ("" removes the link)' });
+    }
+    // Role first (a pane scope may need the new role), then scope, then the address, and the active
+    // switch last: a half-applied change is still a valid roster, and a failure stops the rest.
+    const steps = [];
+    if (body.role !== undefined) steps.push(['set-role', handle, String(body.role)]);
+    if (body.pane_scope !== undefined) steps.push(['set-pane', handle, String(body.pane_scope)]);
+    if (body.email !== undefined) steps.push(['set-email', handle, String(body.email).trim()]);
+    if (body.active !== undefined) steps.push([body.active ? 'enable' : 'disable', handle]);
+    for (const args of steps) {
+      const out = await runPy(TEAM_SCRIPT, args, { handle: req.broker.handle });
+      if (out.code !== 0) return rosterRefusal(res, out, 'the roster refused the change');
+    }
+    log('Roster change', { by: req.broker.handle, handle, fields: Object.keys(body) });
+    return res.json({ ok: true, handle });
+  });
+
   app.get('/api/v1/tokens', async (req, res) => {
     if (!requireBrokerRole(req, res, 'lead')) return;
     const out = await runPy(TEAM_SCRIPT, ['token', 'list', '--json'], { handle: req.broker.handle });
@@ -4252,7 +4331,9 @@ function startServer() {
       sandboxUid: CFG.paneSandboxUid,
       sandboxGid: CFG.paneSandboxGid,
       orgContext: CFG.paneOrgContext,
-      orgWrite: CFG.paneOrgWrite,
+      orgWriteMode: CFG.paneOrgWriteMode,
+      // Resolved from the roster at each session, so a lead's change lands the next time that pane opens.
+      memberScope: (handle, role) => paneScopeFor(handle, role, { repoRoot: REPO_ROOT, env: process.env, writeMode: CFG.paneOrgWriteMode }),
       credentialsFile: CFG.paneCredentialsFile,
       passphrase: CFG.panePassphrase,
     },

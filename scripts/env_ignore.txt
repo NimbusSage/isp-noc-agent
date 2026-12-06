@@ -8,6 +8,9 @@
 NOC_HUB_URL  # the hub's own base URL, given to a pane session so its CLI can ask for read-only context
 NOC_HUB_TOKEN  # that one pane session's token; dies with the session, grants reads only
 NOC_PANE_CONTEXT  # org or readonly, set by the hub per pane: what the session was given
+NOC_PANE_SCOPE  # read, write or admin, set by the hub per pane from the roster; the scope the session holds
+NOC_PANE_REPO  # an admin pane's own writable checkout ($HOME/nocagent); absent for every other scope
+PANE_SANDBOX_RW  # host=guest pairs the sandbox rebinds writable for an admin pane (the live site pack only)
 
 # --- system / derived (set by the OS, systemd, CI or a shell, never in .env) ---
 PATH  # system executable search path

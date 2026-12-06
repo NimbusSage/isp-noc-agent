@@ -7,12 +7,14 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import http from 'node:http';
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const { WebSocket } = require('ws');
-const { createPane, paneEnv, orgEnv, makeRing, clampInt, sandboxAgentCommand, PANE_PATH } = require('./pane.js');
+const { createPane, paneEnv, orgEnv, makeRing, clampInt, sandboxAgentCommand, filterStore, PANE_PATH } = require('./pane.js');
+const { encryptStore, readStore } = await import('../scripts/cred_store.mjs');
 
 const PUBLIC_URL = 'https://hub.example';
 const COOKIE = '__Host-noc_session=stub';
@@ -32,6 +34,7 @@ function fakePty() {
 async function harness(opts = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pane-test-'));
   const ptys = [];
+  const logs = [];
   const roles = opts.roles || { alice: 'tech', bob: 'tech', vera: 'viewer' };
   const pane = createPane({
     cfg: {
@@ -55,10 +58,13 @@ async function harness(opts = {}) {
       hubUrl: () => PUBLIC_URL,
       orgContext: opts.orgContext,
       orgWrite: opts.orgWrite,
+      orgWriteMode: opts.orgWriteMode,
+      memberScope: opts.memberScope,
       credentialsFile: opts.credentialsFile,
       passphrase: opts.passphrase,
     },
-    log: () => {},
+    log: (message, meta) => logs.push({ message, meta }),
+    repoRoot: opts.repoRoot || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),
     authorize: async (req) => {
       const raw = String(req.headers.cookie || '');
       if (!raw.includes(COOKIE)) return null;
@@ -91,7 +97,7 @@ async function harness(opts = {}) {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(dir, { recursive: true, force: true });
   };
-  return { pane, server, port, ptys, dir, close };
+  return { pane, server, port, ptys, dir, logs, close };
 }
 
 function connect(port, { origin = PUBLIC_URL, cookie = COOKIE, handle = 'alice', agent = null } = {}) {
@@ -174,27 +180,57 @@ test('the org context carries service credentials and never the hub\'s own secre
   assert.equal(orgEnv(src, { write: true }).NOC_WRITE_ALLOWED_HOSTS, '10.0.0.1', 'an operator can opt device writes in');
 });
 
-test('a tech pane gets the org context: a private store, its own state, and the handle as operator', async () => {
-  const store = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'pane-store-')), 'credentials.enc');
-  fs.writeFileSync(store, 'encrypted-blob');
+const PASSPHRASE = 'passphrase-value';
+
+/** A store with an infrastructure pool, someone else's personal entry, customer CPE and an exact binding. */
+function storeFixture() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pane-store-'));
+  const file = path.join(dir, 'credentials.enc');
+  fs.writeFileSync(file, encryptStore({
+    version: 1,
+    deviceTypes: [
+      {
+        deviceType: 'mikrotik-ssh',
+        credentials: [
+          { name: 'infra', username: 'noc', password: 'x', priority: 0, tags: [] },
+          { name: 'bobs-own', username: 'bob', password: 'x', priority: 0, tags: ['user:bob'] },
+        ],
+      },
+      { deviceType: 'ubnt-wave', credentials: [{ name: 'wave', username: 'noc', password: 'x', priority: 0, tags: [] }] },
+      { deviceType: 'customer-airos', credentials: [{ name: 'cpe', username: 'noc', password: 'x', priority: 0, tags: [] }] },
+    ],
+    exactDeviceCredentials: [{
+      deviceType: 'mikrotik-ssh', deviceId: 'mt-1', host: '10.0.0.9',
+      credential: { name: 'exact', username: 'noc', password: 'x', priority: 0, tags: [] },
+    }],
+  }, PASSPHRASE, 'v2'));
+  return { dir, file };
+}
+
+test('a tech pane gets a store narrowed to its read scope, its own state, and the handle as operator', async () => {
+  const store = storeFixture();
   const sandbox = { script: '/repo/deploy/pane-sandbox.sh', repo: '/srv/hub/NocAgent', mount: '/srv/noc/mnt', nodePrefix: '/opt/node' };
-  const h = await harness({ sandbox, sandboxUid: 0, sandboxGid: 0, orgContext: true, credentialsFile: store, passphrase: 'passphrase-value' });
+  const h = await harness({ sandbox, sandboxUid: 0, sandboxGid: 0, orgContext: true, credentialsFile: store.file, passphrase: PASSPHRASE });
   const ws = connect(h.port);
   const seen = frames(ws);
   const ready = await seen.until((f) => f.t === 'ready', 'ready');
 
   assert.equal(ready.context, 'org');
+  assert.equal(ready.scope, 'read', 'a tech pane reads unless a lead grants more');
   const env = h.ptys[0].options.env;
   assert.equal(env.NOC_PANE_CONTEXT, 'org');
+  assert.equal(env.NOC_PANE_SCOPE, 'read');
+  assert.equal(env.PANE_SANDBOX_RW, undefined, 'only an admin pane gets a writable site pack');
   assert.equal(env.NOC_OPERATOR, 'alice', 'the roster knows who is working');
+  assert.equal(env.NOC_SITE_PACK_DIR, '/srv/noc/mnt/repo/site-pack', 'the site pack is the one in the read-only checkout');
   assert.equal(env.NOC_CREDENTIALS_ENC, path.join('/srv/noc/mnt/home', '.noc', 'credentials.enc'));
   assert.equal(fs.existsSync(path.join(h.dir, 'pane', 'alice', '.noc', 'credentials.enc')), true,
     'the path the pane is told is the file the hub wrote');
   assert.equal(env.NOC_MCP_CONFIG, '/srv/noc/mnt/home/.noc/server.json');
-  assert.equal(env.NOC_MCP_PASSPHRASE, 'passphrase-value');
+  assert.equal(env.NOC_MCP_PASSPHRASE, PASSPHRASE);
   assert.equal(env.NOC_STATE_DIR, '/srv/noc/mnt/home/.noc/state');
   assert.equal(env.NOC_LOG_DIR, '/srv/noc/mnt/home/.noc/logs');
-  assert.equal(env.NOC_WRITE_POE, undefined, 'device writes stay off unless the operator opts in');
+  assert.equal(env.NOC_WRITE_POE, undefined, 'a read pane has no device-write flags');
   assert.equal(env.HUB_SESSION_SECRET, undefined);
   assert.equal(env.NOC_HUB_URL, PUBLIC_URL);
   assert.equal(typeof env.NOC_HUB_TOKEN, 'string');
@@ -202,7 +238,12 @@ test('a tech pane gets the org context: a private store, its own state, and the 
   // Under the sandbox the pane's HOME is its own directory, so .noc sits at its root host-side and at the
   // namespace's home path inside it: the two names must be the same file.
   const nocDir = path.join(h.dir, 'pane', 'alice', '.noc');
-  assert.equal(fs.readFileSync(path.join(nocDir, 'credentials.enc'), 'utf8'), 'encrypted-blob', 'the pane reads a copy, never the hub store');
+  const scoped = readStore(path.join(nocDir, 'credentials.enc'), PASSPHRASE).data;
+  assert.deepEqual(scoped.deviceTypes.map((g) => g.deviceType).sort(), ['mikrotik-ssh', 'ubnt-wave'],
+    'a read pane gets the infrastructure pools, not customer CPE');
+  assert.deepEqual(scoped.deviceTypes.find((g) => g.deviceType === 'mikrotik-ssh').credentials.map((c) => c.name), ['infra'],
+    'someone else\'s personal credential is not in this pane');
+  assert.equal(scoped.exactDeviceCredentials.length, 0, 'exact bindings are only for the gated writes');
   const mcp = JSON.parse(fs.readFileSync(path.join(nocDir, 'server.json'), 'utf8'));
   assert.equal(mcp.credentialStore.path, '/srv/noc/mnt/home/.noc/credentials.enc');
   assert.equal(mcp.auditLog.path, '/srv/noc/mnt/home/.noc/mcp-audit.log');
@@ -211,8 +252,102 @@ test('a tech pane gets the org context: a private store, its own state, and the 
 
   const audit = fs.readFileSync(path.join(h.dir, 'pane_audit.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(audit.find((e) => e.event === 'open').context, 'org');
+  assert.equal(audit.find((e) => e.event === 'open').scope, 'read');
   await h.close();
-  fs.rmSync(path.dirname(store), { recursive: true, force: true });
+  fs.rmSync(store.dir, { recursive: true, force: true });
+});
+
+test('a lead pane is admin: the whole store and its own writable checkout', async () => {
+  const store = storeFixture();
+  const h = await harness({ roles: { alice: 'lead' }, orgContext: true, credentialsFile: store.file, passphrase: PASSPHRASE });
+  let ready;
+  try {
+    ready = await frames(connect(h.port)).until((f) => f.t === 'ready', 'ready');
+  } catch (err) {
+    throw new Error(err.message + ' ' + JSON.stringify(h.logs));
+  }
+  assert.equal(ready.scope, 'admin');
+  const env = h.ptys[0].options.env;
+  assert.equal(env.NOC_PANE_SCOPE, 'admin');
+  const copied = readStore(env.NOC_CREDENTIALS_ENC, PASSPHRASE).data;
+  assert.equal(copied.exactDeviceCredentials.length, 1, 'an admin pane gets the store as it is');
+  assert.deepEqual(copied.deviceTypes.map((g) => g.deviceType).sort(), ['customer-airos', 'mikrotik-ssh', 'ubnt-wave']);
+  assert.equal(env.NOC_PANE_REPO, env.HOME + '/nocagent', JSON.stringify(h.logs));
+  assert.equal(fs.existsSync(path.join(env.NOC_PANE_REPO, '.git')), true, 'a lead pane has its own checkout to branch from');
+  assert.equal(env.NOC_SITE_PACK_DIR, path.join(env.NOC_PANE_REPO, 'site-pack'));
+  await h.close();
+  fs.rmSync(store.dir, { recursive: true, force: true });
+});
+
+test('a sandboxed admin pane\'s checkout sits at the path the pane is told', async () => {
+  const store = storeFixture();
+  // The writable bind is the sandbox's own directory: a throwaway checkout with a site pack, so the
+  // test never changes permissions in the real repository.
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'pane-sandbox-repo-'));
+  fs.mkdirSync(path.join(repo, 'site-pack'), { recursive: true });
+  const sandbox = { script: '/repo/deploy/pane-sandbox.sh', repo, mount: '/srv/noc/mnt', nodePrefix: '/opt/node' };
+  const h = await harness({ sandbox, sandboxUid: 0, sandboxGid: 0, roles: { alice: 'lead' },
+    orgContext: true, credentialsFile: store.file, passphrase: PASSPHRASE });
+  await frames(connect(h.port)).until((f) => f.t === 'ready', 'ready');
+  const env = h.ptys[0].options.env;
+  assert.equal(env.NOC_PANE_REPO, '/srv/noc/mnt/home/nocagent');
+  assert.equal(fs.existsSync(path.join(h.dir, 'pane', 'alice', 'nocagent', '.git')), true,
+    'the namespace home is the pane root, so the clone is there too');
+  assert.equal(env.NOC_SITE_PACK_DIR, '/srv/noc/mnt/home/nocagent/site-pack');
+  assert.equal(env.PANE_SANDBOX_RW, path.join(repo, 'site-pack') + '=/srv/noc/mnt/repo/site-pack',
+    'the sandbox rebinds the live site pack writable for an admin pane');
+  await h.close();
+  fs.rmSync(repo, { recursive: true, force: true });
+  fs.rmSync(store.dir, { recursive: true, force: true });
+});
+
+test('a scope above the role is clamped, and write brings the write flags', async () => {
+  const store = storeFixture();
+  process.env.NOC_WRITE_POE = '1';
+  process.env.NOC_WRITE_ALLOWED_HOSTS = '10.0.0.1';
+  try {
+    const h = await harness({
+      handle: 'bob', roles: { bob: 'tech' },
+      orgContext: true, credentialsFile: store.file, passphrase: PASSPHRASE,
+      memberScope: () => 'admin',
+    });
+    const ready = await frames(connect(h.port, { handle: 'bob' })).until((f) => f.t === 'ready', 'ready');
+    assert.equal(ready.scope, 'write', 'a tech granted admin is clamped to write');
+    const env = h.ptys[0].options.env;
+    assert.equal(env.NOC_WRITE_POE, '1');
+    assert.equal(env.NOC_WRITE_ALLOWED_HOSTS, '10.0.0.1');
+    const scoped = readStore(env.NOC_CREDENTIALS_ENC, PASSPHRASE).data;
+    assert.equal(scoped.exactDeviceCredentials.length, 1, 'a write pane keeps the exact bindings the write tools need');
+    await h.close();
+  } finally {
+    delete process.env.NOC_WRITE_POE;
+    delete process.env.NOC_WRITE_ALLOWED_HOSTS;
+    fs.rmSync(store.dir, { recursive: true, force: true });
+  }
+});
+
+test('PANE_ORG_WRITE=0 takes writes away from every pane, even a lead\'s', async () => {
+  const store = storeFixture();
+  const h = await harness({
+    roles: { alice: 'lead' }, orgContext: true, orgWriteMode: 'off',
+    credentialsFile: store.file, passphrase: PASSPHRASE, memberScope: () => 'admin',
+  });
+  const ready = await frames(connect(h.port)).until((f) => f.t === 'ready', 'ready');
+  assert.equal(ready.scope, 'read');
+  assert.equal(h.ptys[0].options.env.NOC_WRITE_POE, undefined);
+  await h.close();
+  fs.rmSync(store.dir, { recursive: true, force: true });
+});
+
+test('the store filter keeps only the scope and never another person\'s credential', () => {
+  const data = readStore(storeFixture().file, PASSPHRASE).data;
+  const read = filterStore(data, 'read', 'alice');
+  assert.deepEqual(read.deviceTypes.map((g) => g.deviceType).sort(), ['mikrotik-ssh', 'ubnt-wave']);
+  const write = filterStore(data, 'write', 'bob');
+  assert.equal(write.exactDeviceCredentials.length, 1);
+  assert.deepEqual(write.deviceTypes.find((g) => g.deviceType === 'mikrotik-ssh').credentials.map((c) => c.name), ['infra', 'bobs-own'],
+    'bob keeps his own tagged credential');
+  assert.equal(filterStore(data, 'admin', 'alice'), data, 'admin is the untouched store');
 });
 
 test('the shared tab stays read-only, with no store and no passphrase', async () => {

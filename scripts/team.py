@@ -7,6 +7,7 @@
     python3 scripts/team.py me <handle>          # remember your handle on this machine
     python3 scripts/team.py add <handle> --name "Full Name" [--role viewer|tech|lead] [--email a@b.c]
     python3 scripts/team.py set-role <handle> <viewer|tech|lead>
+    python3 scripts/team.py set-pane <handle> <read|write|admin|default>   # hub agent-pane access
     python3 scripts/team.py set-email <handle> <email>   # "" removes the link
     python3 scripts/team.py disable <handle>     # and: enable <handle>
     python3 scripts/team.py check                # validate the roster
@@ -21,12 +22,20 @@ The roster is site-pack/team.json (non-secret; it travels with the site pack, se
 
     {"version": 1,
      "members": {"<handle>": {"name": "...", "role": "viewer|tech|lead", "active": true,
-                           "email": "name@example.com"}},
+                           "email": "name@example.com",
+                           "pane": {"scope": "read|write|admin"}}},
      "pools": {"<deviceType>": {"scope": "shared|personal"}},
      "approved_models": ["<provider>/<model>"]}
 
 `email` is the work address the hub's Google sign-in matches on: a lead sets it, the person never
 links their own account. It grants nothing by itself; the role stays the only permission.
+
+`pane` is that person's agent-pane access on the central hub, set per member and absent by default:
+`read` holds the organization's read credentials, `write` also holds the device-write flags, and
+`admin` also gets a writable checkout for repo/site-pack work. Defaults follow the role (viewer and
+tech read, lead admin); a stored scope may lower a lead's pane, a tech may be granted `write`, and
+`admin` is refused to anyone who is not a lead. This is the pane's own delegated authority; the
+person's role still governs the commands they run themselves.
 
 Roles: viewer reads and analyses. tech also posts Sonar comments, tracker rows and calendar entries
 as themselves. lead also changes devices and settings. Batch runs (the webhook server) are
@@ -70,6 +79,10 @@ import statefile  # noqa: E402
 
 ROLES = ("viewer", "tech", "lead")
 SCOPES = ("shared", "personal")
+PANE_SCOPES = ("read", "write", "admin")
+# What a pane gets when the member has no `pane.scope` of their own. A lead's pane is the hub's own
+# operator context; a tech's pane reads and analyses, and a lead grants more per person when needed.
+PANE_DEFAULT = {"viewer": "read", "tech": "read", "lead": "admin"}
 CAPABILITIES: Dict[str, Tuple[str, ...]] = {
     "read": ("viewer", "tech", "lead"),
     "comment": ("tech", "lead"),
@@ -261,6 +274,18 @@ def problems(roster: dict) -> Tuple[List[str], List[str]]:
             bad.append("%s: name is required" % handle)
         if "active" in m and not isinstance(m["active"], bool):
             bad.append("%s: active must be true or false" % handle)
+        pane = m.get("pane")
+        if pane is not None:
+            if not isinstance(pane, dict):
+                bad.append("%s: pane must be an object" % handle)
+            else:
+                scope = pane.get("scope")
+                if scope not in PANE_SCOPES:
+                    bad.append("%s: pane.scope must be one of %s" % (handle, ", ".join(PANE_SCOPES)))
+                elif scope == "admin" and m.get("role") != "lead":
+                    bad.append("%s: only a lead may have pane.scope admin" % handle)
+                elif scope == "write" and m.get("role") not in ("tech", "lead"):
+                    bad.append("%s: pane.scope write needs the tech or lead role" % handle)
         if "email" in m and m["email"] not in (None, ""):
             email = norm_email(str(m["email"]))
             problem = email_problem(email)
@@ -359,8 +384,9 @@ def cmd_list(_args: argparse.Namespace) -> int:
     members = roster.get("members", {})
     for handle in sorted(members):
         m = members[handle] if isinstance(members[handle], dict) else {}
+        scope, _explicit = pane_scope(m)
         flags = ("" if m.get("active", True) is not False else " disabled") + (" (you)" if handle == me else "")
-        print("%-16s %-7s %s%s" % (handle, m.get("role", "?"), m.get("name", ""), flags))
+        print("%-16s %-7s %-5s %s%s" % (handle, m.get("role", "?"), scope, m.get("name", ""), flags))
     return 0
 
 
@@ -463,8 +489,50 @@ def _refuse_duplicate_email(roster: dict, email: str, handle: str) -> None:
             raise TeamError("%s already signs in as %s" % (email, other))
 
 
+def pane_scope(member: dict) -> Tuple[str, bool]:
+    """(stored-or-default scope, whether it was stored): what that member's pane may hold."""
+    pane = member.get("pane") if isinstance(member, dict) else None
+    stored = pane.get("scope") if isinstance(pane, dict) else None
+    if stored in PANE_SCOPES:
+        return stored, True
+    return PANE_DEFAULT.get(str((member or {}).get("role", "")), "read"), False
+
+
+def _clamp_pane(member: dict) -> None:
+    """A role change can lower what a pane may hold; drop a scope the new role cannot carry."""
+    scope, explicit = pane_scope(member)
+    if not explicit:
+        return
+    role = member.get("role")
+    allowed = (scope == "read" or (scope == "write" and role in ("tech", "lead"))
+               or (scope == "admin" and role == "lead"))
+    if not allowed:
+        member.pop("pane", None)
+
+
 def cmd_set_role(args: argparse.Namespace) -> int:
-    return _change(args, "set-role " + args.role, lambda m: m.__setitem__("role", args.role))
+    def mutate(member: dict) -> None:
+        member["role"] = args.role
+        _clamp_pane(member)
+    return _change(args, "set-role " + args.role, mutate)
+
+
+def cmd_set_pane(args: argparse.Namespace) -> int:
+    """Read/write/admin, or `default` to follow the role again (a lead does this)."""
+    wanted = args.scope
+
+    def mutate(member: dict) -> None:
+        if wanted == "default":
+            member.pop("pane", None)
+            return
+        role = member.get("role")
+        if wanted == "admin" and role != "lead":
+            raise TeamError("only a lead may have pane scope admin")
+        if wanted == "write" and role not in ("tech", "lead"):
+            raise TeamError("pane scope write needs the tech or lead role")
+        member["pane"] = {"scope": wanted}
+
+    return _change(args, "set-pane " + wanted, mutate)
 
 
 def cmd_set_email(args: argparse.Namespace) -> int:
@@ -500,12 +568,15 @@ def cmd_members(args: argparse.Namespace) -> int:
     rows = []
     for handle in sorted(members):
         m = members[handle] if isinstance(members[handle], dict) else {}
+        scope, explicit = pane_scope(m)
         rows.append({
             "handle": handle,
             "name": str(m.get("name", "")),
             "role": str(m.get("role", "")),
             "active": m.get("active", True) is not False,
             "email": norm_email(str(m.get("email") or "")),
+            "pane_scope": scope,
+            "pane_explicit": explicit,
         })
     if getattr(args, "json", False):
         print(json.dumps({"members": rows, "roster": roster is not None}))
@@ -516,7 +587,8 @@ def cmd_members(args: argparse.Namespace) -> int:
     for row in rows:
         flags = "" if row["active"] else " disabled"
         mail = " " + row["email"] if row["email"] else " (no email)"
-        print("%-16s %-7s %s%s%s" % (row["handle"], row["role"], row["name"], mail, flags))
+        print("%-16s %-7s %-5s %s%s%s" % (row["handle"], row["role"], row["pane_scope"],
+                                          row["name"], mail, flags))
     return 0
 
 
@@ -801,6 +873,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("handle")
     p.add_argument("role", choices=ROLES)
     p.set_defaults(fn=cmd_set_role)
+    p = sub.add_parser("set-pane", help="change a member's hub agent-pane access (a lead does this)")
+    p.add_argument("handle")
+    p.add_argument("scope", choices=PANE_SCOPES + ("default",),
+                   help="read, write, admin, or default to follow the role")
+    p.set_defaults(fn=cmd_set_pane)
     p = sub.add_parser("set-email", help="link a work address to a member (a lead does this)")
     p.add_argument("handle")
     p.add_argument("email", help="the address, or \"\" to remove the link")

@@ -1614,6 +1614,52 @@ test('a tech can claim a ticket from the browser but cannot read the roster', as
   assert.equal(listed.claims[0].holder, 'tom');
 });
 
+test('a lead edits a member from the Team page: role, pane scope, address, active', async (t) => {
+  const { s, signIn, asBrowser, pack } = await signInCase(t);
+  const { session } = await signIn('ada');
+
+  const saved = await asBrowser(session, 'PATCH', '/api/v1/members/tom', {
+    pane_scope: 'write', role: 'tech', active: true,
+  });
+  assert.equal(saved.status, 200);
+  const members = await (await asBrowser(session, 'GET', '/api/v1/members')).json();
+  const tom = members.members.find((m) => m.handle === 'tom');
+  assert.equal(tom.pane_scope, 'write');
+  assert.equal(tom.pane_explicit, true, 'the hub stores an explicit choice, not the role default');
+  const roster = JSON.parse(fs.readFileSync(path.join(pack, 'team.json'), 'utf8'));
+  assert.equal(roster.members.tom.pane.scope, 'write', 'the page changes the roster only through team.py');
+
+  const tooHigh = await asBrowser(session, 'PATCH', '/api/v1/members/tom', { pane_scope: 'admin' });
+  assert.equal(tooHigh.status, 400);
+  assert.match((await tooHigh.json()).detail, /lead/);
+
+  const cleared = await asBrowser(session, 'PATCH', '/api/v1/members/tom', { pane_scope: 'default' });
+  assert.equal(cleared.status, 200);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(pack, 'team.json'), 'utf8')).members.tom.pane, undefined);
+
+  const unknown = await asBrowser(session, 'PATCH', '/api/v1/members/tom', { no_such_field: 1 });
+  assert.equal(unknown.status, 400);
+});
+
+test('a lead adds a member from the Team page and a tech cannot edit the roster', async (t) => {
+  const { s, signIn, asBrowser, pack } = await signInCase(t);
+  const { session } = await signIn('ada');
+  const added = await asBrowser(session, 'POST', '/api/v1/members', {
+    handle: 'newbie', name: 'New Bie', role: 'tech', email: 'newbie@example.com',
+  });
+  assert.equal(added.status, 200, await added.text());
+  const roster = JSON.parse(fs.readFileSync(path.join(pack, 'team.json'), 'utf8'));
+  assert.equal(roster.members.newbie.email, 'newbie@example.com');
+  assert.equal(roster.members.newbie.role, 'tech');
+
+  const duplicate = await asBrowser(session, 'POST', '/api/v1/members', { handle: 'newbie', name: 'Again', role: 'tech' });
+  assert.equal(duplicate.status, 400);
+
+  const tech = await signIn('tom');
+  assert.equal((await asBrowser(tech.session, 'PATCH', '/api/v1/members/vic', { pane_scope: 'write' })).status, 403);
+  assert.equal((await asBrowser(tech.session, 'POST', '/api/v1/members', { handle: 'x2', name: 'X', role: 'tech' })).status, 403);
+});
+
 test('a browser write without the session header is refused (no cookie-riding)', async (t) => {
   const { s, signIn } = await signInCase(t);
   const { session } = await signIn('tom');
