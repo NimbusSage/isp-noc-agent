@@ -189,9 +189,11 @@ Read-only exact IPv4 lookup in LibreNMS using `GET /api/v0/devices/{ip}`, with o
 
 ### `librenms-add-device`
 
-Gated add of ONE device to LibreNMS, and only after that device proves it answers SNMP. Pre-flight is read-only: the exact-IP lookup refuses an address that is already monitored, then one SNMPv2c GET for `sysName` is sent to the device with the community from `NOC_SNMP_COMMUNITY` (a dependency-free BER client in `src/inventory/snmp-probe.ts`; the community never goes on a command line). No answer means no add — LibreNMS accepts nearly anything and would create a device that never polls.
+Gated add of ONE device to LibreNMS, and only after that device proves it answers SNMP. Pre-flight is read-only: the exact-IP lookup refuses an address that is already monitored, then one SNMP GET for `sysName` is sent to the device with the version the caller names (`v2c` by default, `v1` for airOS/airMAX) and the community from `NOC_SNMP_COMMUNITY` (a dependency-free BER client in `src/inventory/snmp-probe.ts`; the community never goes on a command line). No answer means no add — LibreNMS accepts nearly anything and would create a device that never polls.
 
 The request never sets `force_add`, so LibreNMS's refusal of a duplicate `sysName` (or a failed discovery) is reported verbatim instead of being overridden: a sysName collision is real information. Requires `execute:true`, `NOC_WRITE_ENABLED=true`, `inventory.enabled` with a token, and a host inside write scope. `execute:false` returns the plan for a device already proven to answer. The first successful poll is the end-to-end proof; re-run `lookup-device-by-exact-ip` and expect `pollFreshness: "fresh"`.
+
+**Version matters as much as the community.** Ubiquiti airOS/airMAX radios answer SNMPv1 only, and a v2c poll of one times out exactly like a wrong community while a v2c add is accepted and then never polls. Pass `version: "v1"` for them: the pre-flight probes with that version and the device is added with the same one. Every other device keeps the `v2c` default. When v1 also times out, the version is not the problem — work `../.opencode/skills/program-new-device/references/snmp-librenms.md`.
 
 ### `snmp-config`
 

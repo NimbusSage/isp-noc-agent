@@ -21,11 +21,11 @@ function oid(parts: number[]): Buffer {
   return tlv(0x06, Buffer.from(bytes));
 }
 /** A GetResponse carrying a sysName string (or an exception tag when value is null). */
-function response(requestId: number, sysName: string | null): Buffer {
+function response(requestId: number, sysName: string | null, version = 1, errorStatus = 0): Buffer {
   const value = sysName === null ? tlv(0x80, Buffer.alloc(0)) : tlv(0x04, Buffer.from(sysName, 'utf8'));
   const varbind = tlv(0x30, Buffer.concat([oid([1, 3, 6, 1, 2, 1, 1, 5, 0]), value]));
-  const pdu = tlv(0xa2, Buffer.concat([int(requestId), int(0), int(0), tlv(0x30, varbind)]));
-  return tlv(0x30, Buffer.concat([int(1), tlv(0x04, Buffer.from('secret-ish')), pdu]));
+  const pdu = tlv(0xa2, Buffer.concat([int(requestId), int(errorStatus), int(0), tlv(0x30, varbind)]));
+  return tlv(0x30, Buffer.concat([int(version), tlv(0x04, Buffer.from('secret-ish')), pdu]));
 }
 
 describe('snmp probe', () => {
@@ -50,6 +50,26 @@ describe('snmp probe', () => {
 
   it('rejects a non-SNMP packet', () => {
     expect(parseSnmpGetResponse(Buffer.from('not snmp at all')).ok).toBe(false);
+  });
+
+  it('rounds-trips a v1 get: version field 0 and a v1 GetResponse', () => {
+    // airOS/airMAX answers SNMPv1 only, so v1 has to be a real request, not v2c
+    // bytes with a different label. Version is the 5th byte of the message.
+    expect(buildSnmpGet('c', 5, [1, 3, 6, 1, 2, 1, 1, 5, 0], 'v1')[4]).toBe(0);
+    expect(buildSnmpGet('c', 5, [1, 3, 6, 1, 2, 1, 1, 5, 0], 'v2c')[4]).toBe(1);
+
+    const v1 = parseSnmpGetResponse(response(7, 'example-radio-a', 0), 7, 'v1');
+    expect(v1.ok).toBe(true);
+    expect(v1.sysName).toBe('example-radio-a');
+    // A v1 answer is not a valid v2c answer: the version has to match what we asked.
+    expect(parseSnmpGetResponse(response(7, 'example-radio-a', 0), 7).ok).toBe(false);
+  });
+
+  it('treats a v1 noSuchName error as an answer, because the device speaks SNMP', () => {
+    const result = parseSnmpGetResponse(response(7, null, 0, 2), 7, 'v1');
+    expect(result.answered).toBe(true);
+    expect(result.ok).toBe(true);
+    expect(result.sysName).toBeNull();
   });
 
   it('builds a request that carries the community and a NULL varbind', () => {

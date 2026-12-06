@@ -26,6 +26,16 @@ describe('librenms add device', () => {
     expect(body.hostname).toBe('10.0.1.9');
   });
 
+  it('adds with the version the caller proved, so a v1 airOS radio is added as v1', async () => {
+    const spy = mockFetch(200, { status: 'ok', message: 'Device added', devices: [{ device_id: 77 }] });
+    await postLibrenmsDevice('10.0.1.9', 'c', request, 'v1');
+    const body = JSON.parse(String((spy.mock.calls[0] as unknown as [URL, RequestInit])[1].body)) as Record<string, unknown>;
+    expect(body.version).toBe('v1');
+    // The version changes; the no-force rule does not.
+    expect(body.force_add).toBe(false);
+    expect(body.community).toBe('c');
+  });
+
   it('surfaces LibreNMS refusing a duplicate sysName instead of forcing it', async () => {
     mockFetch(200, { status: 'error', message: 'Could not add device: already exists' });
     const result = await postLibrenmsDevice('10.0.1.9', 'c', request);

@@ -176,7 +176,7 @@ NocAgent/
 │   │   ├── inventory/                        # Exact-IP device lookup in LibreNMS inventory
 │   │   │   ├── librenms-add.ts
 │   │   │   ├── librenms.ts
-│   │   │   └── snmp-probe.ts                 # Minimal SNMPv2c GET, dependency-free
+│   │   │   └── snmp-probe.ts                 # Minimal SNMPv1/v2c GET, dependency-free
 │   │   ├── redaction/                        # Redacts secrets from command output before it is returned
 │   │   │   ├── engine.ts
 │   │   │   └── patterns.ts
