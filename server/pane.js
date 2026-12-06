@@ -93,6 +93,34 @@ function sandboxAgentCommand(command, opts) {
 // The pane's environment, by allowlist. TERM/HOME/USER/TMPDIR are set below, never taken from the hub's
 // own environment. Nothing matching PANE_ENV_DENY can be forwarded, not even when PANE_ENV names it: the
 // write flags, the credential passphrase and the hub's own secrets stay out of a pane by construction.
+// A personal pane is a working NOC agent, so it also gets the organization's own service credentials: the
+// ones a tech needs to read a device, a ticket, a route or a sheet. The hub's control secrets never travel
+// with them -- no HUB_*, webhook, governance, broker or pane setting -- and the device-write flags stay out
+// unless the operator turns PANE_ORG_WRITE on. A viewer's pane and the shared account tab never take this
+// path at all: they keep the read-only sandbox and the `NOC_HUB_TOKEN` context instead.
+const PANE_ORG_PREFIX = [
+  'SONAR_', 'LIBRENMS_', 'MYMATE_', 'UISP_', 'OXIDIZED_', 'GOOGLE_', 'SHEETS_',
+  'BTEST_', 'WAVE_GUI_', 'HETRIXTOOLS_', 'TEMP_OSPF_', 'RF_', 'NOC_SNMP_', 'NOC_MIKROTIK_', 'NOC_UBNT_',
+];
+const PANE_ORG_EXACT = new Set([
+  'NOC_CREDENTIALS_ENC', 'NOC_MCP_PASSPHRASE', 'NOC_READ_ALLOWED_HOSTS', 'NOC_SITE_PACK_DIR',
+]);
+const PANE_ORG_DENY = /^(HUB_|WEBHOOK|GOVERNANCE|BROKER|PANE_)/;
+const PANE_ORG_WRITE = /^NOC_WRITE_/;
+
+/** The organization's context a pane may carry: service credentials, never the hub's own control secrets. */
+function orgEnv(srcEnv, opts = {}) {
+  const out = {};
+  for (const [name, value] of Object.entries(srcEnv || {})) {
+    if (typeof value !== 'string' || !value) continue;
+    const wanted = PANE_ORG_EXACT.has(name) || PANE_ORG_PREFIX.some((p) => name.startsWith(p))
+      || (opts.write && PANE_ORG_WRITE.test(name));
+    if (!wanted || PANE_ORG_DENY.test(name)) continue;
+    out[name] = value;
+  }
+  return out;
+}
+
 const PANE_ENV_EXACT = new Set([
   'PATH', 'SHELL', 'LANG', 'LANGUAGE', 'TZ', 'COLORTERM',
   'NO_PROXY', 'no_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy',
@@ -237,6 +265,43 @@ function createPane(opts) {
     return { root, home, tmp, work };
   }
 
+  /**
+   * The organization's own context for one personal pane: a copy of the encrypted credential store (never a
+   * link to the hub's, so a session cannot change what the next one reads), the MCP config that points at
+   * that copy, and the state and log directories a run writes to. It all lives in the pane's own home,
+   * which the sandbox already binds writable; the checkout stays read-only and the hub's `.env` stays
+   * masked. Copied at every session, so a rotated credential is in the pane the next time it opens.
+   */
+  function prepareOrgContext(home, visibleHome) {
+    const nocDir = path.join(home, '.noc');
+    const visibleNoc = path.join(visibleHome, '.noc');
+    fs.mkdirSync(nocDir, { recursive: true, mode: 0o700 });
+    const owned = [];
+    try {
+      fs.copyFileSync(cfg.credentialsFile, path.join(nocDir, 'credentials.enc'));
+      fs.chmodSync(path.join(nocDir, 'credentials.enc'), 0o600);
+      owned.push(path.join(nocDir, 'credentials.enc'));
+    } catch (_) { /* an install without a store still analyses; the tool says why */ }
+    // `NOC_MCP_CONFIG` is the MCP server's own config file, and its paths are the namespace's: the pane has
+    // no other name for this directory.
+    const mcpConfig = {
+      credentialStore: { path: path.join(visibleNoc, 'credentials.enc') },
+      auditLog: { path: path.join(visibleNoc, 'mcp-audit.log') },
+    };
+    fs.writeFileSync(path.join(nocDir, 'server.json'), JSON.stringify(mcpConfig, null, 2) + '\n', { mode: 0o600 });
+    owned.push(path.join(nocDir, 'server.json'));
+    const dirs = ['state', 'logs'];
+    for (const dir of dirs) fs.mkdirSync(path.join(nocDir, dir), { recursive: true, mode: 0o700 });
+    if (cfg.sandbox && cfg.sandboxUid != null) {
+      try {
+        fs.chownSync(nocDir, cfg.sandboxUid, cfg.sandboxGid);
+        for (const dir of dirs) fs.chownSync(path.join(nocDir, dir), cfg.sandboxUid, cfg.sandboxGid);
+        for (const file of owned) fs.chownSync(file, cfg.sandboxUid, cfg.sandboxGid);
+      } catch (err) { log('Pane org context chown failed', { error: err && err.message }); }
+    }
+    return { nocDir, visibleNoc };
+  }
+
   function kill(session, reason) {
     if (session.dead) return;
     session.dead = true;
@@ -339,6 +404,7 @@ function createPane(opts) {
       workspace: session.workspace,
       home: session.home,
       shared: session.shared,
+      context: session.context,
       sandboxed: session.sandboxed,
       agent: session.agent,
       agent_label: session.agentLabel,
@@ -364,6 +430,10 @@ function createPane(opts) {
     const visibleHome = sandbox ? path.join(sandbox.mount, 'home') : home;
     const visibleRepo = sandbox ? path.join(sandbox.mount, 'repo') : null;
     const visibleNode = sandbox ? path.join(sandbox.mount, 'node') : null;
+    // Only a personal pane of a tech or a lead is a working NOC agent. A viewer's pane and the shared
+    // account tab run read-only: they are not that person's own work, so they hold no credential.
+    const org = Boolean(cfg.orgContext) && !agent.shared && (role === 'tech' || role === 'lead');
+    const orgContext = org ? prepareOrgContext(home, visibleHome) : null;
     const env = paneEnv(process.env, {
       home: visibleHome,
       tmp: sandbox ? '/tmp' : tmp,
@@ -373,6 +443,17 @@ function createPane(opts) {
       repo: visibleRepo,
       nodeBin: visibleNode ? path.join(visibleNode, 'bin') : undefined,
     });
+    if (orgContext) {
+      Object.assign(env, orgEnv(process.env, { write: Boolean(cfg.orgWrite) }));
+      env.NOC_PANE_CONTEXT = 'org';
+      env.NOC_CREDENTIALS_ENC = path.join(orgContext.visibleNoc, 'credentials.enc');
+      env.NOC_MCP_CONFIG = path.join(orgContext.visibleNoc, 'server.json');
+      env.NOC_STATE_DIR = path.join(orgContext.visibleNoc, 'state');
+      env.NOC_LOG_DIR = path.join(orgContext.visibleNoc, 'logs');
+      if (cfg.passphrase) env.NOC_MCP_PASSPHRASE = cfg.passphrase;
+    } else {
+      env.NOC_PANE_CONTEXT = 'readonly';
+    }
     if (cfg.hubUrl) {
       try { env.NOC_HUB_URL = String(typeof cfg.hubUrl === 'function' ? cfg.hubUrl() : cfg.hubUrl); } catch (_) { /* the script reports it */ }
       env.NOC_HUB_TOKEN = paneToken;
@@ -412,6 +493,7 @@ function createPane(opts) {
     }
     const session = {
       handle, key, role, agent: agent.id, agentLabel: agent.label, shared: Boolean(agent.shared),
+      context: orgContext ? 'org' : 'readonly',
       token: paneToken, pty: child, ws: null, cols: cfg.cols, rows: cfg.rows,
       ring: makeRing(RING_MAX_BYTES), startedAt: now(), lastInputAt: now(),
       bytesIn: 0, bytesOut: 0, dead: false,
@@ -451,7 +533,8 @@ function createPane(opts) {
     armIdle(session);
     attachSocket(session, ws);
     log('Pane session started', { handle, agent: agent.id, role, command: path.basename(executable), cols: cfg.cols, rows: cfg.rows });
-    audit({ event: 'open', handle, role, agent: agent.id, remote: session.remote || null, shared: session.shared || undefined });
+    audit({ event: 'open', handle, role, agent: agent.id, remote: session.remote || null,
+      shared: session.shared || undefined, context: session.context });
     return session;
   }
 
@@ -625,6 +708,6 @@ function createPane(opts) {
 }
 
 module.exports = {
-  createPane, paneEnv, paneAgents, sandboxAgentCommand, whichCommand, agentKey, makeRing,
+  createPane, paneEnv, orgEnv, paneAgents, sandboxAgentCommand, whichCommand, agentKey, makeRing,
   PANE_PATH, PANE_TERM, PANE_ENV_DENY, clampInt,
 };
