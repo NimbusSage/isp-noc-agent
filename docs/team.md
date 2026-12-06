@@ -62,10 +62,10 @@ Tokens**, **Create Personal Access Token**, and name it (the card suggests `NOC 
 the token, paste it, and press **Connect Sonar**. The hub asks Sonar who the token belongs to and refuses
 it when the address behind it is not the roster email on your handle.
 
-**MyMate.** Enter the email and password you use for MyMate and press **Connect MyMate**. The hub signs
-in with them first and only stores them after MyMate accepts the login. When you later change a monitor
-or add a note, MyMate records your account, not a shared NOC login; MyMate's own permissions for that
-account apply.
+**MyMate.** Enter the email and password you use for MyMate and press **Connect MyMate**. The hub checks
+that the email is the one on your roster handle, signs in with it, and only stores it after MyMate
+accepts the login. When you later change a monitor or add a note, MyMate records your account, not a
+shared NOC login; MyMate's own permissions for that account apply.
 
 **Google.** Press **Connect Google** and approve the consent screen with the same work account you use
 for the hub. Dashboard sign-in proves who you are; it does not let the hub call Google APIs for you, so

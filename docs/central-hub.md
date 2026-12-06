@@ -402,8 +402,8 @@ same state.
 personal access token, enters their MyMate login, and gives a separate Google consent for Calendar and
 Sheets. The hub verifies each one before storing it under that handle alone
 (`NOC_MEMBER_SECRETS_ENC`, default `mcp-server/config/member-secrets.enc`, same passphrase and format as
-the device store): Sonar must report the roster email, MyMate must accept a real login, and the Google
-consent must come from the Google account signed in to the hub. At every session that person's own
+the device store): Sonar must report the roster email, MyMate must accept a real login for that same
+address, and the Google consent must come from the Google account signed in to the hub. At every session that person's own
 panes get those connections instead of the team's, so their Sonar work carries their name and
 permissions, MyMate changes show their account, and Calendar and tracker writes use their own Google
 grant. The pane gets a private OAuth file in its own `home/.noc`, built from the hub's OAuth client and
