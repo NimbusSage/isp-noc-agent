@@ -371,14 +371,18 @@ in one directory and name it:
 ```
 
 That adds one more tab, `NOC agent (shared)`, next to the personal ones, and every session on it runs in
-that one home, so the login is done once. It is the same sandbox as every other pane — read-only
-checkout, masked secrets, unprivileged user, private `/tmp` — which is what makes it safe to hand out:
-the shared account can read the organization's work, and has no credential with which to change a device,
-post to Sonar or reach the hub's own login. The audit line for those sessions carries `"shared": true`
-next to the handle, so the operator can see who used the team account. The same account used from a
-shell on the hub, by contrast, is unrestricted, exactly like any other login there: the sandbox is a
-property of the pane, not of the account. Sign the account in by opening the tab once yourself; a pane
-that has never been signed in shows the CLI's own login prompt.
+that one home, so the login is done once. It gets the same read-scope organization context as a personal
+pane: at every session the hub copies its filtered credential store into `$HOME/.noc/`, sets the service
+tokens and the site pack, and names the person who opened the tab in `NOC_OPERATOR`, so `scripts/`, the
+MCP tools and Sonar work as they do on the box — a comment is posted as that person. It is always
+`read`: it holds no `NOC_WRITE_*` flag and no exact-device binding, so it cannot plan a device change.
+The sandbox is the same as every other pane — read-only checkout, masked hub secrets, unprivileged user,
+private `/tmp` — so it cannot reach the hub's own `.env`, its credential store or another pane's
+directory. The audit line for those sessions carries `"shared": true` next to the handle, so the
+operator can see who used the team account. The same account used from a shell on the hub, by contrast,
+is unrestricted, exactly like any other login there: the sandbox is a property of the pane, not of the
+account. Sign the account in by opening the tab once yourself; a pane that has never been signed in
+shows the CLI's own login prompt.
 
 **A personal pane is a working NOC agent.** A tech's or lead's own pane carries the organization's
 context, so the skills in `AGENTS.md` do what they say instead of stopping at a missing token: at every
@@ -413,12 +417,12 @@ credential store is filtered and re-encrypted for that scope at every session, s
 effect the next time the pane opens. `PANE_ORG_WRITE` remains an install-wide override: `1` gives every
 personal pane at least `write`, `0` takes writes away from all of them including a lead's, and unset (the
 default) lets the roster decide. `PANE_ORG_CONTEXT=0` turns the whole thing off and makes every pane
-read-only. The shared tab below never takes this path — it is an account, not a person, so it holds no
-credential.
+read-only. The shared tab below takes this path only in `read` — it is an account, not a person, so it
+never carries a write scope, and its copy of the store leaves out every credential tagged for one person.
 
-**What a read-only session may know.** The shared tab (and any pane with `PANE_ORG_CONTEXT=0`) can ask
-the hub, with the token that belongs to its own session (`NOC_HUB_URL`, `NOC_HUB_TOKEN`), for the context
-it is entitled to:
+**What a credential-free session may know.** A viewer's pane (and any pane with `PANE_ORG_CONTEXT=0`) can
+ask the hub, with the token that belongs to its own session (`NOC_HUB_URL`, `NOC_HUB_TOKEN`), for the
+context it is entitled to:
 
 ```bash
 python3 scripts/hub_context.py           # JSON: checkout, site pack, registered connections
