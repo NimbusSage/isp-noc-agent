@@ -1384,9 +1384,10 @@ function paneRenderCover() {
     ? { title: 'Session ended', body: PANE_EXIT_TEXT.exit, button: 'Start a new session', note: '' }
     : { title: 'Your own agent, your own session',
       body: s && s.shared
-        ? 'The team\'s own agent account, signed in once on the hub, in the same read-only sandbox as every '
-          + 'pane: the checkout is read-only, the secrets are masked and a device write has no credential to '
-          + 'use. Use it when you would rather not spend your own quota.'
+        ? 'The team\'s own agent account, signed in once on the hub, with the hub\'s configured NOC '
+          + 'credentials in read scope: it can read devices, tickets and sheets, and post as you. It holds '
+          + 'no device-write flag or exact-device binding, so a device change still needs a personal pane '
+          + 'with that scope. Use it when you would rather not spend your own quota.'
         : 'A private terminal on the hub, running the team\'s agent CLI in a directory only you can see. '
           + 'Nothing it shows is stored on the hub and no other tech can attach to it.',
       button: 'Open ' + name, note: '' };
@@ -1438,7 +1439,7 @@ function paneBuildTabs() {
       'data-agent': agent.id,
       'data-tone': paneTone(session),
       title: agent.shared
-        ? 'The team account, signed in once on the hub. Runs in the read-only sandbox: no secrets, no device writes.'
+        ? 'The team account, signed in once on the hub. Uses the hub\'s read-only NOC credentials in the sandbox: no device writes.'
         : undefined,
       onclick: () => paneSelect(agent.id, { connect: true }),
     }, ...children));
