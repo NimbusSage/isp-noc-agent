@@ -440,6 +440,123 @@
         </div>
       </section>
 
+      <section id="view-settings" class="view" hidden>
+        <div class="cols">
+          <article class="card">
+            <div class="card-head">
+              <h2>Your setup</h2>
+              <span class="muted small">one time, then your agent is ready</span>
+            </div>
+            <ol id="setup-steps" class="setup-steps"></ol>
+            <p class="muted small">These connections belong to you. Batch runs and the shared account
+              tab keep using the team's credentials.</p>
+          </article>
+          <article class="card">
+            <div class="card-head"><h2>You</h2></div>
+            <dl id="settings-who" class="facts"></dl>
+            <p id="settings-agent-note" class="muted small"></p>
+            <button type="button" class="button ghost small" data-goto="agent">Open your agent</button>
+          </article>
+        </div>
+
+        <article class="card" id="sonar-connect-card">
+          <div class="card-head">
+            <h2>Sonar</h2>
+            <span id="sonar-status" class="muted small"></span>
+          </div>
+          <p class="muted small">Connect your own Sonar personal access token so comments, categories
+            and bounces post as you. The hub asks Sonar who the token belongs to and checks that address
+            against your roster entry before it saves anything.</p>
+          <p id="sonar-store-note" class="notice" hidden></p>
+          <div id="sonar-connected" hidden>
+            <dl id="sonar-facts" class="facts"></dl>
+            <p class="muted small">Your own agent panes use this token from their next start; a pane
+              that is already open keeps what it started with. The team token still handles batch runs
+              and the shared account tab.</p>
+            <button id="sonar-disconnect" type="button" class="button ghost small">Disconnect</button>
+            <p id="sonar-disconnect-error" class="error" role="alert" hidden></p>
+          </div>
+          <div id="sonar-form">
+            <h3>Get a token from Sonar</h3>
+            <ol class="setup-instructions">
+              <li>Open <a id="sonar-link" href="#" target="_blank" rel="noopener noreferrer">your Sonar profile</a>.</li>
+              <li>Choose <strong>Personal Access Tokens</strong>, then <strong>Create Personal Access Token</strong>.</li>
+              <li>Name it something like <code id="sonar-token-name">NOC hub</code>, then create it.</li>
+              <li>Copy the token (Sonar shows it once) and paste it here.</li>
+            </ol>
+            <div class="row">
+              <input id="sonar-token" type="password" autocomplete="off" spellcheck="false"
+                     placeholder="paste your Sonar token" aria-label="Sonar personal access token" size="48">
+              <button id="sonar-save" type="button" class="button">Connect Sonar</button>
+            </div>
+            <p id="sonar-error" class="error" role="alert" hidden></p>
+          </div>
+        </article>
+
+        <article class="card" id="mymate-connect-card">
+          <div class="card-head">
+            <h2>MyMate</h2>
+            <span id="mymate-status" class="muted small"></span>
+          </div>
+          <p class="muted small">Connect your own MyMate login so a monitor change or note is made as your
+            account. The hub logs in with it before saving anything.</p>
+          <p id="mymate-store-note" class="notice" hidden></p>
+          <div id="mymate-connected" hidden>
+            <dl id="mymate-facts" class="facts"></dl>
+            <p class="muted small">Your own agent panes use this account from their next start. The shared
+              read-only account still serves batch runs and the shared account tab.</p>
+            <button id="mymate-disconnect" type="button" class="button ghost small">Disconnect</button>
+            <p id="mymate-disconnect-error" class="error" role="alert" hidden></p>
+          </div>
+          <div id="mymate-form">
+            <div class="row">
+              <input id="mymate-user" type="email" autocomplete="username" spellcheck="false"
+                     placeholder="MyMate email" aria-label="MyMate email" size="28">
+              <input id="mymate-password" type="password" autocomplete="current-password"
+                     placeholder="MyMate password" aria-label="MyMate password" size="24">
+              <button id="mymate-save" type="button" class="button">Connect MyMate</button>
+            </div>
+            <p id="mymate-error" class="error" role="alert" hidden></p>
+          </div>
+        </article>
+
+        <article class="card" id="google-connect-card">
+          <div class="card-head">
+            <h2>Google</h2>
+            <span id="google-status" class="muted small"></span>
+          </div>
+          <p class="muted small">Calendar and Sheets work runs as you when your pane has your own Google
+            consent. This is separate from dashboard sign-in: it lets the hub's NOC app act for you for
+            those services, and you can revoke it at any time.</p>
+          <p id="google-note" class="notice" hidden></p>
+          <div id="google-connected" hidden>
+            <dl id="google-facts" class="facts"></dl>
+            <p class="muted small">Your own agent panes get a private OAuth file from their next start.
+              The shared account tab and batch runs keep the team's Google file.</p>
+            <button id="google-disconnect" type="button" class="button ghost small">Disconnect</button>
+            <p id="google-disconnect-error" class="error" role="alert" hidden></p>
+          </div>
+          <div id="google-form">
+            <button id="google-connect" type="button" class="button">Connect Google</button>
+            <p class="muted small">You will see Google's consent screen for Calendar and Sheets. Choose
+              the same work account you use for the hub.</p>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h2>Provided by the hub</h2>
+            <span class="muted small">no setup for you</span>
+          </div>
+          <p class="muted small">Shared services the hub already holds for the team. Your pane reaches
+            them automatically, and their values are never shown here.</p>
+          <table class="table" id="shared-services">
+            <thead><tr><th>Service</th><th>Used for</th><th>Status</th><th>Note</th></tr></thead>
+            <tbody id="shared-body"></tbody>
+          </table>
+        </article>
+      </section>
+
       <section id="view-roster" class="view" hidden>
         <article class="card">
           <div class="card-head">
@@ -450,9 +567,12 @@
             a role; a member without one is only a guest. <strong>Pane</strong> is that person's agent
             pane on this hub: <em>read</em> holds the organization's read credentials, <em>write</em>
             adds the device-write flags, and <em>admin</em> also gets a writable checkout for repo and
-            site-pack work. <em>default</em> follows the role (viewer and tech read, lead admin).</p>
+            site-pack work. <em>default</em> follows the role (viewer and tech read, lead admin).
+            <strong>Sonar</strong>, <strong>MyMate</strong> and <strong>Google</strong> are the
+            connections that person made for their own panes; disconnecting one only removes this
+            hub's copy.</p>
           <table class="table" id="members">
-            <thead><tr><th>Handle</th><th>Name</th><th>Role</th><th>Pane</th><th>Email</th><th>Active</th><th></th></tr></thead>
+            <thead><tr><th>Handle</th><th>Name</th><th>Role</th><th>Pane</th><th>Email</th><th>Sonar</th><th>MyMate</th><th>Google</th><th>Active</th><th></th></tr></thead>
             <tbody id="members-body"></tbody>
           </table>
           <p id="members-error" class="error" role="alert" hidden></p>

@@ -62,6 +62,8 @@ async function harness(opts = {}) {
       memberScope: opts.memberScope,
       credentialsFile: opts.credentialsFile,
       passphrase: opts.passphrase,
+      memberEnv: opts.memberEnv,
+      memberFiles: opts.memberFiles,
     },
     log: (message, meta) => logs.push({ message, meta }),
     repoRoot: opts.repoRoot || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),
@@ -388,6 +390,57 @@ test('the shared tab carries the hub\'s read-only credentials, never a write', a
   await h.close();
   fs.rmSync(store.dir, { recursive: true, force: true });
   fs.rmSync(sharedHome, { recursive: true, force: true });
+});
+
+test('a personal pane carries its own Sonar token; the shared tab keeps the team token', async () => {
+  const store = storeFixture();
+  const sharedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pane-personal-'));
+  const agents = [
+    { id: 'freebuff', label: 'freebuff', command: 'fake-agent', args: [] },
+    { id: 'shared', label: 'NOC agent (shared)', command: 'fake-agent', args: [], home: sharedHome, shared: true },
+  ];
+  const previous = process.env.SONAR_TOKEN;
+  process.env.SONAR_TOKEN = 'team-sonar-token';
+  const h = await harness({
+    roles: { alice: 'tech' }, agents, orgContext: true, credentialsFile: store.file, passphrase: PASSPHRASE,
+    memberEnv: async (handle) => (handle === 'alice'
+      ? { SONAR_TOKEN: 'alice-personal-token', MYMATE_USER: 'alice@example.com', MYMATE_PASS: 'alice-mymate-pass' }
+      : {}),
+    memberFiles: async (handle, ctx) => {
+      if (handle !== 'alice') return {};
+      const file = path.join(ctx.dir, 'google-oauth.json');
+      fs.writeFileSync(file, JSON.stringify({ refresh_token: 'alice-google-refresh' }), { mode: 0o600 });
+      return {
+        CALENDAR_OAUTH_FILE: path.join(ctx.visibleDir, 'google-oauth.json'),
+        TRACKER_OAUTH_FILE: path.join(ctx.visibleDir, 'google-oauth.json'),
+      };
+    },
+  });
+  try {
+    await frames(connect(h.port)).until((f) => f.t === 'ready', 'personal ready');
+    const personalEnv = h.ptys[0].options.env;
+    assert.equal(personalEnv.SONAR_TOKEN, 'alice-personal-token',
+      'the person\'s own connection replaces the team token in their pane');
+    assert.equal(personalEnv.MYMATE_USER, 'alice@example.com');
+    assert.equal(personalEnv.MYMATE_PASS, 'alice-mymate-pass');
+    const googleFile = path.join(h.dir, 'pane', 'alice', 'home', '.noc', 'google-oauth.json');
+    assert.equal(personalEnv.CALENDAR_OAUTH_FILE, googleFile);
+    assert.equal(personalEnv.TRACKER_OAUTH_FILE, personalEnv.CALENDAR_OAUTH_FILE);
+    assert.equal(fs.existsSync(googleFile), true);
+
+    const shared = connect(h.port, { handle: 'alice', agent: 'shared' });
+    await frames(shared).until((f) => f.t === 'ready', 'shared ready');
+    assert.equal(h.ptys[1].options.env.SONAR_TOKEN, 'team-sonar-token',
+      'the shared account is not a person: it keeps the team token');
+    assert.equal(h.ptys[1].options.env.MYMATE_USER, undefined, 'and never a personal MyMate login');
+    assert.equal(h.ptys[1].options.env.CALENDAR_OAUTH_FILE, undefined, 'and never a personal Google file');
+  } finally {
+    await h.close();
+    if (previous === undefined) delete process.env.SONAR_TOKEN;
+    else process.env.SONAR_TOKEN = previous;
+    fs.rmSync(store.dir, { recursive: true, force: true });
+    fs.rmSync(sharedHome, { recursive: true, force: true });
+  }
 });
 
 test('the output ring keeps the newest screen and drops the oldest', () => {

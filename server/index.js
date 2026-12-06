@@ -22,7 +22,8 @@ const os = require('os');
 const net = require('net');
 
 const { createPane, PANE_PATH, sandboxAgentCommand } = require('./pane');
-const { paneScopeFor } = require('./roster');
+const { paneScopeFor, memberEntry } = require('./roster');
+const { createMemberSecrets } = require('./member_secrets');
 const { createArcade } = require('./arcade');
 const { createBoards, writePlanFile } = require('./boards');
 
@@ -585,6 +586,10 @@ function collectChecks(env, opts = {}) {
     : ['0', 'false', 'no', 'off'].includes(paneWriteRaw) ? 'off' : 'auto';
   cfg.paneCredentialsFile = path.resolve(REPO_ROOT, envStr(env, 'NOC_CREDENTIALS_ENC') || path.join('mcp-server', 'config', 'credentials.enc'));
   cfg.panePassphrase = envStr(env, 'NOC_MCP_PASSPHRASE') || '';
+  // The per-member connections (Sonar token, MyMate login, Google refresh token) sit beside the device
+  // store but are a different file: one person's connections follow that person into their own pane,
+  // never the shared account tab or the batch. Same NOCENC2 format and passphrase.
+  cfg.memberSecretsFile = path.resolve(REPO_ROOT, envStr(env, 'NOC_MEMBER_SECRETS_ENC') || path.join('mcp-server', 'config', 'member-secrets.enc'));
   cfg.paneAuditFile = path.join(cfg.logDir, 'pane_audit.jsonl');
   // The arcade's scoreboard: one best score per person per game, nothing operational in it.
   cfg.arcadeFile = envStr(env, 'ARCADE_FILE')
@@ -929,6 +934,7 @@ let shuttingDown = false;
 // an SSE response is never an idle connection for httpServer.closeIdleConnections().
 const eventStreams = new Set();
 let pane = null; // the agent pane (server/pane.js), created in startServer() and never before
+let memberSecrets = null; // per-member connected credentials (server/member_secrets.js), same
 let arcade = null; // the arcade scoreboard (server/arcade.js), same
 let boards = null; // collaboration boards (server/boards.js), same
 const boardStreams = new Map(); // board id -> Set of SSE responses watching it
@@ -1104,6 +1110,234 @@ function safeFetch(url, opts = {}) {
     return Promise.reject(new Error(`blocked by NOC_FETCH_LOOPBACK_ONLY: non-loopback host "${host}"`));
   }
   return fetch(url, { ...opts, signal: AbortSignal.timeout(CFG ? CFG.fetchTimeoutMs : 10000) });
+}
+
+// ---------------------------------------------------------------------------
+// Member connections: the per-person services a tech connects once
+// ---------------------------------------------------------------------------
+
+const SONAR_ME_QUERY = 'query NocHubMe { me { id name username email_address } }';
+
+/** The site pack's profile (non-secret org identity), or null when it is not localised. */
+function siteProfile() {
+  const file = envStr(process.env, 'NOC_PROFILE_FILE')
+    || path.join(envStr(process.env, 'NOC_SITE_PACK_DIR') || path.join(REPO_ROOT, 'site-pack'), 'profile.json');
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { return null; }
+}
+
+/** A base URL the hub may send a credential to: https, or http only on loopback, never with userinfo. */
+function usableBaseUrl(value, opts = {}) {
+  const text = String(value || '').trim();
+  if (!text) return '';
+  let url;
+  try { url = new URL(text); } catch (_) { return ''; }
+  if (url.username || url.password || url.search || url.hash) return '';
+  const httpOk = url.protocol === 'http:' && (opts.allowHttp === true || isLoopbackAddress(url.hostname));
+  if (url.protocol !== 'https:' && !httpOk) return '';
+  return text.replace(/\/+$/, '');
+}
+
+/** Sonar's address, in the order the scripts use: env, then the org profile, then its resource entry. */
+function sonarBaseUrl() {
+  const profile = siteProfile();
+  const resource = profile && profile.resources && profile.resources.sonar;
+  const candidates = [
+    process.env.SONAR_BASE_URL,
+    process.env.ORG_SONAR_BASE_URL,
+    profile && profile.org && profile.org.sonar_base_url,
+    typeof resource === 'string' ? resource : (resource && (resource.url || resource.value)),
+  ];
+  for (const candidate of candidates) {
+    const base = usableBaseUrl(candidate);
+    if (base) return base;
+  }
+  return '';
+}
+
+/**
+ * Verify a pasted Sonar token and read the identity behind it. The hub never stores a token it could
+ * not verify, and the address Sonar reports is what the roster binding is checked against.
+ */
+async function sonarMe(token) {
+  const base = sonarBaseUrl();
+  if (!base) return { ok: false, status: 503, error: 'sonar_not_configured', detail: 'The hub has no Sonar URL configured; ask a lead to register it.' };
+  let res;
+  try {
+    res = await safeFetch(base + '/api/graphql', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ query: SONAR_ME_QUERY }),
+    });
+  } catch (_) {
+    return { ok: false, status: 502, error: 'sonar_unreachable', detail: 'The hub could not reach Sonar; try again shortly.' };
+  }
+  if (res.status === 401 || res.status === 403) {
+    return { ok: false, status: 400, error: 'token_refused', detail: 'Sonar refused that token. Create a personal access token and paste it again.' };
+  }
+  if (!res.ok) {
+    return { ok: false, status: 502, error: 'sonar_error', detail: 'Sonar answered ' + res.status + '.' };
+  }
+  let payload = null;
+  try { payload = await res.json(); } catch (_) { payload = null; }
+  const me = payload && payload.data && payload.data.me;
+  const email = me && me.email_address ? String(me.email_address).trim().toLowerCase() : '';
+  if (!me || !email) {
+    return { ok: false, status: 400, error: 'token_refused', detail: 'Sonar did not accept that token as a personal token for a user with an email address.' };
+  }
+  return {
+    ok: true,
+    me: { id: me.id, name: String(me.name || me.public_name || me.username || ''), email },
+  };
+}
+
+/** MyMate's address: MYMATE_URL, then the profile's resource entry. MyMate is often plain http on the LAN. */
+function mymateBaseUrl() {
+  const profile = siteProfile();
+  const resource = profile && profile.resources && profile.resources.mymate;
+  const candidates = [
+    process.env.MYMATE_URL,
+    typeof resource === 'string' ? resource : (resource && (resource.url || resource.value)),
+  ];
+  for (const candidate of candidates) {
+    const base = usableBaseUrl(candidate, { allowHttp: true });
+    if (base) return base;
+  }
+  return '';
+}
+
+/**
+ * Log in to MyMate with the credentials the person pasted. The low-level request helper skips the
+ * self-signed certificate for that one request only (it is the org's own monitor), and the password
+ * goes in the body, never a command line. A 2xx login plus an authenticated read proves the account.
+ */
+async function mymateLogin(user, password) {
+  const base = mymateBaseUrl();
+  if (!base) return { ok: false, status: 503, error: 'mymate_not_configured', detail: 'The hub has no MyMate URL configured; ask a lead to register it.' };
+  try {
+    const { mymateRequest, mergeCookies } = await import('../scripts/mymate_session.mjs');
+    let jar = [];
+    const csrf = await mymateRequest(base + '/sanctum/csrf-cookie', { headers: { Accept: 'application/json' } });
+    jar = mergeCookies(jar, csrf.setCookies);
+    const xsrf = decodeURIComponent((jar.find((cookie) => cookie.startsWith('XSRF-TOKEN=')) || '=').split('=').slice(1).join('=') || '');
+    const login = await mymateRequest(base + '/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json', Accept: 'application/json', 'X-XSRF-TOKEN': xsrf,
+        Cookie: jar.join('; '), Origin: base, Referer: base + '/',
+      },
+      body: JSON.stringify({ email: user, password }),
+    });
+    if (login.status === 401 || login.status === 403 || login.status === 422) {
+      return { ok: false, status: 400, error: 'login_refused', detail: 'MyMate refused that email and password.' };
+    }
+    if (login.status < 200 || login.status >= 300) {
+      return { ok: false, status: 502, error: 'mymate_error', detail: 'MyMate answered ' + login.status + ' during login.' };
+    }
+    jar = mergeCookies(jar, login.setCookies);
+    const check = await mymateRequest(base + '/api/system-status', {
+      headers: { Accept: 'application/json', Origin: base, Referer: base + '/', Cookie: jar.join('; ') },
+    });
+    if (check.status === 401 || check.status === 403) {
+      return { ok: false, status: 400, error: 'login_refused', detail: 'MyMate accepted the login but the session could not read the monitor.' };
+    }
+    return { ok: true, me: { user } };
+  } catch (_) {
+    return { ok: false, status: 502, error: 'mymate_unreachable', detail: 'The hub could not log in to MyMate; try again shortly.' };
+  }
+}
+
+/**
+ * Write one person's Google OAuth file for a pane. Pure enough to test: the caller passes the paths,
+ * the decrypted record and the client credentials. The file is owner-only and must live outside the
+ * checkout, because scripts/google_user_auth.mjs refuses a secret file inside the repository.
+ */
+function writeMemberGoogleFile(opts) {
+  const { dir, visibleDir, google, clientId, clientSecret } = opts;
+  const log = typeof opts.log === 'function' ? opts.log : () => {};
+  const repoRoot = opts.repoRoot || REPO_ROOT;
+  const file = path.join(dir, 'google-oauth.json');
+  try {
+    if (!google || !clientId || !clientSecret) {
+      fs.rmSync(file, { force: true });
+      return {};
+    }
+    const repo = fs.realpathSync(repoRoot);
+    const realDir = fs.realpathSync(dir);
+    if (realDir === repo || realDir.startsWith(repo + path.sep)) {
+      log('Pane Google OAuth file would sit inside the checkout; set PANE_DIR outside the repo');
+      return {};
+    }
+    fs.writeFileSync(file, JSON.stringify({
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: google.refresh_token,
+    }, null, 2) + '\n', { mode: 0o600 });
+    fs.chmodSync(file, 0o600);
+    if (opts.sandboxUid != null) {
+      try { fs.chownSync(file, opts.sandboxUid, opts.sandboxGid); } catch (_) { /* the scripts report access */ }
+    }
+    const visible = path.join(visibleDir, 'google-oauth.json');
+    return { CALENDAR_OAUTH_FILE: visible, TRACKER_OAUTH_FILE: visible };
+  } catch (err) {
+    log('Pane Google OAuth file unavailable', { error: err && err.message });
+    return {};
+  }
+}
+
+/** Presence of the hub-provided services a pane uses. Never a value, only ready or missing. */
+function sharedConnections() {
+  const profile = siteProfile();
+  const resource = (name) => {
+    const value = profile && profile.resources && profile.resources[name];
+    if (typeof value === 'string') return value;
+    return (value && (value.url || value.value)) || '';
+  };
+  const envOn = (name) => Boolean(envStr(process.env, name));
+  const fileOn = (name) => {
+    const value = envStr(process.env, name);
+    if (!value) return false;
+    try { return fs.statSync(path.resolve(REPO_ROOT, value)).isFile(); } catch (_) { return false; }
+  };
+  // Either the encrypted store, or the plain-env device credentials an install may use instead.
+  const storeReady = Boolean(CFG && CFG.paneCredentialsFile && CFG.panePassphrase && fs.existsSync(CFG.paneCredentialsFile))
+    || envOn('NOC_MIKROTIK_SSH_PASSWORD') || envOn('NOC_UBNT_WAVE_PASSWORD') || envOn('NOC_UBNT_UISP_API_TOKEN');
+  return [
+    {
+      key: 'devices', label: 'Network devices', used_for: 'Device reads, gated writes and the troubleshooting tools',
+      status: storeReady ? 'ready' : 'missing',
+      note: storeReady ? 'The hub holds the encrypted device credential store.' : 'A lead still needs to load the device credential store or its passphrase.',
+    },
+    {
+      key: 'sonar-team', label: 'Team Sonar token', used_for: 'Batch runs and the shared account tab',
+      status: envOn('SONAR_TOKEN') ? 'ready' : 'missing',
+      note: envOn('SONAR_TOKEN') ? 'Your personal token replaces it only in your own panes.' : 'A lead needs to set SONAR_TOKEN in the hub environment.',
+    },
+    {
+      key: 'mymate', label: 'MyMate', used_for: 'Live device status, outages and link topology',
+      status: envOn('MYMATE_USER') && envOn('MYMATE_PASS') ? 'ready' : 'missing',
+      note: envOn('MYMATE_USER') && envOn('MYMATE_PASS') ? 'One read-only account shared by the team.' : 'Ask a lead to add the read-only MyMate account.',
+    },
+    {
+      key: 'librenms', label: 'LibreNMS', used_for: 'Corroborating a device or interface',
+      status: envOn('LIBRENMS_URL') && envOn('LIBRENMS_TOKEN') ? 'ready' : 'missing',
+      note: envOn('LIBRENMS_TOKEN') ? 'Shared read-only API token.' : 'Not configured on this hub.',
+    },
+    {
+      key: 'uisp', label: 'UISP', used_for: 'Radio and CPE inventory lookups',
+      status: envOn('NOC_UBNT_UISP_API_TOKEN') || resource('uisp') ? 'ready' : 'missing',
+      note: envOn('NOC_UBNT_UISP_API_TOKEN') ? 'Shared controller token.' : (resource('uisp') ? 'Registered; credentials come from the device store.' : 'Not registered on this hub.'),
+    },
+    {
+      key: 'calendar', label: 'Google Calendar', used_for: 'Dispatching a field tech',
+      status: fileOn('CALENDAR_OAUTH_FILE') ? 'ready' : 'missing',
+      note: fileOn('CALENDAR_OAUTH_FILE') ? 'The hub holds the OAuth file.' : 'Not set up on this hub.',
+    },
+    {
+      key: 'tracker', label: 'Ticket tracker sheet', used_for: 'Creating a tracker row',
+      status: fileOn('TRACKER_OAUTH_FILE') && envOn('TRACKER_SPREADSHEET_ID') ? 'ready' : 'missing',
+      note: fileOn('TRACKER_OAUTH_FILE') && envOn('TRACKER_SPREADSHEET_ID') ? 'The hub holds the OAuth file and sheet id.' : 'Not set up on this hub.',
+    },
+  ];
 }
 
 // ---------------------------------------------------------------------------
@@ -3018,6 +3252,52 @@ function createApp() {
   // verifier travel in a short-lived HttpOnly cookie, never in the URL, so the request that
   // finishes the flow is provably the browser that started it.
   const authLimiter = makeRateLimiter({ name: 'auth', getLimit: () => 60, getWindowMs: () => 60000 });
+  // One consent covers the Calendar and Sheets work a NOC agent does on the person's own behalf. The
+  // refresh token is stored per member; the pane gets a private OAuth file written from it.
+  const GOOGLE_CONNECT_SCOPES = [
+    'openid', 'email',
+    'https://www.googleapis.com/auth/calendar.events',
+    'https://www.googleapis.com/auth/calendar.readonly',
+    'https://www.googleapis.com/auth/spreadsheets',
+    'https://www.googleapis.com/auth/drive.readonly',
+  ].join(' ');
+
+  // A second, incremental consent for an already signed-in person. Same OAuth client and redirect URI
+  // as sign-in, with offline access and the integration scopes; the callback stores only their refresh
+  // token, never a session replacement.
+  app.get('/auth/google/connect', authLimiter, (req, res) => {
+    if (!oauthReady()) return res.redirect(302, '/ui/#settings');
+    if (!memberSecrets || !memberSecrets.ready()) return res.redirect(302, '/ui/#settings');
+    const session = verifyValue(parseCookies(req.headers.cookie)[SESSION_COOKIE]);
+    if (!session || typeof session.e !== 'string' || !session.e) {
+      return res.redirect(302, '/auth/login?next=' + encodeURIComponent('/ui/#settings'));
+    }
+    const oauth = CFG.oauth;
+    try {
+      const state = b64u(crypto.randomBytes(24));
+      const verifier = b64u(crypto.randomBytes(32));
+      const challenge = b64u(crypto.createHash('sha256').update(verifier).digest());
+      res.setHeader('Set-Cookie', setCookieHeader(OAUTH_COOKIE,
+        signValue({ s: state, v: verifier, g: 'google', e: session.e, exp: Date.now() + SESSION_STATE_MS }), 600));
+      const url = new URL(oauth.authorizeUrl);
+      url.searchParams.set('client_id', oauth.clientId);
+      url.searchParams.set('redirect_uri', oauth.publicUrl + '/auth/callback');
+      url.searchParams.set('response_type', 'code');
+      url.searchParams.set('scope', GOOGLE_CONNECT_SCOPES);
+      url.searchParams.set('state', state);
+      url.searchParams.set('code_challenge', challenge);
+      url.searchParams.set('code_challenge_method', 'S256');
+      url.searchParams.set('access_type', 'offline');
+      url.searchParams.set('include_granted_scopes', 'true');
+      url.searchParams.set('prompt', 'consent');
+      url.searchParams.set('login_hint', session.e);
+      url.searchParams.set('hd', oauth.domain);
+      return res.redirect(302, url.toString());
+    } catch (err) {
+      log('Google connect start failed', { error: errSummary(err) });
+      return res.redirect(302, '/ui/#settings');
+    }
+  });
 
   app.get('/auth/login', authLimiter, (req, res) => {
     if (!oauthReady()) return res.redirect(302, '/ui/');
@@ -3077,6 +3357,29 @@ function createApp() {
       const data = await exchange.json();
       const claims = claimsFromIdToken(data && data.id_token, oauth);
       if (!claims.email) return fail(claims.error || 'claims');
+      // The incremental Google connection: the consent must come from the same person who is signed
+      // in, the account must still be on the roster, and only the refresh token is kept.
+      if (pending.g === 'google') {
+        if (pending.e !== claims.email) return fail('connect_email');
+        const who = await resolveEmail(claims.email);
+        if (!who || !['tech', 'lead'].includes(String(who.role))) return fail('connect_role');
+        if (!data.refresh_token) return fail('connect_no_token');
+        const granted = String(data.scope || '').split(/\s+/).filter(Boolean);
+        const needed = ['https://www.googleapis.com/auth/calendar.events', 'https://www.googleapis.com/auth/spreadsheets'];
+        if (!needed.every((scope) => granted.includes(scope))) return fail('connect_scope');
+        if (!memberSecrets || !memberSecrets.ready()) return fail('connect_store');
+        try {
+          await memberSecrets.setGoogle(String(who.handle), {
+            refresh_token: data.refresh_token, email: claims.email, scopes: granted.join(' '),
+          });
+        } catch (err) {
+          log('Google connection could not be saved', { error: errSummary(err) });
+          return fail('connect_store');
+        }
+        log('Google connection stored', { handle: String(who.handle), email: claims.email });
+        res.setHeader('Set-Cookie', clearCookieHeader(OAUTH_COOKIE));
+        return res.redirect(302, '/ui/#settings');
+      }
       const ttlSec = Math.round(oauth.ttlMs / 1000);
       res.setHeader('Set-Cookie', [
         setCookieHeader(SESSION_COOKIE, signValue({ e: claims.email, exp: Date.now() + oauth.ttlMs }), ttlSec),
@@ -3365,6 +3668,143 @@ function createApp() {
       return res.status(400).json({ error: 'unknown_agent' });
     }
     return res.json({ ok: true, closed: pane.closeHandle(req.broker.handle, 'closed', agent || undefined) });
+  });
+
+  // --- Settings: the one-time personal connections ---------------------------
+  // A person connects their own Sonar token here instead of asking a lead to copy a token into an
+  // environment. The hub verifies it with Sonar, checks that the address behind it is the roster
+  // address on this person's handle, and keeps it encrypted for that handle alone. The Settings page
+  // sees presence and the address Sonar reported; no route ever returns the token.
+  const normEmail = (value) => String(value || '').trim().toLowerCase();
+
+  app.get('/api/v1/settings', async (req, res) => {
+    const handle = req.broker.handle;
+    const canWork = ['tech', 'lead'].includes(req.broker.role);
+    const member = memberEntry(handle, { env: process.env, repoRoot: REPO_ROOT }) || {};
+    const conn = memberSecrets
+      ? await memberSecrets.status(handle)
+      : { ready: false, reason: 'unavailable', sonar: { connected: false }, mymate: { connected: false }, google: { connected: false } };
+    return res.json({
+      ok: true,
+      handle,
+      name: req.broker.name || String(member.name || ''),
+      role: req.broker.role,
+      email: normEmail(member.email),
+      email_linked: Boolean(normEmail(member.email)),
+      store: { ready: conn.ready, reason: conn.reason || null },
+      sonar: conn.sonar,
+      sonar_base_url: sonarBaseUrl(),
+      mymate: conn.mymate,
+      mymate_url: mymateBaseUrl(),
+      google: conn.google,
+      google_connect: {
+        available: oauthReady() && Boolean(CFG.oauth.clientId && CFG.oauth.clientSecret)
+          && Boolean(memberSecrets && memberSecrets.ready()),
+      },
+      can_connect: canWork,
+      agent: {
+        pane_enabled: Boolean(CFG.paneEnabled && canWork),
+        scope: CFG.paneOrgContext
+          ? paneScopeFor(handle, req.broker.role, { repoRoot: REPO_ROOT, env: process.env, writeMode: CFG.paneOrgWriteMode })
+          : 'read',
+      },
+      shared: sharedConnections(),
+    });
+  });
+
+  app.post('/api/v1/settings/sonar', jsonParser, async (req, res) => {
+    if (!requireBrokerRole(req, res, 'tech')) return;
+    if (!memberSecrets || !memberSecrets.ready()) {
+      return res.status(503).json({
+        error: 'not_configured',
+        detail: 'The hub cannot store personal tokens yet: it needs NOC_MCP_PASSPHRASE (and NOC_MEMBER_SECRETS_ENC, if you moved the file).',
+      });
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const token = typeof body.token === 'string' ? body.token.trim() : '';
+    if (!/^\S{20,512}$/.test(token)) {
+      return res.status(400).json({ error: 'invalid_token', detail: 'That does not look like a Sonar personal access token.' });
+    }
+    const verified = await sonarMe(token);
+    if (!verified.ok) return res.status(verified.status).json({ error: verified.error, detail: verified.detail });
+    const handle = req.broker.handle;
+    const member = memberEntry(handle, { env: process.env, repoRoot: REPO_ROOT }) || {};
+    const rosterEmail = normEmail(member.email);
+    if (rosterEmail && verified.me.email !== rosterEmail) {
+      return res.status(403).json({
+        error: 'token_email_mismatch',
+        detail: 'That token belongs to ' + verified.me.email + ', but the roster has ' + rosterEmail + ' for ' + handle + '. Sign in to Sonar as yourself and create the token there.',
+      });
+    }
+    let out;
+    try {
+      out = await memberSecrets.setSonar(handle, { ...verified.me, token, verified: Boolean(rosterEmail) });
+    } catch (err) {
+      log('Member Sonar token could not be saved', { handle, error: errSummary(err) });
+      return res.status(500).json({ error: 'save_failed', detail: 'The hub could not write its encrypted member store.' });
+    }
+    log('Member Sonar token connected', { handle, sonar_user_id: verified.me.id, email: verified.me.email, verified: Boolean(rosterEmail) });
+    return res.json({ ok: true, sonar: out.sonar, store: { ready: out.ready, reason: out.reason || null } });
+  });
+
+  app.delete('/api/v1/settings/sonar', async (req, res) => {
+    if (!memberSecrets) return res.status(503).json({ error: 'unavailable' });
+    try {
+      const out = await memberSecrets.clear(req.broker.handle, 'sonar');
+      log('Member Sonar token disconnected', { handle: req.broker.handle, by: req.broker.handle });
+      return res.json({ ok: true, sonar: out.sonar });
+    } catch (err) {
+      log('Member Sonar token could not be disconnected', { handle: req.broker.handle, error: errSummary(err) });
+      return res.status(500).json({ error: 'save_failed', detail: 'The hub could not write its encrypted member store.' });
+    }
+  });
+
+  app.post('/api/v1/settings/mymate', jsonParser, async (req, res) => {
+    if (!requireBrokerRole(req, res, 'tech')) return;
+    if (!memberSecrets || !memberSecrets.ready()) {
+      return res.status(503).json({ error: 'not_configured', detail: 'The hub cannot store personal credentials yet: it needs NOC_MCP_PASSPHRASE.' });
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const user = typeof body.user === 'string' ? body.user.trim() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!/^\S{3,254}$/.test(user) || !password || password.length > 512 || /[\r\n]/.test(password)) {
+      return res.status(400).json({ error: 'invalid_credentials', detail: 'Enter the email and password you use to sign in to MyMate.' });
+    }
+    const verified = await mymateLogin(user, password);
+    if (!verified.ok) return res.status(verified.status).json({ error: verified.error, detail: verified.detail });
+    let out;
+    try {
+      out = await memberSecrets.setMyMate(req.broker.handle, { user, pass: password });
+    } catch (err) {
+      log('Member MyMate credentials could not be saved', { handle: req.broker.handle, error: errSummary(err) });
+      return res.status(500).json({ error: 'save_failed', detail: 'The hub could not write its encrypted member store.' });
+    }
+    log('Member MyMate account connected', { handle: req.broker.handle, mymate_user: user });
+    return res.json({ ok: true, mymate: out.mymate, store: { ready: out.ready, reason: out.reason || null } });
+  });
+
+  app.delete('/api/v1/settings/mymate', async (req, res) => {
+    if (!memberSecrets) return res.status(503).json({ error: 'unavailable' });
+    try {
+      const out = await memberSecrets.clear(req.broker.handle, 'mymate');
+      log('Member MyMate account disconnected', { handle: req.broker.handle });
+      return res.json({ ok: true, mymate: out.mymate });
+    } catch (err) {
+      log('Member MyMate account could not be disconnected', { handle: req.broker.handle, error: errSummary(err) });
+      return res.status(500).json({ error: 'save_failed', detail: 'The hub could not write its encrypted member store.' });
+    }
+  });
+
+  app.delete('/api/v1/settings/google', async (req, res) => {
+    if (!memberSecrets) return res.status(503).json({ error: 'unavailable' });
+    try {
+      const out = await memberSecrets.clear(req.broker.handle, 'google');
+      log('Member Google connection disconnected', { handle: req.broker.handle });
+      return res.json({ ok: true, google: out.google });
+    } catch (err) {
+      log('Member Google connection could not be disconnected', { handle: req.broker.handle, error: errSummary(err) });
+      return res.status(500).json({ error: 'save_failed', detail: 'The hub could not write its encrypted member store.' });
+    }
   });
 
   app.get('/api/v1/state', async (req, res) => {
@@ -4008,8 +4448,41 @@ function createApp() {
       log('Roster read failed', { handle: req.broker.handle, code: out.code });
       return res.status(500).json({ error: 'roster unavailable' });
     }
+    // Presence only: whether each person has connected their own accounts, never a value.
+    const present = memberSecrets
+      ? await Promise.all(['sonar', 'mymate', 'google'].map((field) => memberSecrets.handlesWith(field)))
+      : [[], [], []];
+    const connected = {
+      sonar: new Set(present[0]), mymate: new Set(present[1]), google: new Set(present[2]),
+    };
+    payload.members = (Array.isArray(payload.members) ? payload.members : []).map((member) => ({
+      ...member,
+      sonar_connected: connected.sonar.has(member.handle),
+      mymate_connected: connected.mymate.has(member.handle),
+      google_connected: connected.google.has(member.handle),
+    }));
     return res.json(payload);
   });
+
+  // Offboarding: a lead disconnects a member's personal connection without their password or token.
+  // The Sonar token itself may still exist in Sonar; the member (or a Sonar admin) revokes it there.
+  // A Google refresh token is revoked at myaccount.google.com/permissions.
+  for (const field of ['sonar', 'mymate', 'google']) {
+    app.delete('/api/v1/members/:handle/connections/' + field, async (req, res) => {
+      if (!requireBrokerRole(req, res, 'lead')) return;
+      const handle = String(req.params.handle || '').trim().toLowerCase();
+      if (!HANDLE_ARG_RE.test(handle)) return res.status(400).json({ error: 'invalid handle' });
+      if (!memberSecrets) return res.status(503).json({ error: 'unavailable' });
+      try {
+        const out = await memberSecrets.clear(handle, field);
+        log('Member connection disconnected', { field, handle, by: req.broker.handle, via: req.team ? req.team.via : 'token' });
+        return res.json({ ok: true, handle, connection: field, state: out[field] });
+      } catch (err) {
+        log('Member connection could not be disconnected', { field, handle, by: req.broker.handle, error: errSummary(err) });
+        return res.status(500).json({ error: 'save_failed', detail: 'The hub could not write its encrypted member store.' });
+      }
+    });
+  }
 
   const MEMBER_ROLES = ['viewer', 'tech', 'lead'];
   const MEMBER_PANE_SCOPES = ['read', 'write', 'admin', 'default'];
@@ -4300,6 +4773,12 @@ function startServer() {
     },
   });
 
+  memberSecrets = createMemberSecrets({
+    file: CFG.memberSecretsFile,
+    passphrase: CFG.panePassphrase,
+    log,
+  });
+
   pane = createPane({
     cfg: {
       enabled: CFG.paneEnabled,
@@ -4338,6 +4817,21 @@ function startServer() {
       memberScope: (handle, role) => paneScopeFor(handle, role, { repoRoot: REPO_ROOT, env: process.env, writeMode: CFG.paneOrgWriteMode }),
       credentialsFile: CFG.paneCredentialsFile,
       passphrase: CFG.panePassphrase,
+      // A tech's or lead's own pane gets their connected Sonar token and MyMate login instead of the
+      // team's; the shared account tab passes no handle here, so it keeps the organization's values.
+      memberEnv: (handle) => memberSecrets.envFor(handle),
+      // A connected Google account becomes an owner-only OAuth file in this pane's .noc, so the Calendar
+      // and tracker scripts refresh on that person's own grant. No file exists when they have not connected.
+      memberFiles: async (handle, ctx) => writeMemberGoogleFile({
+        dir: ctx.dir,
+        visibleDir: ctx.visibleDir,
+        google: await memberSecrets.googleFor(handle),
+        clientId: CFG.oauth.clientId,
+        clientSecret: CFG.oauth.clientSecret,
+        sandboxUid: CFG.paneSandboxUid,
+        sandboxGid: CFG.paneSandboxGid,
+        log,
+      }),
     },
     log,
     authorize: paneAuthorize,
@@ -4416,6 +4910,7 @@ if (require.main === module) {
 
 module.exports = {
   shlexSplit, substitutePlaceholders, collectChecks, buildAgentEnv, buildAgentCommand, escapeHtml, wrapUntrusted,
+  writeMemberGoogleFile,
   neutralizeUntrusted, fillTemplate, extractCredential, safeEqual, isPlaceholderToken, parseBytes,
   zonedParts, wallToEpoch, isInPeakWindow, nextPeakFire, peakWindowDateKey, redactString, extractJsonArrays, detectQuotaError,
   _setSecretsForTest: (list) => { secretValues = list; },

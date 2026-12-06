@@ -373,8 +373,10 @@ in one directory and name it:
 That adds one more tab, `NOC agent (shared)`, next to the personal ones, and every session on it runs in
 that one home, so the login is done once. It gets the same read-scope organization context as a personal
 pane: at every session the hub copies its filtered credential store into `$HOME/.noc/`, sets the service
-tokens and the site pack, and names the person who opened the tab in `NOC_OPERATOR`, so `scripts/`, the
-MCP tools and Sonar work as they do on the box — a comment is posted as that person. It is always
+tokens and the site pack, and names the person who opened the tab in `NOC_OPERATOR`, so `scripts/` and
+the MCP tools work as they do on the box. Sonar still posts under the team token on this tab, so a
+comment is attributed to the team account rather than the opener; a person who wants their own
+attribution connects a token on **Settings** and uses their personal pane. It is always
 `read`: it holds no `NOC_WRITE_*` flag and no exact-device binding, so it cannot plan a device change.
 The sandbox is the same as every other pane — read-only checkout, masked hub secrets, unprivileged user,
 private `/tmp` — so it cannot reach the hub's own `.env`, its credential store or another pane's
@@ -395,6 +397,23 @@ nothing goes stale: the checkout, the site pack and the store are the hub's own,
 session. That is what "in sync" means here — the hub is the copy of record, and a laptop joins it once
 with `python3 scripts/pack.py join` (site pack, connections and the roster) so its agent works from the
 same state.
+
+**Your own connections.** The **Settings** tab is the one-time setup page. A tech pastes a Sonar
+personal access token, enters their MyMate login, and gives a separate Google consent for Calendar and
+Sheets. The hub verifies each one before storing it under that handle alone
+(`NOC_MEMBER_SECRETS_ENC`, default `mcp-server/config/member-secrets.enc`, same passphrase and format as
+the device store): Sonar must report the roster email, MyMate must accept a real login, and the Google
+consent must come from the Google account signed in to the hub. At every session that person's own
+panes get those connections instead of the team's, so their Sonar work carries their name and
+permissions, MyMate changes show their account, and Calendar and tracker writes use their own Google
+grant. The pane gets a private OAuth file in its own `home/.noc`, built from the hub's OAuth client and
+that person's refresh token; the shared account tab and the batch keep the team connections. No page or
+API returns a value: **Settings** shows the verified address or login and when it was connected, and
+**Team** shows a lead whether each member is connected. Disconnecting removes the hub's copy (a lead can
+do it for someone during offboarding); the Sonar token is revoked in Sonar and the Google grant at
+`myaccount.google.com/permissions`. LibreNMS, UISP and HetrixTools remain shared services the hub holds
+once, and **Settings** lists their presence so a tech can see what is ready without being handed a
+credential.
 
 The hub's control secrets are not part of that context. `HUB_*`, the webhook and governance tokens, the
 broker and every `PANE_*` value stay behind the allowlist in `server/pane.js`. What else a pane may hold
@@ -483,7 +502,10 @@ employee who is not on the roster sees only the service status. It needs the hos
    credentials -> OAuth client ID -> Web application*. Set the audience/user type to **Internal** so
    only your Workspace domain can consent, which is the first of the two domain checks (the hub also
    checks the `hd` and `email` claims itself).
-2. **Redirect URI:** `https://<host>/auth/callback`, exactly, no trailing slash.
+2. **Redirect URI:** `https://<host>/auth/callback`, exactly, no trailing slash. The same client is
+   reused later for each member's Calendar/Sheets consent, so also enable the **Google Calendar API**
+   and **Google Sheets API**, and add the scopes `calendar.events`, `calendar.readonly`, `spreadsheets`
+   and `drive.readonly` on the OAuth consent screen (Internal).
 3. **Put the values in the hub's environment.** The secret goes through `env_set.py`, never a shell
    history or a chat message:
 
