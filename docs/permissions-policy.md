@@ -75,7 +75,8 @@ ceiling; the pane scope is only ever a narrowing or a delegated grant within it.
   tagged for another person is never in it. Lowering a scope takes effect on that pane's next session.
 - A stored scope above the role is clamped at session start, and a role change drops a stored scope the
   new role cannot carry (`team.py` refuses to write one in the first place).
-- The shared team-account tab and any pane with `PANE_ORG_CONTEXT=0` are always read-only.
+- The shared team-account tab is always `read`: the hub's read credentials, never `NOC_WRITE_*` or
+  exact-device bindings. Any pane with `PANE_ORG_CONTEXT=0` holds no credential at all.
 - Roster edits are a lead action, through `team.py` or the Team page; a pane editing its clone's
   `team.json` changes only that clone until the change is reviewed, merged and deployed.
 - `PANE_ORG_WRITE=0` is an install-wide kill switch for pane writes; `PANE_ORG_WRITE=1` is an
