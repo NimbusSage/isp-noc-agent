@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""ticket_rules.py - the literal keyword rules of the AGENTS.md ticket workflow, in one place.
+"""ticket_rules.py - the literal keyword rules of the ticket workflow, in one place.
 
-Every term here is copied from AGENTS.md (Steps 0, 3.5b, 3.7) and the comment markers the skills write. A test
-(scripts/test_ticket_facts.py) fails when a term here no longer appears in AGENTS.md, so a rule change there must
-be mirrored here. These are keyword HITS only: whether a ticket is weather-related "in other words", or which
+Every term here is copied from the `ticket-processing` skill (Steps 0, 3.5b, 3.7) and the comment markers the
+skills write. A test (scripts/test_ticket_facts.py) fails when a term here no longer appears in AGENTS.md or that
+skill, so a rule change there must be mirrored here. These are keyword HITS only: whether a ticket is weather-related "in other words", or which
 tower it names, stays the agent's judgment.
 """
 import re

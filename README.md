@@ -48,9 +48,9 @@ sandbox account, as [docs/central-hub.md](docs/central-hub.md) describes.
 | Overview, Inbox, Activity, Sites | the open NOC queue, a live event stream, and what is happening per site |
 | Security | ingress provenance for every ticket, and any suspected prompt injection |
 | Roster | who works here, their role, and recent activity (a lead maintains it) |
-| Board | shared whiteboards: one per incident, three columns, a revision per card |
+| Board | shared infinite-canvas whiteboards: lanes you can rename or copy, notes, tickets, sites, simple actions and live presence |
 | Agent | a private terminal per tech, in its own mount namespace, with a tab per configured agent (freebuff, OpenCode), click/copy/paste and link handling |
-| Arcade | three full-size canvas games, one per tab, and a per-handle leaderboard |
+| Arcade | four games (three canvas, plus two-player Packet Duel), one per tab, with per-handle ladders |
 
 Boards are either **community** (every signed-in person reads and writes) or **restricted** to the
 roles named in their audience; a board outside your audience is absent from the list and answers 404,

@@ -11,7 +11,7 @@
 .mcp.json :: Registers the MCP server for Claude Code
 .opencode/ :: Parent directory for the skills folder
 .opencode/skills/ :: One folder per skill; agent loads each on demand from SKILL.md
-AGENTS.md :: Agent instructions: ticket workflow gates, thresholds, exit codes and credential rules
+AGENTS.md :: Agent instructions: shared rules, skills index and device access; points to the ticket-processing skill
 CLAUDE.md :: Imports AGENTS.md for Claude Code and states credential rules
 CONTRIBUTING.md :: Contribution guide: protected files, skill tiers, sign-off, hooks and secrets
 LICENSE :: GPL-3.0
