@@ -1,8 +1,8 @@
 /* NOC Agent arcade: three canvas games plus Packet Duel, with generated art and no external dependencies.
  *
  * The page's CSP allows only this origin's scripts, styles and images, so the games are drawn in code
- * and the duel's art is served from art/ under this folder: no fonts or audio files, and sound is
- * synthesised with WebAudio on the first Play click.
+ * and the duel's art is served from art/ under this folder: no fonts or audio files. Effects and an
+ * original cyberpunk music loop are synthesised with WebAudio after the first user gesture.
  * Scores go to the hub (`POST /api/v1/arcade/score`) and each ladder keeps one best run per person;
  * the duel is drawn by server/ui/duel.js from a match the hub owns.
  *
@@ -65,15 +65,26 @@
     },
     duel: {
       name: 'Packet Duel',
-      blurb: 'Hold the link. Break theirs. Two links, twenty integrity and one fiber between them — play packets from your hand until the far side drops.',
-      keys: 'click a card to play it · End turn banks leftover energy · F fullscreens the table',
-      duration: 'one match · about 3 minutes',
+      blurb: 'Keep your signal alive and break the other side’s. Play cards, then end your turn.',
+      keys: 'click a card to play it · End turn when you are done · F fullscreen',
+      duration: 'one game · about 3 minutes',
       brief: {
-        goal: 'Hold your link. Break theirs. Every turn deals you cards and three energy: play what you can afford, then end the turn.',
-        controls: ['Click a card to play it', 'End turn draws two cards and refills your energy to three', 'Duel the router bot in one click, or share a four-letter room code'],
-        score: ['Damage dealt + 4 for every integrity left + 50 for a win', 'Cards cost 0-2 energy. Shield soaks damage and decays by 3 on your turn', 'A link at zero ends the match; at the 24-turn limit the healthier link wins'],
-        tip: 'TRACE ignores shield. THROTTLE buys a turn. FLOOD hits hardest and costs you a point of link — so make it count.',
-        input: 'two players',
+        goal: 'Your signal starts at 20. Play cards to hit the other side and protect your signal. If a signal reaches 0, that side loses.',
+        controls: [
+          'Click a card to play it. Each card costs energy.',
+          'You get 3 energy each turn. Cards cost 0, 1 or 2.',
+          'Press End turn to draw 2 cards and refill your energy.',
+          'Play the bot, or share a 4-letter code to play a friend.',
+        ],
+        score: [
+          '1 point for each damage you deal.',
+          '4 points for each signal you have left.',
+          'Win the game for 50 more points.',
+          'Shield blocks damage, then drops by 3 at the start of your turn.',
+          'After 24 turns, the higher signal wins.',
+        ],
+        tip: 'TRACE goes through shield. THROTTLE gives 5 shield. FLOOD hits hard but hurts you too.',
+        input: '1 or 2 players',
       },
     },
   };
@@ -98,11 +109,44 @@
   const $ = (id) => document.getElementById(id);
 
   // ---------------------------------------------------------------- sound
-  const SOUND_KEY = 'noc.arcade.sound';
+  const SFX_KEY = 'noc.arcade.sfx';
+  const MUSIC_KEY = 'noc.arcade.music';
+  const LEGACY_SOUND_KEY = 'noc.arcade.sound';
+
+  // Everything audible here is synthesized in the browser: oscillators, filtered noise and envelopes.
+  // No recordings, samples or third-party tracks are loaded, so the arcade's soundtrack is original
+  // and ships under the same licence as this file. Music and effects have separate buses and switches.
+  const MUSIC_MOODS = {
+    lobby: { bpm: 88, cutoff: 1200, arp: 0.7 },
+    splicer: { bpm: 102, cutoff: 1600, arp: 1 },
+    tuner: { bpm: 112, cutoff: 1900, arp: 1.15 },
+    fade: { bpm: 96, cutoff: 1400, arp: 0.9 },
+    duel: { bpm: 92, cutoff: 1300, arp: 0.85 },
+    hall: { bpm: 84, cutoff: 1000, arp: 0.6 },
+  };
+  // A four-bar D-minor turn: sustained pads, a walking sub and a delayed arpeggio. Original composition,
+  // deliberately sparse enough to sit under the effects rather than compete with them.
+  const PROGRESSION = [
+    { bass: 38, notes: [62, 65, 69] }, // Dm
+    { bass: 34, notes: [58, 62, 65] }, // Bb
+    { bass: 31, notes: [55, 58, 62] }, // Gm
+    { bass: 33, notes: [57, 61, 64] }, // A
+  ];
+  const ARP_PATTERN = [0, -1, 1, -1, 2, 1, -1, 2, 0, -1, 2, 1, -1, 2, -1, 1];
+  const noteHz = (midi) => 440 * Math.pow(2, (midi - 69) / 12);
+
   const Sound = {
     ac: null,
     master: null,
-    on: true,
+    sfxBus: null,
+    musicBus: null,
+    sfxOn: true,
+    musicOn: true,
+    mood: 'lobby',
+    musicStep: 0,
+    musicNext: 0,
+    musicTimer: null,
+    musicWanted: false,
     init() {
       if (this.ac) {
         if (this.ac.state === 'suspended') this.ac.resume().catch(() => {});
@@ -113,12 +157,26 @@
       try {
         this.ac = new AC();
         this.master = this.ac.createGain();
-        this.master.gain.value = 0.22;
+        this.master.gain.value = 0.26;
         this.master.connect(this.ac.destination);
+        this.sfxBus = this.ac.createGain();
+        this.sfxBus.gain.value = 1;
+        this.sfxBus.connect(this.master);
+        this.musicBus = this.ac.createGain();
+        this.musicBus.gain.value = 0.0001;
+        this.musicBus.connect(this.master);
       } catch (_) { this.ac = null; }
     },
+    resume() {
+      if (this.ac && this.ac.state === 'suspended') this.ac.resume().catch(() => {});
+    },
+    unlock() {
+      this.init();
+      this.resume();
+      if (this.musicOn) this.startMusic();
+    },
     tone(from, to, dur, { type = 'sine', vol = 0.5, delay = 0 } = {}) {
-      if (!this.on || !this.ac || !this.master) return;
+      if (!this.sfxOn || !this.ac || !this.sfxBus) return;
       const ac = this.ac;
       const t0 = ac.currentTime + delay;
       const osc = ac.createOscillator();
@@ -130,12 +188,12 @@
       gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol), t0 + Math.min(0.02, dur / 3));
       gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
       osc.connect(gain);
-      gain.connect(this.master);
+      gain.connect(this.sfxBus);
       osc.start(t0);
       osc.stop(t0 + dur + 0.02);
     },
     noise(dur, { vol = 0.4, cutoff = 900, delay = 0, type = 'lowpass' } = {}) {
-      if (!this.on || !this.ac || !this.master) return;
+      if (!this.sfxOn || !this.ac || !this.sfxBus) return;
       const ac = this.ac;
       const t0 = ac.currentTime + delay;
       const frames = Math.max(1, Math.floor(ac.sampleRate * dur));
@@ -153,7 +211,7 @@
       gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
       src.connect(filter);
       filter.connect(gain);
-      gain.connect(this.master);
+      gain.connect(this.sfxBus);
       src.start(t0);
     },
     splice() { this.tone(620, 1180, 0.12, { type: 'triangle', vol: 0.35 }); this.noise(0.08, { vol: 0.10, cutoff: 3800, type: 'highpass' }); },
@@ -183,6 +241,161 @@
     duelPing() { this.tone(1180, 1480, 0.05, { type: 'sine', vol: 0.13 }); },
     duelFlood() { this.noise(0.42, { vol: 0.18, cutoff: 900 }); this.tone(120, 46, 0.34, { type: 'sawtooth', vol: 0.16 }); },
     duelTrace() { this.tone(1800, 320, 0.2, { type: 'sawtooth', vol: 0.13 }); this.tone(880, 440, 0.18, { type: 'sine', vol: 0.08, delay: 0.03 }); },
+
+    // ------------------------------------------------------------ music
+    setMood(id) {
+      if (MUSIC_MOODS[id]) this.mood = id;
+    },
+    /** Start the loop after a user gesture; safe to call on every tab click. */
+    startMusic() {
+      this.init();
+      if (!this.ac || !this.musicOn) return;
+      this.musicWanted = true;
+      if (this.musicTimer) { this.resume(); return; }
+      const begin = () => {
+        if (!this.musicWanted || !this.musicOn || !this.ac || this.musicTimer) return;
+        this.musicStep = 0;
+        this.musicNext = this.ac.currentTime + 0.08;
+        const now = this.ac.currentTime;
+        this.musicBus.gain.cancelScheduledValues(now);
+        this.musicBus.gain.setValueAtTime(0.0001, now);
+        this.musicBus.gain.exponentialRampToValueAtTime(0.55, now + 0.7);
+        this.musicTimer = setInterval(() => this.scheduleMusic(), 25);
+        this.scheduleMusic();
+      };
+      if (this.ac.state === 'suspended') this.ac.resume().then(begin).catch(() => {});
+      else begin();
+    },
+    stopMusic() {
+      this.musicWanted = false;
+      if (this.musicTimer) {
+        clearInterval(this.musicTimer);
+        this.musicTimer = null;
+      }
+      if (!this.ac || !this.musicBus) return;
+      const now = this.ac.currentTime;
+      this.musicBus.gain.cancelScheduledValues(now);
+      this.musicBus.gain.setValueAtTime(Math.max(0.0001, this.musicBus.gain.value), now);
+      this.musicBus.gain.exponentialRampToValueAtTime(0.0001, now + 0.35);
+    },
+    scheduleMusic() {
+      if (!this.ac || !this.musicOn || !this.musicTimer) return;
+      const mood = MUSIC_MOODS[this.mood] || MUSIC_MOODS.lobby;
+      const stepSeconds = 60 / mood.bpm / 4;
+      while (this.musicNext < this.ac.currentTime + 0.14) {
+        this.musicStepAt(this.musicStep, this.musicNext);
+        this.musicStep = (this.musicStep + 1) % 64;
+        this.musicNext += stepSeconds;
+      }
+    },
+    /** One 16th-note slice of the four-bar loop, scheduled a fraction ahead of the clock. */
+    musicStepAt(step, when) {
+      if (!this.musicOn || !this.ac || !this.musicBus) return;
+      const mood = MUSIC_MOODS[this.mood] || MUSIC_MOODS.lobby;
+      const bar = Math.floor(step / 16) % 4;
+      const beat = step % 16;
+      const chord = PROGRESSION[bar];
+      const stepSeconds = 60 / mood.bpm / 4;
+
+      if (beat % 4 === 0) {
+        this.musicDrop(130, 42, 0.16, { vol: 0.24, when });
+        this.musicNoise(0.03, { vol: 0.022, cutoff: 2600, type: 'highpass', when });
+      }
+      if (beat === 4 || beat === 12) {
+        this.musicNoise(0.12, { vol: 0.055, cutoff: 1700, type: 'bandpass', when });
+      }
+      if (beat % 2 === 1) {
+        this.musicNoise(0.03, { vol: 0.016, cutoff: 7200, type: 'highpass', when });
+      }
+      if (beat % 2 === 0) {
+        const lift = beat === 6 || beat === 14 ? 7 : beat === 10 ? 12 : 0;
+        this.musicVoice(noteHz(chord.bass + lift), 0.2, {
+          type: 'sawtooth', vol: 0.052, cutoff: 420, when,
+        });
+      }
+      if (beat === 0) {
+        chord.notes.forEach((midi, index) => {
+          this.musicVoice(noteHz(midi), stepSeconds * 15, {
+            type: 'triangle', vol: 0.021, cutoff: mood.cutoff, attack: 0.45,
+            detune: index % 2 ? 4 : -4, when,
+          });
+        });
+      }
+      const arp = ARP_PATTERN[beat];
+      if (arp >= 0 && mood.arp > 0.55) {
+        this.musicVoice(noteHz(chord.notes[arp] + 12), 0.13, {
+          type: 'triangle', vol: 0.027 * mood.arp, cutoff: 2600, when,
+        });
+      }
+      if (beat === 8 && bar % 2 === 1) {
+        this.musicVoice(noteHz(chord.notes[2] + 12), 0.65, {
+          type: 'sine', vol: 0.024, cutoff: 4200, when,
+        });
+      }
+      if (step === 56) {
+        this.musicNoise(1.7, { vol: 0.026, cutoff: 300, sweep: 4200, when });
+      }
+    },
+    musicVoice(from, dur, { type = 'sawtooth', vol = 0.05, when = 0, cutoff = 1200, attack = 0.012, detune = 0 } = {}) {
+      if (!this.musicOn || !this.ac || !this.musicBus) return;
+      const ac = this.ac;
+      const t0 = when || ac.currentTime;
+      const osc = ac.createOscillator();
+      const filter = ac.createBiquadFilter();
+      const gain = ac.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(Math.max(20, from), t0);
+      if (detune) osc.detune.setValueAtTime(detune, t0);
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(cutoff, t0);
+      filter.Q.value = 0.7;
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol), t0 + attack);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.musicBus);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.03);
+    },
+    musicDrop(from, to, dur, { vol = 0.2, when = 0 } = {}) {
+      if (!this.musicOn || !this.ac || !this.musicBus) return;
+      const ac = this.ac;
+      const t0 = when || ac.currentTime;
+      const osc = ac.createOscillator();
+      const gain = ac.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(Math.max(20, from), t0);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, to), t0 + dur);
+      gain.gain.setValueAtTime(Math.max(0.0002, vol), t0);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      osc.connect(gain);
+      gain.connect(this.musicBus);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.02);
+    },
+    musicNoise(dur, { vol = 0.02, cutoff = 1000, sweep = 0, type = 'lowpass', when = 0 } = {}) {
+      if (!this.musicOn || !this.ac || !this.musicBus) return;
+      const ac = this.ac;
+      const t0 = when || ac.currentTime;
+      const frames = Math.max(1, Math.floor(ac.sampleRate * dur));
+      const buffer = ac.createBuffer(1, frames, ac.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < frames; i += 1) data[i] = (Math.random() * 2 - 1) * (1 - i / frames);
+      const src = ac.createBufferSource();
+      src.buffer = buffer;
+      const filter = ac.createBiquadFilter();
+      filter.type = type;
+      filter.frequency.setValueAtTime(cutoff, t0);
+      if (sweep) filter.frequency.exponentialRampToValueAtTime(sweep, t0 + dur);
+      const gain = ac.createGain();
+      gain.gain.setValueAtTime(vol, t0);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.musicBus);
+      src.start(t0);
+    },
   };
 
   // ---------------------------------------------------------------- helpers
@@ -1368,7 +1581,8 @@
 
   function startGame() {
     if (active === 'duel') return;
-    Sound.init();
+    Sound.setMood(active);
+    Sound.unlock();
     stopLoop();
     hideOverlay();
     const maker = { splicer: createSplicer, tuner: createTuner, fade: createFade }[active];
@@ -1424,6 +1638,8 @@
     }
     paintBrief(id);
     updateHeaderBest();
+    Sound.setMood(id);
+    if (root && !root.hidden && !document.hidden) Sound.unlock();
     syncFullscreen();
     if (duel) {
       $('arcade-status').textContent = 'Rooms are made on the spot; nothing is stored but the score.';
@@ -1472,13 +1688,13 @@
     goal.textContent = info.brief.goal;
     box.appendChild(goal);
     box.appendChild(briefSection('Controls', info.brief.controls, 'keys'));
-    box.appendChild(briefSection('Scoring', info.brief.score, 'list'));
+    box.appendChild(briefSection('Points', info.brief.score, 'list'));
     const tip = document.createElement('p');
     tip.className = 'brief-tip';
     tip.textContent = info.brief.tip;
     box.appendChild(tip);
     const tag = $('arcade-brief-tag');
-    if (tag) tag.textContent = id === 'duel' ? 'two players' : 'solo';
+    if (tag) tag.textContent = id === 'duel' ? '1 or 2 players' : 'solo';
     if (id === 'duel') box.appendChild(duelGlossary());
   }
 
@@ -1509,7 +1725,7 @@
         cost.textContent = card.cost + '⚡';
         const text = document.createElement('span');
         text.className = 'brief-card-text';
-        text.textContent = card.flavor ? card.text + ' ' + card.flavor : card.text;
+        text.textContent = card.text;
         row.append(name, cost, text);
         list.appendChild(row);
       }
@@ -1587,18 +1803,32 @@
     updateHeaderBest();
   }
 
-  function updateSoundButton() {
-    const button = $('arcade-sound');
-    if (!button) return;
-    button.textContent = Sound.on ? 'Sound on' : 'Sound off';
-    button.setAttribute('aria-pressed', Sound.on ? 'true' : 'false');
+  function updateAudioButtons() {
+    const music = $('arcade-music');
+    if (music) {
+      music.textContent = Sound.musicOn ? 'Music on' : 'Music off';
+      music.setAttribute('aria-pressed', Sound.musicOn ? 'true' : 'false');
+    }
+    const sfx = $('arcade-sound');
+    if (sfx) {
+      sfx.textContent = Sound.sfxOn ? 'Effects on' : 'Effects off';
+      sfx.setAttribute('aria-pressed', Sound.sfxOn ? 'true' : 'false');
+    }
   }
 
-  function toggleSound() {
-    Sound.on = !Sound.on;
-    try { localStorage.setItem(SOUND_KEY, Sound.on ? '1' : '0'); } catch (_) { /* private mode */ }
-    if (Sound.on) { Sound.init(); Sound.lock(); }
-    updateSoundButton();
+  function toggleMusic() {
+    Sound.musicOn = !Sound.musicOn;
+    try { localStorage.setItem(MUSIC_KEY, Sound.musicOn ? '1' : '0'); } catch (_) { /* private mode */ }
+    if (Sound.musicOn) Sound.unlock();
+    else Sound.stopMusic();
+    updateAudioButtons();
+  }
+
+  function toggleSfx() {
+    Sound.sfxOn = !Sound.sfxOn;
+    try { localStorage.setItem(SFX_KEY, Sound.sfxOn ? '1' : '0'); } catch (_) { /* private mode */ }
+    if (Sound.sfxOn) { Sound.init(); Sound.tone(620, 920, 0.1, { type: 'triangle', vol: 0.12 }); }
+    updateAudioButtons();
   }
 
   function pointerPos(event) {
@@ -1638,7 +1868,13 @@
     }
     $('arcade-play').addEventListener('click', startGame);
     $('arcade-over-button').addEventListener('click', startGame);
-    $('arcade-sound').addEventListener('click', toggleSound);
+    $('arcade-music').addEventListener('click', toggleMusic);
+    $('arcade-sound').addEventListener('click', toggleSfx);
+    // Browsers only allow audio after a gesture. The first click or key in the arcade starts the
+    // soundtrack; the separate switches decide whether music and effects join it.
+    const unlockAudio = () => { if (root && !root.hidden) Sound.unlock(); };
+    document.addEventListener('pointerdown', unlockAudio, { passive: true });
+    document.addEventListener('keydown', unlockAudio);
     if ($('arcade-full')) $('arcade-full').addEventListener('click', toggleFullscreen);
     if ($('arcade-exit')) $('arcade-exit').addEventListener('click', toggleFullscreen);
     document.addEventListener('fullscreenchange', syncFullscreen);
@@ -1651,7 +1887,12 @@
       }
     });
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden && game) stopGame();
+      if (document.hidden) {
+        if (game) stopGame();
+        Sound.stopMusic();
+      } else if (root && !root.hidden) {
+        Sound.unlock();
+      }
     });
     // The hub is the source of the card list; repaint the briefing when it arrives.
     window.addEventListener('noc-duel-cards', () => { if (active === 'duel') paintBrief('duel'); });
@@ -1669,9 +1910,21 @@
       submitScore = submit || null;
       if (window.Duel && typeof Duel.start === 'function') Duel.start(apiCall, notifyFn);
       syncFullscreen();
-      Sound.on = (() => { try { return localStorage.getItem(SOUND_KEY) !== '0'; } catch (_) { return true; } })();
+      const pref = (key, fallback) => {
+        try {
+          const value = localStorage.getItem(key);
+          return value === null ? fallback : value !== '0';
+        } catch (_) { return fallback; }
+      };
+      const legacyMute = (() => {
+        try { return localStorage.getItem(LEGACY_SOUND_KEY) === '0'; } catch (_) { return false; }
+      })();
+      Sound.sfxOn = pref(SFX_KEY, !legacyMute);
+      Sound.musicOn = pref(MUSIC_KEY, !legacyMute);
+      Sound.setMood(active);
+      Sound.init();
       bind();
-      updateSoundButton();
+      updateAudioButtons();
       let saved = null;
       try { saved = localStorage.getItem('noc.arcade.game'); } catch (_) { saved = null; }
       if (saved && GAME_INFO[saved] && saved !== active) selectGame(saved);
@@ -1683,6 +1936,7 @@
     stop() {
       if (game) stopGame();
       stopLoop();
+      Sound.stopMusic();
       if (window.Duel && typeof Duel.stop === 'function') Duel.stop();
       for (const surface of [$('arcade-screen'), $('duel-panel')]) {
         if (surface) surface.classList.remove('arcade-immersive');

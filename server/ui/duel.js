@@ -14,17 +14,17 @@
   const STORAGE = 'noc.duel.room';
   const CARD_ART = 'art/cards/';
   const ERRORS = {
-    too_fast: 'Slow down a moment — the room has a limit.',
+    too_fast: 'One moment — the table is still moving.',
     room_full: 'That room already has two players.',
-    unknown_room: 'No room with that code. Check it with your opponent.',
-    not_your_turn: 'It is not your turn yet.',
-    not_enough_energy: 'That card costs more energy than you have left.',
-    match_over: 'That match is over. Start another.',
-    already_in_room: 'Leave your open room first.',
-    not_seated: 'You are not seated in that room.',
-    bad_code: 'A room code is four letters or digits.',
+    unknown_room: 'No room with that code. Check it with your friend.',
+    not_your_turn: 'Wait for your turn.',
+    not_enough_energy: 'That card needs more energy.',
+    match_over: 'This game is over. Start a new one.',
+    already_in_room: 'Leave your other game first.',
+    not_seated: 'You are not in that game.',
+    bad_code: 'Room codes have 4 letters or numbers.',
     not_host: 'Only the host can start the bot.',
-    already_started: 'That room has already started.',
+    already_started: 'That game has already started.',
   };
 
   let api = null;
@@ -34,6 +34,8 @@
   let roomsLive = 0;
   let stream = null;
   let busy = false;
+  let leaving = false;
+  let actionToken = 0;
   let cards = [];
   let dismissed = false;
   let calloutTimer = null;
@@ -44,7 +46,7 @@
   let runToken = 0;        // bumps whenever the table is reset, so stale animations stop
   let overSound = false;
   let thinkingTurn = 0;
-  const THOUGHTS = ['checking routes', 'selecting packet', 'warming backhaul', 'counting hops', 'clearing the queue'];
+  const THOUGHTS = ['picking a card', 'checking the wire', 'thinking it over', 'counting hops', 'shuffling the deck'];
 
   const $ = (id) => document.getElementById(id);
   const on = (id) => $(id);
@@ -94,7 +96,7 @@
   }
 
   // ---------------------------------------------------------------- sound
-  // The arcade owns the AudioContext and its mute switch; a duel is just another room in it.
+  // The arcade owns the AudioContext and its two switches; a duel is just another room in it.
   function sfx(name) {
     const sound = window.Arcade && window.Arcade.sound;
     if (sound && typeof sound[name] === 'function') {
@@ -114,7 +116,7 @@
     });
     source.onerror = () => {
       const hint = on('duel-hint');
-      if (hint && room && room.status === 'live') hint.textContent = 'Reconnecting to the table…';
+      if (hint && room && room.status === 'live') hint.textContent = 'Reconnecting to the game…';
     };
   }
 
@@ -131,11 +133,15 @@
     if (host) host.replaceChildren();
   }
 
+  function opponentName(view) {
+    if (!view) return 'Opponent';
+    if (view.bot) return 'Bot';
+    const seat = view.seats ? view.seats[view.you === 'host' ? 'guest' : 'host'] : null;
+    return seat && seat.handle ? seat.handle : 'Friend';
+  }
+
   function opponentLabel() {
-    if (!room) return 'OPPONENT';
-    if (room.bot) return 'ROUTER BOT';
-    const seat = room.seats ? room.seats[room.you === 'host' ? 'guest' : 'host'] : null;
-    return (seat && seat.handle ? seat.handle : 'Opponent').toUpperCase();
+    return opponentName(room).toUpperCase();
   }
 
   function maxLogN(view) {
@@ -173,7 +179,7 @@
       shownN = maxLogN(room);
       overSound = Boolean(room.over);
       render();
-      if (room.status === 'live' && !room.over) callout('LINK ESTABLISHED', 'you');
+      if (room.status === 'live' && !room.over) callout('GAME ON', 'you');
       return;
     }
     const fresh = (room.log || []).filter((line) => line.n > shownN);
@@ -198,7 +204,7 @@
           callout('YOUR TURN', 'you');
           sfx('duelTurn');
         } else if (!room.bot) {
-          callout('THEY ANSWER', 'them');
+          callout('THEIR TURN', 'them');
           sfx('duelTurn');
         }
       }
@@ -217,16 +223,34 @@
 
   function fail(err) {
     const code = err && err.payload && err.payload.error;
-    tell((code && ERRORS[code]) || ('That did not work: ' + (err && err.message ? err.message : 'unknown error')));
+    tell((code && ERRORS[code]) || 'That did not work. Try again.');
   }
 
+  // Only the controls that start or submit a request are disabled while one is in flight. Leave,
+  // rematch and the result buttons stay live: a bot animation must never strand the player here.
   function setBusy(value) {
     busy = value;
-    for (const button of document.querySelectorAll('#duel-panel button')) {
-      if (button.id === 'duel-dismiss' || button.id === 'duel-exit') continue;
-      button.disabled = value || performing;
+    for (const id of ['duel-bot', 'duel-lobby-bot', 'duel-create', 'duel-copy']) {
+      const button = on(id);
+      if (button) button.disabled = value;
     }
-    if (!value) renderHand(shown || room);
+    const joinButton = document.querySelector('#duel-join button[type="submit"]');
+    if (joinButton) joinButton.disabled = value;
+    const codeInput = on('duel-code');
+    if (codeInput) codeInput.disabled = value;
+    renderHand(shown || room);
+    syncPass();
+  }
+
+  function syncPass() {
+    const button = on('duel-pass');
+    if (!button) return;
+    const view = shown || room;
+    const seated = Boolean(view && view.hand);
+    const frozen = Boolean(view && (view.status === 'over' || view.over));
+    button.hidden = !seated || !view.your_turn || frozen;
+    button.disabled = busy || performing || frozen;
+    button.textContent = busy ? 'Working…' : performing ? 'Playing…' : 'End turn';
   }
 
   // ---------------------------------------------------------------- actions
@@ -256,13 +280,16 @@
   }
 
   async function botMatch() {
-    if (busy) return;
+    if (busy) { tell('One moment — the table is still moving.'); return; }
+    const token = ++actionToken;
     setBusy(true);
     dismissed = false;
     try {
       const made = await call('/api/v1/duel/rooms');
       if (!made.room) throw new Error('no room');
+      if (token !== actionToken) return;
       const started = await call('/api/v1/duel/rooms/' + encodeURIComponent(made.room.code) + '/bot');
+      if (token !== actionToken) return;
       apply(started.room || made.room);
       openStream((started.room || made.room).code);
       sfx('duelOpen');
@@ -275,10 +302,12 @@
 
   async function createRoom() {
     if (busy) return;
+    const token = ++actionToken;
     setBusy(true);
     dismissed = false;
     try {
       const made = await call('/api/v1/duel/rooms');
+      if (token !== actionToken) return;
       if (made.room) {
         apply(made.room);
         openStream(made.room.code);
@@ -295,11 +324,13 @@
     if (busy) return;
     const input = on('duel-code');
     const code = String((input && input.value) || '').trim().toUpperCase();
-    if (code.length !== 4) { tell('A room code is four characters.'); return; }
+    if (code.length !== 4) { tell('Room codes have 4 letters or numbers.'); return; }
+    const token = ++actionToken;
     setBusy(true);
     dismissed = false;
     try {
       const joined = await call('/api/v1/duel/rooms/' + encodeURIComponent(code) + '/join');
+      if (token !== actionToken) return;
       apply(joined.room);
       openStream(code);
       sfx('duelJoin');
@@ -312,11 +343,13 @@
   }
 
   async function leaveRoom() {
-    if (!room) return;
+    if (!room || leaving) return;
+    leaving = true;
+    actionToken += 1;
     const code = room.code;
-    if (busy) return;
     setBusy(true);
-    try { await call('/api/v1/duel/rooms/' + encodeURIComponent(code) + '/leave'); } catch (_) { /* gone is fine */ }
+    // Leave the table immediately; the request only tells the hub to forget the room. A slow network
+    // must not leave someone trapped at a dead game.
     remember('');
     room = null;
     shown = null;
@@ -331,14 +364,18 @@
     clearFx();
     render();
     setBusy(false);
+    leaving = false;
+    // The seat is already gone locally, so a slow request never holds the screen hostage.
+    call('/api/v1/duel/rooms/' + encodeURIComponent(code) + '/leave').catch(() => { /* gone is fine */ });
   }
 
   async function play(index) {
     if (!room || busy || performing || !room.your_turn || room.over) return;
+    const code = room.code;
     setBusy(true);
     try {
-      const out = await call('/api/v1/duel/rooms/' + encodeURIComponent(room.code) + '/play', { card: index });
-      if (out.room) apply(out.room);
+      const out = await call('/api/v1/duel/rooms/' + encodeURIComponent(code) + '/play', { card: index });
+      if (out.room && room && room.code === code) apply(out.room);
     } catch (err) {
       fail(err);
     } finally {
@@ -348,10 +385,11 @@
 
   async function pass() {
     if (!room || busy || performing || !room.your_turn || room.over) return;
+    const code = room.code;
     setBusy(true);
     try {
-      const out = await call('/api/v1/duel/rooms/' + encodeURIComponent(room.code) + '/pass');
-      if (out.room) apply(out.room);
+      const out = await call('/api/v1/duel/rooms/' + encodeURIComponent(code) + '/pass');
+      if (out.room && room && room.code === code) apply(out.room);
     } catch (err) {
       fail(err);
     } finally {
@@ -366,7 +404,7 @@
 
   async function copyInvite() {
     if (!room) return;
-    const text = 'Packet Duel room ' + room.code + ' — open the NOC console, Arcade, Packet Duel, and join with that code.';
+    const text = 'Packet Duel room ' + room.code + '. Open the NOC console, go to Arcade, Packet Duel, and join with this code.';
     let ok = false;
     try {
       await navigator.clipboard.writeText(text);
@@ -624,10 +662,7 @@
     const text = on('duel-reveal-text');
     if (text) text.textContent = card.text;
     let label = 'You play';
-    if (!mine) {
-      const seat = room && room.seats ? room.seats[room.you === 'host' ? 'guest' : 'host'] : null;
-      label = room && room.bot ? 'Router bot plays' : ((seat && seat.handle) || 'Opponent') + ' plays';
-    }
+    if (!mine) label = opponentName(room) + ' plays';
     on('duel-reveal-label').textContent = label;
     void box.offsetWidth;
     box.classList.add('show');
@@ -773,6 +808,7 @@
     performing = true;
     const token = ++runToken;
     renderHand(shown || room);
+    syncPass();
     try {
       while (queue.length && token === runToken && room) {
         const line = queue.shift();
@@ -812,7 +848,7 @@
         thinkingTurn = view.turn;
         const label = on('duel-thought-text');
         const seat = view.seats ? view.seats[view.you === 'host' ? 'guest' : 'host'] : null;
-        if (label) label.textContent = view.bot ? thoughtText(view.turn) : 'waiting on ' + ((seat && seat.handle) || 'opponent');
+        if (label) label.textContent = view.bot ? thoughtText(view.turn) : 'waiting for ' + ((seat && seat.handle) || 'a friend');
       }
     }
     const portrait = on('duel-them-portrait');
@@ -848,6 +884,9 @@
     const live = view && (view.status === 'live' || view.status === 'over');
     const waiting = view && view.status === 'waiting' && !view.bot;
     const seated = Boolean(view && view.hand);
+    syncPass();
+    const againFoot = on('duel-again-foot');
+    if (againFoot) againFoot.hidden = !view || !view.over || !dismissed || !view.bot;
 
     panel.classList.toggle('duel-waiting', Boolean(waiting));
     on('duel-lobby').hidden = !waiting;
@@ -863,28 +902,30 @@
     if (roomLine) {
       roomLine.replaceChildren();
       const title = view
-        ? (view.bot ? 'Packet Duel · router bot' : 'Packet Duel · room ' + view.code)
+        ? (view.bot ? 'Packet Duel · bot game' : 'Packet Duel · room ' + view.code)
         : 'Packet Duel';
       const sub = view
-        ? (view.status === 'waiting' ? 'Room open — send the code to a colleague.'
-          : view.status === 'over' ? 'Match over. The result is on the Hall of Fame.'
-            : view.your_turn ? 'Your turn. Play a card, or bank the energy with End turn.'
-              : view.bot ? 'Router bot is choosing a card…' : 'Opponent is choosing a card…')
-        : 'Duel the router bot now, or open a room and share its four-letter code.';
+        ? (view.status === 'waiting' ? 'Room open. Share the 4-letter code.'
+          : view.status === 'over' ? 'Game over. The score is in the Hall of Fame.'
+            : view.your_turn ? 'Your turn. Play a card, then press End turn.'
+              : view.bot ? 'The bot is picking a card…' : 'Waiting for ' + opponentName(view) + '…')
+        : 'Play the bot, or open a room and share the code.';
       roomLine.append(node('strong', null, title), node('span', null, sub));
     }
 
     if (waiting) {
       on('duel-code-value').textContent = view.code;
-      on('duel-code-label').textContent = 'Room open · waiting for a second player';
+      on('duel-code-label').textContent = 'Room open. Waiting for a friend.';
       const note = on('duel-lobby-note');
-      if (note) note.textContent = roomsLive ? roomsLive + (roomsLive === 1 ? ' match' : ' matches') + ' live on the hub' : 'Listening for a challenger';
+      if (note) note.textContent = roomsLive
+        ? roomsLive + (roomsLive === 1 ? ' game is' : ' games are') + ' being played'
+        : 'Waiting for a friend…';
     }
 
     if (!view) {
       on('duel-over').hidden = true;
       on('duel-log').replaceChildren();
-      on('duel-turnline').textContent = 'No match yet.';
+      on('duel-turnline').textContent = 'No game yet.';
       on('duel-hand').replaceChildren();
       const thought = on('duel-thought');
       if (thought) thought.hidden = true;
@@ -898,7 +939,7 @@
     const themSeat = view.seats ? view.seats[view.you === 'host' ? 'guest' : 'host'] : null;
     const mySeat = view.seats ? view.seats[view.you] : null;
     const frozen = view.status === 'over' || view.over;
-    const themName = view.bot ? 'Router bot' : (themSeat && themSeat.handle ? themSeat.handle : 'Opponent');
+    const themName = view.bot ? 'Bot' : (themSeat && themSeat.handle ? themSeat.handle : 'Friend');
     const myName = mySeat && mySeat.handle ? mySeat.handle : 'You';
 
     on('duel-them-name').textContent = themName;
@@ -923,43 +964,42 @@
     on('duel-you-shield').textContent = youShield + ' shield';
     on('duel-them-shield').classList.toggle('on', themShield > 0);
     on('duel-you-shield').classList.toggle('on', youShield > 0);
-    on('duel-them-hand').textContent = view.hand_count ? view.hand_count.them + ' in hand' : '—';
-    on('duel-you-hand').textContent = view.hand_count ? view.hand_count.you + ' in hand' : '—';
+    on('duel-them-hand').textContent = view.hand_count ? view.hand_count.them + ' cards' : '—';
+    on('duel-you-hand').textContent = view.hand_count ? view.hand_count.you + ' cards' : '—';
     renderBacks(view);
     renderBotTurn(view, live);
 
     if (seated) {
       renderEnergy(view.energy || 0);
       on('duel-turnline').textContent = frozen
-        ? 'Match over · ' + (view.points ? view.points.you : 0) + ' link points'
+        ? 'Game over'
         : view.your_turn
-          ? 'Your turn · turn ' + view.turn + ' of ' + view.turn_limit + ' · ' + (view.points ? view.points.you : 0) + ' pts'
-          : (view.bot ? "Router bot's turn" : "Opponent's turn") + ' · turn ' + view.turn + ' of ' + view.turn_limit + ' · ' + (view.points ? view.points.you : 0) + ' pts';
+          ? 'Your turn · turn ' + view.turn + ' of ' + view.turn_limit
+          : themName + "'s turn · turn " + view.turn + ' of ' + view.turn_limit;
       on('duel-turnline').dataset.tone = frozen ? 'over' : view.your_turn ? 'you' : 'them';
     }
 
     renderLog(view.log || []);
     renderHand(view);
-    on('duel-pass').hidden = !seated || !view.your_turn || frozen || performing;
+    syncPass();
 
     const over = on('duel-over');
     const result = view.over ? (view.winner === 'you' ? 'win' : view.winner === 'draw' ? 'draw' : 'loss') : '';
     over.dataset.result = result;
     over.hidden = !view.over || dismissed;
     if (view.over) {
-      on('duel-over-eyebrow').textContent = result === 'win' ? 'LINK HELD' : result === 'draw' ? 'DEAD HEAT' : 'LINK DROPPED';
-      on('duel-over-title').textContent = result === 'win' ? 'You held the link'
-        : result === 'draw' ? 'Both sides held' : 'The far side took your link';
-      on('duel-over-text').textContent = 'Final link ' + youLink + ' to ' + themLink + '. '
-        + (view.bot ? 'The ladder records the result — and the bot will remember this.' : 'The ladder records the result. Nobody sees the board but the two of you.');
+      on('duel-over-eyebrow').textContent = result === 'win' ? 'YOU WIN' : result === 'draw' ? 'DRAW' : 'YOU LOSE';
+      on('duel-over-title').textContent = result === 'win' ? 'You win!'
+        : result === 'draw' ? 'It is a draw!' : 'You lose.';
+      on('duel-over-text').textContent = 'You had ' + youLink + ' signal left. ' + themName + ' had ' + themLink + '.';
       const stats = on('duel-over-stats');
       stats.replaceChildren(
-        stat('Link points', view.points ? view.points.you : 0),
-        stat('Turns', view.turn + ' / ' + view.turn_limit),
-        stat('Left standing', youLink + ' / 20'),
+        stat('Your points', view.points ? view.points.you : 0),
+        stat('Turns', view.turn + ' of ' + view.turn_limit),
+        stat('Your signal', youLink + ' of 20'),
       );
       on('duel-again').hidden = !view.bot;
-      on('duel-again').textContent = result === 'loss' ? 'Rematch the bot' : 'Run it back';
+      on('duel-again').textContent = 'Play another duel';
     }
   }
 
@@ -982,7 +1022,7 @@
     const list = on('duel-log');
     list.replaceChildren();
     if (!lines.length) {
-      list.append(node('li', 'duel-log-line system', 'Waiting for the first packet…'));
+      list.append(node('li', 'duel-log-line system', 'The game starts here.'));
       return;
     }
     for (const line of lines.slice(-10)) {
@@ -1006,8 +1046,7 @@
       button.type = 'button';
       button.dataset.card = card.id;
       button.disabled = busy || performing || !playable;
-      button.setAttribute('aria-label', card.name + ', ' + card.cost + ' energy. ' + card.text
-        + (card.flavor ? ' ' + card.flavor : ''));
+      button.setAttribute('aria-label', card.name + ', ' + card.cost + ' energy. ' + card.text);
       const art = node('span', 'duel-card-art');
       const src = safeCardArt(card.id);
       if (src) {
@@ -1020,11 +1059,10 @@
       }
       art.append(node('span', 'duel-card-name', card.name), node('span', 'duel-card-cost', String(card.cost)));
       button.append(art, node('span', 'duel-card-text', card.text));
-      if (card.flavor) button.append(node('span', 'duel-card-flavor', card.flavor));
       button.addEventListener('click', () => play(index));
       hand.append(button);
     });
-    if (!room.hand.length) hand.append(node('p', 'muted small', 'No cards in hand. End the turn to draw again.'));
+    if (!view.hand.length) hand.append(node('p', 'muted small', 'No cards left. Press End turn to draw 2.'));
   }
 
   function bind() {
@@ -1039,6 +1077,7 @@
     on('duel-copy').addEventListener('click', copyInvite);
     on('duel-dismiss').addEventListener('click', dismissOver);
     on('duel-again').addEventListener('click', botMatch);
+    on('duel-again-foot').addEventListener('click', botMatch);
     on('duel-exit').addEventListener('click', exitFullscreen);
   }
 

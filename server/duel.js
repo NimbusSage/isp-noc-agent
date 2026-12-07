@@ -37,13 +37,13 @@ const HANDLE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
  * a match, so nothing a browser sends can become a card that does not exist here.
  */
 const CARDS = {
-  ack: { id: 'ack', name: 'ACK', cost: 1, damage: 3, text: 'A clean acknowledgement. 3 damage.', flavor: 'The smallest courtesy on the wire.' },
-  nak: { id: 'nak', name: 'NAK', cost: 1, damage: 2, shield: 2, text: '2 damage, gain 2 shield.', flavor: 'A no with manners: it shields while it stings.' },
-  throttle: { id: 'throttle', name: 'THROTTLE', cost: 1, shield: 5, text: 'Hold the queue. Gain 5 shield.', flavor: 'Slow is smooth. Smooth does not drop.' },
-  reroute: { id: 'reroute', name: 'REROUTE', cost: 1, draw: 2, text: 'Find another path. Draw 2 cards.', flavor: 'The path of least resistance is still a path.' },
-  ping: { id: 'ping', name: 'PING', cost: 0, damage: 1, draw: 1, text: 'A cheap probe. 1 damage, draw 1.', flavor: 'Cheap, fast and slightly rude.' },
-  flood: { id: 'flood', name: 'FLOOD', cost: 2, damage: 6, self: 1, text: '6 damage, but 1 damage to you.', flavor: 'Someone left the queue unattended.' },
-  trace: { id: 'trace', name: 'TRACE', cost: 2, damage: 5, pierce: true, text: '5 damage, straight through shield.', flavor: 'No shield survives a straight line.' },
+  ack: { id: 'ack', name: 'ACK', cost: 1, damage: 3, text: 'Hit for 3.', flavor: 'The smallest courtesy on the wire.' },
+  nak: { id: 'nak', name: 'NAK', cost: 1, damage: 2, shield: 2, text: 'Hit for 2. Get 2 shield.', flavor: 'A no with manners: it shields while it stings.' },
+  throttle: { id: 'throttle', name: 'THROTTLE', cost: 1, shield: 5, text: 'Get 5 shield.', flavor: 'Slow is smooth. Smooth does not drop.' },
+  reroute: { id: 'reroute', name: 'REROUTE', cost: 1, draw: 2, text: 'Draw 2 cards.', flavor: 'The path of least resistance is still a path.' },
+  ping: { id: 'ping', name: 'PING', cost: 0, damage: 1, draw: 1, text: 'Hit for 1. Draw 1 card.', flavor: 'Cheap, fast and slightly rude.' },
+  flood: { id: 'flood', name: 'FLOOD', cost: 2, damage: 6, self: 1, text: 'Hit for 6. You take 1.', flavor: 'Someone left the queue unattended.' },
+  trace: { id: 'trace', name: 'TRACE', cost: 2, damage: 5, pierce: true, text: 'Hit for 5. Goes through shield.', flavor: 'No shield survives a straight line.' },
 };
 
 /**
@@ -52,7 +52,7 @@ const CARDS = {
  */
 const BANTER = {
   open: [
-    'Router bot: handshake complete. Twenty integrity, zero patience.',
+    'Router bot: handshake complete. Full signal, zero patience.',
     'Router bot: I routed your last ticket. This should be quick.',
     'Router bot: backhaul warmed up. Try to keep up.',
   ],
@@ -185,8 +185,8 @@ function startState(rng) {
   state.deck.guest = shuffle(DECK, state.rng);
   drawInto(state, 'host', HAND_START);
   drawInto(state, 'guest', HAND_START);
-  note(state, null, 'Link established. Both sides at 20 integrity.', 'system');
-  note(state, 'host', 'Host holds the first turn.', 'system');
+  note(state, null, 'Game on. Both signals start at 20.', 'system');
+  note(state, 'host', 'Host goes first.', 'system');
   return state;
 }
 
@@ -194,8 +194,8 @@ function finish(state, winner) {
   if (state.over) return;
   state.over = true;
   state.winner = winner;
-  if (winner === 'draw') note(state, null, 'Both links held. The match is a draw.', 'system');
-  else note(state, null, (other(winner) === 'host' ? 'Host' : 'Guest') + ' dropped the far link.', 'system');
+  if (winner === 'draw') note(state, null, 'Time! Both signals are equal. It is a draw.', 'system');
+  else note(state, null, (winner === 'host' ? 'Host' : 'Guest') + ' wins.', 'system');
 }
 
 function settle(state) {
@@ -396,7 +396,7 @@ function createDuelRooms(opts) {
     state.energy[state.active] = ENERGY;
     state.shield[state.active] = Math.max(0, state.shield[state.active] - SHIELD_DECAY);
     drawInto(state, state.active, DRAW_PER_TURN);
-    note(state, null, (state.active === 'host' ? 'Host' : 'Guest') + ' takes turn ' + state.turn + '.', 'system');
+    note(state, null, 'Turn ' + state.turn + ': ' + (state.active === 'host' ? 'Host' : 'Guest') + '.', 'system');
   }
 
   function record(room) {
@@ -472,8 +472,9 @@ function createDuelRooms(opts) {
     const parts = [];
     if (card.damage) parts.push(card.damage + ' damage' + (card.pierce ? ' through shield' : ''));
     if (card.shield) parts.push('+' + card.shield + ' shield');
-    if (card.draw) parts.push('drew ' + card.draw);
-    note(state, side, label + ' played ' + card.name + (parts.length ? ' — ' + parts.join(', ') : '') + '.', 'play', {
+    if (card.draw) parts.push('draw ' + card.draw);
+    if (card.self) parts.push(card.self + ' damage to self');
+    note(state, side, label + ' played ' + card.name + (parts.length ? ': ' + parts.join(', ') : '') + '.', 'play', {
       card: card.id, cost: card.cost, dealt, blocked, gained: card.shield || 0, self,
       pierced: Boolean(card.pierce && shieldBefore > 0),
     });

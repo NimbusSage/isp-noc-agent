@@ -50,7 +50,7 @@ sandbox account, as [docs/central-hub.md](docs/central-hub.md) describes.
 | Roster | who works here, their role, and recent activity (a lead maintains it) |
 | Board | shared infinite-canvas whiteboards: lanes you can rename or copy, notes, tickets, sites, simple actions and live presence |
 | Agent | a private terminal per tech, in its own mount namespace, with a tab per configured agent (freebuff, OpenCode), click/copy/paste and link handling |
-| Arcade | four games (three canvas, plus two-player Packet Duel) with generated card and character art, one per tab, and a separate Hall of Fame for every ladder |
+| Arcade | four games (three canvas, plus two-player Packet Duel) with generated card and character art, an original synthesized cyberpunk soundtrack, separate music and effects switches, one game per tab, and a separate Hall of Fame for every ladder |
 
 Boards are either **community** (every signed-in person reads and writes) or **restricted** to the
 roles named in their audience; a board outside your audience is absent from the list and answers 404,
