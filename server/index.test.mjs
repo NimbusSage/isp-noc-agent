@@ -813,10 +813,10 @@ test('batch skill allow list = the AGENTS.md ticket-workflow skills plus the ski
   const allowed = new Set(rules.slice(1).map((r) => r.resource));
   const project = new Set(fs.readdirSync(path.join(repo, '.opencode', 'skills')).filter((n) => fs.existsSync(path.join(repo, '.opencode', 'skills', n, 'SKILL.md'))));
   const named = (text) => new Set([...text.matchAll(/`([a-z0-9-]+)`/g)].map((m) => m[1]).filter((n) => project.has(n)));
-  const agentsMd = fs.readFileSync(path.join(repo, 'AGENTS.md'), 'utf8');
-  const workflow = agentsMd.slice(agentsMd.indexOf('## Ticket Processing Workflow'), agentsMd.indexOf('## Network device access'));
-  const want = new Set(named(workflow));
-  assert.ok(want.size >= 10, 'the workflow section was found');
+  // The procedure moved out of AGENTS.md into this skill; the allow list follows the skill.
+  const workflow = fs.readFileSync(path.join(repo, '.opencode', 'skills', 'ticket-processing', 'SKILL.md'), 'utf8');
+  const want = new Set(['ticket-processing', ...named(workflow)]);
+  assert.ok(want.size >= 10, 'the ticket-processing skill was found');
   for (const s of [...want]) for (const n of named(fs.readFileSync(path.join(repo, '.opencode', 'skills', s, 'SKILL.md'), 'utf8'))) want.add(n);
   assert.deepEqual([...allowed].sort(), [...want].sort());
 });
@@ -1068,7 +1068,7 @@ fs.writeFileSync(out, JSON.stringify({ prompt, batch: JSON.parse(fs.readFileSync
     assert.equal(/Ticket facts: before this run the server fetched/.test(seen.prompt), expectFacts, script);
     assert.equal(Boolean(seen.batch[0].facts), expectFacts);
     assert.equal(seen.batch[0].ticket_id, '424242');
-    assert.match(seen.prompt, /load it once with the skill tool/);
+    assert.match(seen.prompt, /load it once with your harness's skill loader/);
     assert.match(fs.readFileSync(path.join(s.logs, 'webhook.log'), 'utf8'), expectFacts ? /Ticket facts added/ : /Ticket facts unavailable/);
   }
 });
@@ -2204,7 +2204,8 @@ test('the arcade takes scores from any signed-in role and refuses nonsense', asy
   const empty = await api(s, 'GET', '/api/v1/arcade', { token: tokens.vic.token });
   assert.equal(empty.status, 200);
   const view = await empty.json();
-  assert.equal(view.games.length, 3, 'the three games');
+  assert.equal(view.games.length, 4, 'the four games');
+  assert.ok(view.games.some((game) => game.id === 'duel'), 'Packet Duel is listed');
   for (const game of view.games) assert.ok(Array.isArray(game.leaderboard));
 
   const send = (token, body) => api(s, 'POST', '/api/v1/arcade/score', { token, body });

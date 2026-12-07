@@ -1,12 +1,13 @@
-/* NOC Agent arcade: three full-size canvas games, no assets and no dependencies.
+/* NOC Agent arcade: three canvas games plus Packet Duel, no assets and no dependencies.
  *
  * The page's CSP allows only this origin's scripts and styles, so everything here is code and drawing:
  * no images, no fonts, no audio files. Sound is synthesised with WebAudio on the first Play click.
- * Scores go to the hub (`POST /api/v1/arcade/score`) and the leaderboard is one best run per person.
+ * Scores go to the hub (`POST /api/v1/arcade/score`) and each ladder keeps one best run per person;
+ * the duel is drawn by server/ui/duel.js from a match the hub owns.
  *
- * app.js calls Arcade.start(root, submit) when the view opens and Arcade.stop() when it leaves, so a
- * game never keeps running, or keeps a tab awake, behind another view. One game is in front at a time;
- * the tab bar switches panes without leaving the arcade.
+ * app.js calls Arcade.start(root, submit, api, toast) when the view opens and Arcade.stop() when it
+ * leaves, so a game never keeps running, or keeps a tab awake, behind another view. One game is in
+ * front at a time; the tab bar switches panes without leaving the arcade.
  */
 (function () {
   'use strict';
@@ -27,18 +28,52 @@
       blurb: 'Time the splice on three live strands. Perfect timing builds a combo; a missed strand costs a jaw, and holding a key on an empty lane burns the head.',
       keys: '1 2 3 splice · click or tap a lane · hold = burn',
       duration: '60-second shift',
+      brief: {
+        goal: 'Splice three live strands before they fall past the head. A clean splice scores; a strand that slips out costs one of your three jaws.',
+        controls: ['1 / 2 / 3 — close the jaw on that lane', 'Click or tap a lane — the same as its key', 'A held key on an empty lane burns the head, so tap, do not lean'],
+        score: ['Perfect timing near the slit scores 18; a normal splice scores 11', 'Every splice raises the combo, up to ×9; a miss resets it', 'A broken strand is −8 and one jaw. Three jaws gone ends the shift'],
+        tip: 'Watch the white pulse travelling down a strand: it reaches the slit a beat before the connector does.',
+        input: 'keys 1-3 · pointer',
+      },
     },
     tuner: {
       name: 'Spectrum Tuner',
       blurb: 'Fly the carrier through the locked bands. Every gate is a clean lock; clipping a mask or the noise floor drops a packet.',
       keys: 'Space / ↑ / W / click to lift · stay in the band',
-      duration: '3 packets',
+      duration: 'until the signal dies',
+      brief: {
+        goal: 'Fly the carrier through the locked bands. Clipping a mask or the noise floor drops a packet and costs a life.',
+        controls: ['Space / ↑ / W / Enter — lift the carrier', 'Click or tap the screen — lift', 'Stay inside each band as it slides toward you'],
+        score: ['A gate scores 12; threading its middle scores 22', 'Every gate raises the combo, up to ×9', 'Three lost packets end the run. Speed rises and the bands narrow'],
+        tip: 'Short taps give control. Aim for the centre of the band, not its edge.',
+        input: 'space · pointer',
+      },
     },
     fade: {
       name: 'Rain Fade Defender',
       blurb: 'A storm cell is falling on the towers. Launch evaporation bursts from the ground stations, hold the sites, and keep the links up.',
       keys: 'Click to fire · 1 2 3 pick a battery · arrows aim · Space fires',
       duration: 'until the last site falls',
+      brief: {
+        goal: 'A storm cell is falling on the towers. Fire evaporation bursts from the ground stations and keep every link alive.',
+        controls: ['Click / tap — fire at the pointer', '1 / 2 / 3 — pick a battery', 'Arrow keys aim · Space fires'],
+        score: ['Every intercepted drop scores; a cleared wave pays a bonus', 'A hit on a site costs link integrity', 'Losing every site ends the run'],
+        tip: 'Batteries share the sky. Switch to the fullest one between waves, not during one.',
+        input: 'pointer · keys',
+      },
+    },
+    duel: {
+      name: 'Packet Duel',
+      blurb: 'Two links, twenty integrity each, one shared table. Trade packets with the router bot or another signed-in tech until a link drops.',
+      keys: 'click a card · end turn to draw · fullscreen for a big table',
+      duration: 'one match · about 3 minutes',
+      brief: {
+        goal: 'Two links, 20 integrity each. Trade packets until one link drops — or hold more integrity when the turn limit is reached.',
+        controls: ['Click a card to play it', 'End turn draws two cards and refreshes your three energy', 'Play the bot in one click, or share a four-letter room code'],
+        score: ['Damage dealt + 4 per integrity left + 50 for the win', 'Cards cost 0-2 energy; you get three a turn', 'Shield absorbs damage and decays by 3 when your turn starts'],
+        tip: 'TRACE ignores shield, THROTTLE buys a turn, FLOOD hits hardest but costs you a point of link.',
+        input: 'two players',
+      },
     },
   };
   const LANES = [
@@ -1315,6 +1350,7 @@
   }
 
   function startGame() {
+    if (active === 'duel') return;
     Sound.init();
     stopLoop();
     hideOverlay();
@@ -1356,14 +1392,149 @@
       tab.setAttribute('aria-selected', tab.dataset.arcadeGame === id ? 'true' : 'false');
     }
     const info = GAME_INFO[id];
+    const duel = id === 'duel';
     $('arcade-title').textContent = info.name;
     $('arcade-blurb').textContent = info.blurb;
     $('arcade-keys').textContent = info.keys;
+    $('arcade-duration').textContent = info.duration;
+    $('arcade-input').textContent = info.brief.input;
+    $('arcade-play').hidden = duel;
+    $('arcade-screen').hidden = duel;
+    if (window.Duel) {
+      if (duel) Duel.show();
+      else Duel.hide();
+    }
+    paintBrief(id);
     updateHeaderBest();
+    if (duel) {
+      $('arcade-status').textContent = 'Rooms are made on the spot; nothing is stored but the score.';
+      return;
+    }
     drawIdle(id);
     showOverlay('NOC ARCADE', info.name, info.blurb, 'Play');
     $('arcade-play').textContent = 'Play';
     $('arcade-status').textContent = info.duration;
+  }
+
+  // ---------------------------------------------------------------- briefing
+  // The how-to sits beside the playfield rather than under it: the same pane the game runs in, with the
+  // goal, the keys and the scoring in one glance. Packet Duel's card glossary comes from the hub.
+  function briefSection(title, lines, kind) {
+    const wrap = document.createElement('section');
+    wrap.className = 'brief-section';
+    const head = document.createElement('h4');
+    head.textContent = title;
+    wrap.appendChild(head);
+    const list = document.createElement(kind === 'keys' ? 'div' : 'ul');
+    list.className = kind === 'keys' ? 'brief-keys' : 'brief-list';
+    for (const line of lines) {
+      if (kind === 'keys') {
+        const item = document.createElement('span');
+        item.className = 'brief-key';
+        item.textContent = line;
+        list.appendChild(item);
+      } else {
+        const item = document.createElement('li');
+        item.textContent = line;
+        list.appendChild(item);
+      }
+    }
+    wrap.appendChild(list);
+    return wrap;
+  }
+
+  function paintBrief(id) {
+    const box = $('arcade-how');
+    if (!box) return;
+    const info = GAME_INFO[id];
+    box.replaceChildren();
+    const goal = document.createElement('p');
+    goal.className = 'brief-goal';
+    goal.textContent = info.brief.goal;
+    box.appendChild(goal);
+    box.appendChild(briefSection('Controls', info.brief.controls, 'keys'));
+    box.appendChild(briefSection('Scoring', info.brief.score, 'list'));
+    const tip = document.createElement('p');
+    tip.className = 'brief-tip';
+    tip.textContent = info.brief.tip;
+    box.appendChild(tip);
+    const tag = $('arcade-brief-tag');
+    if (tag) tag.textContent = id === 'duel' ? 'two players' : 'solo';
+    if (id === 'duel') box.appendChild(duelGlossary());
+  }
+
+  function duelGlossary() {
+    const wrap = document.createElement('section');
+    wrap.className = 'brief-section';
+    const head = document.createElement('h4');
+    head.textContent = 'Cards';
+    wrap.appendChild(head);
+    const list = document.createElement('div');
+    list.className = 'brief-cards';
+    const known = window.Duel && typeof Duel.glossary === 'function' ? Duel.glossary() : [];
+    if (!known.length) {
+      const waiting = document.createElement('p');
+      waiting.className = 'muted small';
+      waiting.textContent = 'The card list loads with the table.';
+      list.appendChild(waiting);
+      wrap.dataset.empty = '1';
+    } else {
+      for (const card of known) {
+        const row = document.createElement('div');
+        row.className = 'brief-card';
+        const name = document.createElement('span');
+        name.className = 'brief-card-name';
+        name.textContent = card.name;
+        const cost = document.createElement('span');
+        cost.className = 'brief-card-cost';
+        cost.textContent = card.cost + '⚡';
+        const text = document.createElement('span');
+        text.className = 'brief-card-text';
+        text.textContent = card.text;
+        row.append(name, cost, text);
+        list.appendChild(row);
+      }
+    }
+    wrap.appendChild(list);
+    return wrap;
+  }
+
+  // ---------------------------------------------------------------- fullscreen
+  function arcadePane() { return $('arcade-pane'); }
+
+  function updateFullButton() {
+    const button = $('arcade-full');
+    const pane = arcadePane();
+    if (!button || !pane) return;
+    const on = document.fullscreenElement === pane || pane.classList.contains('arcade-immersive');
+    button.textContent = on ? 'Exit fullscreen' : 'Fullscreen';
+    button.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+
+  function toggleFullscreen() {
+    const pane = arcadePane();
+    if (!pane) return;
+    // The fallback (a browser or phone without the API) exits with the same button and key.
+    if (pane.classList.contains('arcade-immersive')) {
+      pane.classList.remove('arcade-immersive');
+      updateFullButton();
+      return;
+    }
+    if (document.fullscreenElement) {
+      (document.exitFullscreen ? document.exitFullscreen() : Promise.reject(new Error('no fullscreen')))
+        .catch(() => {});
+      return;
+    }
+    if (pane.requestFullscreen) {
+      pane.requestFullscreen().catch(() => {
+        // A browser that refuses the API (or a phone) still gets the whole screen.
+        pane.classList.toggle('arcade-immersive');
+        updateFullButton();
+      });
+    } else {
+      pane.classList.toggle('arcade-immersive');
+      updateFullButton();
+    }
   }
 
   function boardEntry(id) {
@@ -1440,14 +1611,26 @@
     $('arcade-play').addEventListener('click', startGame);
     $('arcade-over-button').addEventListener('click', startGame);
     $('arcade-sound').addEventListener('click', toggleSound);
+    if ($('arcade-full')) $('arcade-full').addEventListener('click', toggleFullscreen);
+    document.addEventListener('fullscreenchange', updateFullButton);
+    window.addEventListener('keydown', (event) => {
+      if (!root || root.hidden) return;
+      const tag = event.target && event.target.tagName ? String(event.target.tagName).toUpperCase() : '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (String(event.key || '').toLowerCase() === 'f' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        toggleFullscreen();
+      }
+    });
     document.addEventListener('visibilitychange', () => {
       if (document.hidden && game) stopGame();
     });
+    // The hub is the source of the card list; repaint the briefing when it arrives.
+    window.addEventListener('noc-duel-cards', () => { if (active === 'duel') paintBrief('duel'); });
   }
 
   window.Arcade = {
     /** Called by app.js when the view opens; `submit` posts a finished score. Bound once per page. */
-    start(rootEl, submit) {
+    start(rootEl, submit, apiCall, notifyFn) {
       root = rootEl;
       canvas = $('arcade-canvas');
       overlay = $('arcade-overlay');
@@ -1455,6 +1638,8 @@
       ctx = canvas.getContext('2d');
       if (!ctx) return;
       submitScore = submit || null;
+      if (window.Duel && typeof Duel.start === 'function') Duel.start(apiCall, notifyFn);
+      updateFullButton();
       Sound.on = (() => { try { return localStorage.getItem(SOUND_KEY) !== '0'; } catch (_) { return true; } })();
       bind();
       updateSoundButton();
@@ -1469,6 +1654,11 @@
     stop() {
       if (game) stopGame();
       stopLoop();
+      if (window.Duel && typeof Duel.stop === 'function') Duel.stop();
+      const pane = arcadePane();
+      if (pane) pane.classList.remove('arcade-immersive');
+      if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
+      updateFullButton();
     },
 
     /** app.js hands over the last payload so the pane and tabs can show this person's best. */

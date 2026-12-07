@@ -26,6 +26,7 @@ const { paneScopeFor, memberEntry } = require('./roster');
 const { createMemberSecrets } = require('./member_secrets');
 const { createArcade } = require('./arcade');
 const { createBoards, writePlanFile } = require('./boards');
+const { createDuelRooms, CARDS: DUEL_CARDS } = require('./duel');
 
 const REPO_ROOT = path.join(__dirname, '..');
 const UI_DIR = path.join(__dirname, 'ui');
@@ -937,6 +938,7 @@ let pane = null; // the agent pane (server/pane.js), created in startServer() an
 let memberSecrets = null; // per-member connected credentials (server/member_secrets.js), same
 let arcade = null; // the arcade scoreboard (server/arcade.js), same
 let boards = null; // collaboration boards (server/boards.js), same
+let duel = null; // Packet Duel rooms (server/duel.js), in memory only
 const boardStreams = new Map(); // board id -> Set of SSE responses watching it
 let startedAt = Date.now();
 let lastBatchAt = null;
@@ -3413,7 +3415,7 @@ function createApp() {
     + "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
   const uiGate = (req, res, next) => {
     if (!oauthReady()) return next();
-    if (req.path === '/app.js' || req.path === '/style.css' || req.path === '/favicon.ico') return next();
+    if (['/app.js', '/arcade.js', '/duel.js', '/board.js', '/style.css', '/favicon.ico'].includes(req.path)) return next();
     if (verifyValue(parseCookies(req.headers.cookie)[SESSION_COOKIE])) return next();
     return res.redirect(302, '/auth/login?next=' + encodeURIComponent('/ui/'));
   };
@@ -3493,6 +3495,8 @@ function createApp() {
     name: req.broker.name || '',
     service: SERVICE_NAME,
     service_ok: !shuttingDown,
+    // The page needs this to link a ticket id to the real ticket; it is an address, never a credential.
+    sonar_base_url: sonarBaseUrl(),
   }));
   app.use('/api/v1', requireRegistered);
 
@@ -3542,7 +3546,7 @@ function createApp() {
         : path.join(CFG.paneDir, req.broker.handle),
     });
   });
-  // The arcade: three small games in the page, one leaderboard per game here. Every signed-in role may
+  // The arcade: four small games in the page, one ladder per game here. Every signed-in role may
   // play; nothing it stores is operational, and a score never leaves this file.
   app.get('/api/v1/arcade', (req, res) => {
     if (!arcade) return res.status(503).json({ error: 'unavailable' });
@@ -3559,14 +3563,98 @@ function createApp() {
     return res.status(result.status).json({ error: result.error, detail: result.detail });
   });
 
-  // Collaboration boards: shared cards for one incident, and a plan handed to a tech's own agent.
-  const boardError = (res, out) => res.status(out.status).json({ error: out.error, detail: out.detail, card: out.card });
+  // Packet Duel: rooms live in memory only, and every move is decided here. The browser sends a card
+  // index, never a hand, a link total or an opponent's state. Only seated players receive a hand.
+  const duelError = (res, out) => res.status(out.status || 400).json({ error: out.error, detail: out.detail });
+  const duelCode = (req) => String(req.params.code || '').trim().toUpperCase();
+  app.get('/api/v1/duel', (req, res) => {
+    const cards = Object.values(DUEL_CARDS).map((card) => ({
+      id: card.id, name: card.name, cost: card.cost, text: card.text,
+    }));
+    return res.json({ ok: true, cards, rooms: duel ? duel.summary() : { rooms: 0, live: 0, waiting: 0 } });
+  });
+  app.post('/api/v1/duel/rooms', jsonParser, (req, res) => {
+    if (!duel) return res.status(503).json({ error: 'unavailable' });
+    if (!requireBrokerRole(req, res, 'viewer')) return;
+    const out = duel.create(req.broker.handle);
+    if (!out.ok) return duelError(res, out);
+    return res.status(out.reused ? 200 : 201).json(out);
+  });
+  app.post('/api/v1/duel/rooms/:code/join', jsonParser, (req, res) => {
+    if (!duel) return res.status(503).json({ error: 'unavailable' });
+    if (!requireBrokerRole(req, res, 'viewer')) return;
+    const out = duel.join(duelCode(req), req.broker.handle);
+    if (!out.ok) return duelError(res, out);
+    return res.json(out);
+  });
+  app.post('/api/v1/duel/rooms/:code/bot', jsonParser, (req, res) => {
+    if (!duel) return res.status(503).json({ error: 'unavailable' });
+    if (!requireBrokerRole(req, res, 'viewer')) return;
+    const out = duel.bot(duelCode(req), req.broker.handle);
+    if (!out.ok) return duelError(res, out);
+    return res.json(out);
+  });
+  app.post('/api/v1/duel/rooms/:code/play', jsonParser, (req, res) => {
+    if (!duel) return res.status(503).json({ error: 'unavailable' });
+    if (!requireBrokerRole(req, res, 'viewer')) return;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const out = duel.play(duelCode(req), req.broker.handle, body.card);
+    if (!out.ok) return duelError(res, out);
+    return res.json(out);
+  });
+  app.post('/api/v1/duel/rooms/:code/pass', jsonParser, (req, res) => {
+    if (!duel) return res.status(503).json({ error: 'unavailable' });
+    if (!requireBrokerRole(req, res, 'viewer')) return;
+    const out = duel.pass(duelCode(req), req.broker.handle);
+    if (!out.ok) return duelError(res, out);
+    return res.json(out);
+  });
+  app.post('/api/v1/duel/rooms/:code/leave', jsonParser, (req, res) => {
+    if (!duel) return res.status(503).json({ error: 'unavailable' });
+    if (!requireBrokerRole(req, res, 'viewer')) return;
+    return res.json(duel.leave(duelCode(req), req.broker.handle));
+  });
+  // Reattaching after a refresh: the caller only ever gets the view for their own seat.
+  app.get('/api/v1/duel/rooms/:code', (req, res) => {
+    const view = duel && duel.view(duelCode(req), req.broker.handle);
+    // A code is not a seat: only the two players get the table, never someone who guessed the room.
+    if (!view || !view.you) return res.status(404).json({ error: 'unknown_room' });
+    return res.json({ ok: true, room: view });
+  });
+  // One stream per room; every viewer is sent their own view, so a hand never crosses seats.
+  app.get('/api/v1/duel/rooms/:code/stream', (req, res) => {
+    if (!duel) return res.status(503).json({ error: 'unavailable' });
+    const code = duelCode(req);
+    const first = duel.view(code, req.broker.handle);
+    if (!first || !first.you) return res.status(404).json({ error: 'unknown_room' });
+    res.status(200).set({
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    if (res.flushHeaders) res.flushHeaders();
+    const send = (event, data) => { try { res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n'); } catch (_) { /* client gone */ } };
+    send('ready', { code, at: new Date().toISOString() });
+    send('room', first);
+    const unsubscribe = duel.subscribe(code, req.broker.handle, send);
+    const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch (_) { /* gone */ } }, 25000);
+    req.on('close', () => {
+      clearInterval(ping);
+      if (unsubscribe) unsubscribe();
+    });
+  });
+
+  // Collaboration boards: a shared canvas for one incident, and a plan handed to a tech's own agent.
+  const boardError = (res, out) => res.status(out.status).json({ error: out.error, detail: out.detail, card: out.card, node: out.node, edge: out.edge });
   app.get('/api/v1/boards', (req, res) => {
     if (!boards) return res.status(503).json({ error: 'unavailable' });
     return res.json({
       ok: true,
       columns: boards.columns,
       roles: boards.roles,
+      actions: boards.actions,
+      templates: boards.templates,
       me: { handle: req.broker.handle, role: req.broker.role },
       boards: boards.list(req.broker.role),
     });
@@ -3602,6 +3690,172 @@ function createApp() {
     if (!out.ok) return boardError(res, out);
     return res.json(out);
   });
+
+  // Canvas nodes: free notes, a ticket, a site, an action, and the lane groups that hold notes.
+  app.post('/api/v1/boards/:id/nodes', jsonParser, (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const out = boards.addNode(req.broker.handle, req.broker.role, String(req.params.id), req.body || {});
+    if (!out.ok) return boardError(res, out);
+    return res.status(201).json(out);
+  });
+  app.patch('/api/v1/boards/:id/nodes/:node', jsonParser, (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const out = boards.putNode(req.broker.handle, req.broker.role, String(req.params.id), String(req.params.node), req.body || {});
+    if (!out.ok) return boardError(res, out);
+    return res.json(out);
+  });
+  app.delete('/api/v1/boards/:id/nodes/:node', (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const out = boards.removeNode(req.broker.handle, req.broker.role, String(req.params.id), String(req.params.node), req.query && req.query.rev);
+    if (!out.ok) return boardError(res, out);
+    return res.json(out);
+  });
+  // Reproduce a lane (or any node) under a new name: the three starting lanes are a pattern, not a fixture.
+  app.post('/api/v1/boards/:id/nodes/:node/duplicate', jsonParser, (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const out = boards.duplicateNode(req.broker.handle, req.broker.role, String(req.params.id), String(req.params.node), req.body || {});
+    if (!out.ok) return boardError(res, out);
+    return res.status(201).json(out);
+  });
+  app.post('/api/v1/boards/:id/edges', jsonParser, (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const out = boards.addEdge(req.broker.handle, req.broker.role, String(req.params.id), req.body || {});
+    if (!out.ok) return boardError(res, out);
+    return res.status(201).json(out);
+  });
+  app.delete('/api/v1/boards/:id/edges/:edge', (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const out = boards.removeEdge(req.broker.handle, req.broker.role, String(req.params.id), String(req.params.edge));
+    if (!out.ok) return boardError(res, out);
+    return res.json(out);
+  });
+  // The shared camera: the last person to pan leaves it where they were looking.
+  app.patch('/api/v1/boards/:id/view', jsonParser, (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const out = boards.setView(req.broker.handle, req.broker.role, String(req.params.id), req.body || {});
+    if (!out.ok) return boardError(res, out);
+    return res.json(out);
+  });
+
+  // Who is working where: a cursor and the node being edited, for a name tag on the canvas.
+  app.post('/api/v1/boards/:id/presence', jsonParser, (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const out = boards.touchPresence(req.broker.handle, req.broker.role, String(req.params.id), req.body || {});
+    if (!out.ok) return boardError(res, out);
+    return res.json(out);
+  });
+  app.get('/api/v1/boards/:id/presence', (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const people = boards.presence(String(req.params.id), req.broker.role, req.broker.handle);
+    if (people === null) return res.status(404).json({ error: 'unknown_board' });
+    return res.json({ ok: true, people });
+  });
+
+  // Board actions: a closed catalog of things the hub already knows how to read or say. Never an
+  // arbitrary fetch, never a device or Sonar write, and every run is a person pressing Run.
+  const BOARD_RUN_LIMIT = 8;
+  const boardRuns = new Map();
+  function boardRunAllowed(handle) {
+    const at = Date.now();
+    const stamps = (boardRuns.get(handle) || []).filter((t) => at - t < 60000);
+    if (stamps.length >= BOARD_RUN_LIMIT) { boardRuns.set(handle, stamps); return false; }
+    stamps.push(at);
+    boardRuns.set(handle, stamps);
+    return true;
+  }
+
+  async function sendBoardChatAlert(boardTitle, message, handle) {
+    const title = 'NOC board · ' + String(boardTitle || 'untitled').slice(0, 80);
+    const body = String(message || '').slice(0, 400) + ' — ' + handle;
+    if (await notifyViaProvider(title, body, 'warn')) return true;
+    const webhookUrl = process.env.NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL;
+    if (!webhookUrl) return false;
+    try {
+      await safeFetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '<b>' + escapeHtml(title) + '</b><br>' + escapeHtml(body) }),
+      });
+      log('Board alert sent', { handle });
+      return true;
+    } catch (err) {
+      log('Board alert failed', { error: errSummary(err) });
+      return false;
+    }
+  }
+
+  async function runBoardAction(handle, role, boardId, nodeId) {
+    const board = boards && boards.get(boardId, role, handle);
+    if (!board) return { ok: false, status: 404, error: 'unknown_board' };
+    const node = (board.nodes || []).find((entry) => entry.id === nodeId && entry.type === 'action');
+    if (!node) return { ok: false, status: 404, error: 'unknown_node' };
+    const actionId = node.data && node.data.action ? String(node.data.action) : '';
+    const meta = (boards.actions || []).find((entry) => entry.id === actionId);
+    if (!meta) return { ok: false, status: 400, error: 'unknown_action' };
+    if ((ROLE_RANK[role] || 0) < (ROLE_RANK[meta.role] || 99)) {
+      return { ok: false, status: 403, error: 'forbidden', detail: 'that action needs the ' + meta.role + ' role' };
+    }
+    const params = (node.data && node.data.params) || {};
+
+    if (actionId === 'site.summary') {
+      const name = String(params.site || '').trim();
+      if (!SITE_ARG_RE.test(name)) return { ok: false, status: 400, error: 'invalid_site' };
+      const wanted = name.toLowerCase();
+      const rows = readDecisionRows()
+        .filter((row) => String(row.tower_site || '').trim().toLowerCase() === wanted)
+        .sort((a, b) => epochOf(b) - epochOf(a));
+      const tickets = new Set();
+      let needing = 0;
+      for (const row of rows) {
+        if (row.ticket_id) tickets.add(String(row.ticket_id));
+        if (row.requires_human_review === true || String(row.status || '') === 'needs_human') needing += 1;
+      }
+      const peak = readPeakQueue().filter((item) => String(item.tower_site || item.site || '').trim().toLowerCase() === wanted).length;
+      const last = rows[0];
+      const summary = rows.length
+        ? rows.length + ' records · ' + tickets.size + ' tickets · ' + needing + ' needing a human · ' + peak + ' queued for peak. Last: '
+          + (last.status || 'unknown') + (last.ticket_id ? ' on #' + last.ticket_id : '') + (last.ts ? ' at ' + String(last.ts).slice(0, 19).replace('T', ' ') : '')
+        : 'No NOC decisions recorded for ' + name + ' yet.';
+      return { ok: true, title: 'Site · ' + name, summary };
+    }
+
+    if (actionId === 'ticket.summary') {
+      const id = String(params.ticket_id || '').trim();
+      if (!TICKET_ARG_RE.test(id)) return { ok: false, status: 400, error: 'invalid_ticket' };
+      const row = readDecisionRows()
+        .filter((entry) => String(entry.ticket_id || '') === id)
+        .sort((a, b) => epochOf(b) - epochOf(a))[0];
+      if (!row) return { ok: true, title: 'Ticket · ' + id, summary: 'No NOC record for ticket ' + id + ' in the decision log.' };
+      const bits = [row.status || 'unknown', row.tower_site || 'no site', row.category || 'uncategorized'];
+      if (row.confidence !== null && row.confidence !== undefined) bits.push(row.confidence + '%');
+      if (row.escalation_reason) bits.push(row.escalation_reason);
+      if (row.ts) bits.push(String(row.ts).slice(0, 19).replace('T', ' '));
+      return { ok: true, title: 'Ticket · ' + id, summary: bits.join(' · ') };
+    }
+
+    if (actionId === 'chat.alert') {
+      const message = String(params.message || '').trim().slice(0, 400);
+      if (!message) return { ok: false, status: 400, error: 'message_required' };
+      const sent = await sendBoardChatAlert(board.title, message, handle);
+      return {
+        ok: true,
+        title: 'Chat alert',
+        summary: sent ? 'Sent to the NOC Chat: ' + message : 'Chat is not configured on this hub, so nothing was sent.',
+      };
+    }
+
+    return { ok: false, status: 400, error: 'unknown_action' };
+  }
+
+  app.post('/api/v1/boards/:id/nodes/:node/run', jsonParser, async (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    if (!boardRunAllowed(req.broker.handle)) return res.status(429).json({ error: 'too_fast', detail: 'a board runs at most ' + BOARD_RUN_LIMIT + ' actions a minute' });
+    const id = String(req.params.id);
+    const out = await runBoardAction(req.broker.handle, req.broker.role, id, String(req.params.node));
+    if (!out.ok) return res.status(out.status || 400).json({ error: out.error, detail: out.detail });
+    const saved = boards.recordResult(req.broker.handle, req.broker.role, id, String(req.params.node), out);
+    return res.json({ ok: true, result: out, node: saved.ok ? saved.node : null });
+  });
   // Who can see a board: its creator and leads move it between community and a named audience.
   app.patch('/api/v1/boards/:id/visibility', jsonParser, (req, res) => {
     if (!boards) return res.status(503).json({ error: 'unavailable' });
@@ -3622,6 +3876,8 @@ function createApp() {
     if (res.flushHeaders) res.flushHeaders();
     const send = (event, data) => { try { res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n'); } catch (_) { /* client gone */ } };
     send('ready', { board: id, at: new Date().toISOString() });
+    // A name tag only appears once the page knows who is already looking at the board.
+    send('presence', { people: boards.presence(id, req.broker.role, req.broker.handle) || [] });
     if (!boardStreams.has(id)) boardStreams.set(id, new Set());
     boardStreams.get(id).add(res);
     const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch (_) { /* gone */ } }, 25000);
@@ -4684,6 +4940,7 @@ async function gracefulShutdown(signal) {
     }
   }
   boardStreams.clear();
+  try { if (duel) duel.cleanup(); } catch (_) { /* rooms are in memory; nothing to flush */ }
   // Panes are interactive shells: end the sessions and their processes with the hub.
   try { if (pane) pane.closeAll('shutdown'); } catch (_) { /* ignore */ }
 
@@ -4766,6 +5023,28 @@ function startServer() {
   if (CFG.fetchLoopbackOnly) log('NOC_FETCH_LOOPBACK_ONLY=1: outbound fetch is limited to loopback addresses');
 
   arcade = createArcade({ file: CFG.arcadeFile, log });
+  duel = createDuelRooms({
+    log,
+    onFinish: (result) => {
+      if (!arcade) return;
+      if (result.bot) {
+        const outcome = result.winner === 'draw' ? 'draw' : result.winner === 'host' ? 'win' : 'loss';
+        if (result.host) {
+          arcade.recordDuel(result.host, outcome);
+          if (result.points) arcade.recordScore(result.host, 'duel', Math.max(0, Math.min(1000000, Math.round(result.points.host))));
+        }
+        return;
+      }
+      if (result.winner === 'draw') {
+        if (result.host) arcade.recordDuel(result.host, 'draw');
+        if (result.guest) arcade.recordDuel(result.guest, 'draw');
+      } else if (result.winner) {
+        const loser = result.winner === 'host' ? result.guest : result.host;
+        if (result.winner === 'host' ? result.host : result.guest) arcade.recordDuel(result.winner === 'host' ? result.host : result.guest, 'win');
+        if (loser) arcade.recordDuel(loser, 'loss');
+      }
+    },
+  });
   boards = createBoards({
     file: CFG.boardsFile,
     log,
@@ -4774,8 +5053,10 @@ function startServer() {
     onEvent: (boardId, event) => {
       const set = boardStreams.get(boardId);
       if (!set) return;
+      // A presence frame and a board change are different events: one tag does not need a refetch.
+      const name = event && event.type === 'presence' ? 'presence' : 'board';
       for (const res of set) {
-        try { res.write('event: board\ndata: ' + JSON.stringify(event) + '\n\n'); } catch (_) { /* client gone */ }
+        try { res.write('event: ' + name + '\ndata: ' + JSON.stringify(event) + '\n\n'); } catch (_) { /* client gone */ }
       }
     },
   });

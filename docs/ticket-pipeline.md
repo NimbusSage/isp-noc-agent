@@ -1,12 +1,12 @@
 # Ticket Pipeline — How Tickets Flow Through the Agent
 
-> Canonical step-by-step logic: [AGENTS.md](../AGENTS.md) (the agent's instruction file).
+> Canonical step-by-step logic: [`ticket-processing`](../.opencode/skills/ticket-processing/SKILL.md), the skill [AGENTS.md](../AGENTS.md) points to.
 > Operator index: [README](../README.md). Related: [docs/webhook-api.md](webhook-api.md),
 > [docs/governance.md](governance.md), [docs/permissions-policy.md](permissions-policy.md).
 
 ## End-to-end flow (summary table)
 
-The full step-by-step workflow is documented in [AGENTS.md](../AGENTS.md) (the agent's instruction file). Summary:
+The full step-by-step workflow is documented in the [`ticket-processing`](../.opencode/skills/ticket-processing/SKILL.md) skill. Summary:
 
 | Step | Action | Outcome |
 |------|--------|---------|
@@ -29,4 +29,4 @@ Temporary site recovery is a separate operator workflow, not a webhook ticket st
 
 ---
 
-The full step-by-step workflow is documented in AGENTS.md (the agent's instruction file), together with the batch-processing and webhook-server sections.
+The full step-by-step workflow is documented in the [`ticket-processing`](../.opencode/skills/ticket-processing/SKILL.md) skill; AGENTS.md carries the rules that apply to every task.

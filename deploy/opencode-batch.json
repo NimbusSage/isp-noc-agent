@@ -77,6 +77,7 @@
     { "action": "skill", "resource": "peak-scheduler", "effect": "allow" },
     { "action": "skill", "resource": "sonar-api", "effect": "allow" },
     { "action": "skill", "resource": "ticket-context", "effect": "allow" },
+    { "action": "skill", "resource": "ticket-processing", "effect": "allow" },
     { "action": "skill", "resource": "tracker-sheet", "effect": "allow" },
     { "action": "skill", "resource": "wave-gui", "effect": "allow" },
     { "action": "skill", "resource": "wireless-health", "effect": "allow" }
