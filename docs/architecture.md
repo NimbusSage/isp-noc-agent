@@ -297,7 +297,7 @@ NocAgent/
 │   └── (55 test files)                       # matching *.test.mjs, test_*.py
 ├── server/                                   # Node.js/Express webhook server and its batch prompt template
 │   ├── ui/                                   # Browser dashboard shell (HTML, JS, CSS) the webhook serves at /ui/
-│   │   ├── art/                              # Generated arcade art: card faces, the router bot, the duel arena and the trophy
+│   │   ├── art/                              # Generated arcade art: card faces, bot moods, arena, card back, hit burst and trophy
 │   │   │   ├── cards/
 │   │   │   │   ├── ack.webp
 │   │   │   │   ├── flood.webp
@@ -307,7 +307,11 @@ NocAgent/
 │   │   │   │   ├── throttle.webp
 │   │   │   │   └── trace.webp
 │   │   │   ├── arena.webp
+│   │   │   ├── bot-hurt.webp
+│   │   │   ├── bot-win.webp
 │   │   │   ├── bot.webp
+│   │   │   ├── burst.webp
+│   │   │   ├── cardback.webp
 │   │   │   └── trophy.webp
 │   │   ├── vendor/
 │   │   │   ├── addon-canvas.js

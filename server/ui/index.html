@@ -469,17 +469,23 @@
                 <div class="duel-table" id="duel-table" hidden>
                   <div class="duel-arena" id="duel-arena">
                     <div class="duel-arena-art" aria-hidden="true"></div>
+                    <div class="duel-arena-glow" aria-hidden="true"></div>
+                    <div class="duel-fx" id="duel-fx" aria-hidden="true"></div>
                     <div class="duel-fighter them" id="duel-them">
                       <div class="duel-portrait bot" id="duel-them-portrait">
-                        <img src="art/bot.webp" alt="" draggable="false">
+                        <img id="duel-them-img" src="art/bot.webp" alt="" draggable="false">
                         <span class="duel-initials" id="duel-them-initials">RB</span>
+                      </div>
+                      <div class="duel-thought" id="duel-thought" hidden>
+                        <span class="duel-thought-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                        <span id="duel-thought-text">selecting packet</span>
                       </div>
                       <div class="duel-fighter-name" id="duel-them-name">Router bot</div>
                       <div class="duel-integrity"><b id="duel-them-link">20</b><span>/ 20 link</span></div>
                       <div class="duel-meter"><div class="duel-meter-fill them" id="duel-them-link-fill"></div></div>
                       <div class="duel-tags">
                         <span class="duel-tag shield" id="duel-them-shield">0 shield</span>
-                        <span class="duel-tag" id="duel-them-hand">—</span>
+                        <span class="duel-tag duel-hand-tag"><span class="duel-cardbacks" id="duel-them-back" aria-hidden="true"></span><span id="duel-them-hand">—</span></span>
                       </div>
                       <div class="duel-delta" id="duel-them-delta" aria-hidden="true"></div>
                     </div>
@@ -506,6 +512,20 @@
                     </div>
 
                     <div class="duel-callout" id="duel-callout" hidden><span id="duel-callout-text">Your turn</span></div>
+                    <div class="duel-reveal" id="duel-reveal" hidden data-side="them">
+                      <p class="duel-reveal-label" id="duel-reveal-label">Router bot plays</p>
+                      <div class="duel-reveal-card">
+                        <div class="duel-reveal-inner">
+                          <div class="duel-reveal-face">
+                            <img id="duel-reveal-art" alt="">
+                            <span class="duel-reveal-cost" id="duel-reveal-cost">1</span>
+                            <span class="duel-reveal-name" id="duel-reveal-name">ACK</span>
+                          </div>
+                          <div class="duel-reveal-back"><img src="art/cardback.webp" alt=""></div>
+                        </div>
+                      </div>
+                      <p class="duel-reveal-text" id="duel-reveal-text">5 damage, straight through shield.</p>
+                    </div>
                   </div>
 
                   <div class="duel-bottom">

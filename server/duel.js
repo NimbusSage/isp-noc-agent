@@ -130,8 +130,10 @@ function drawInto(state, side, count) {
   }
 }
 
-function note(state, side, text, kind) {
-  state.log.push({ side, kind: kind || 'play', text });
+function note(state, side, text, kind, extra) {
+  // `extra` carries the resolved numbers of a play so the browser can show the hit it actually
+  // took rather than parse them out of the sentence. Everything here is already public state.
+  state.log.push(Object.assign({ side, kind: kind || 'play', text }, extra || {}));
   if (state.log.length > LOG_MAX) state.log.splice(0, state.log.length - LOG_MAX);
 }
 
@@ -243,7 +245,8 @@ function createDuelRooms(opts) {
   const { log } = opts || {};
   const now = (opts && opts.now) || Date.now;
   const rng = (opts && opts.rng) || Math.random;
-  const botDelay = opts && Number.isFinite(opts.botDelay) ? Math.max(0, opts.botDelay) : 800;
+  // Long enough that the table can show the bot thinking and turning a card over; still brisk.
+  const botDelay = opts && Number.isFinite(opts.botDelay) ? Math.max(0, opts.botDelay) : 1100;
   const onFinish = (opts && opts.onFinish) || (() => {});
   const onEvent = (opts && opts.onEvent) || (() => {});
   const rooms = new Map();
@@ -346,12 +349,24 @@ function createDuelRooms(opts) {
       winner: null,
     };
     if (!state || !you) return Object.assign(base, { spectator: true });
-    const publicLog = state.log.map((line, index) => ({
-      n: index + 1,
-      side: line.side === null ? 'system' : line.side === you ? 'you' : 'them',
-      kind: line.kind,
-      text: line.text,
-    }));
+    const publicLog = state.log.map((line, index) => {
+      const entry = {
+        n: index + 1,
+        side: line.side === null ? 'system' : line.side === you ? 'you' : 'them',
+        kind: line.kind,
+        text: line.text,
+      };
+      if (line.card) {
+        entry.card = line.card;
+        entry.cost = line.cost || 0;
+        entry.dealt = line.dealt || 0;
+        entry.blocked = line.blocked || 0;
+        entry.pierced = Boolean(line.pierced);
+        entry.gained = line.gained || 0;
+        entry.self = line.self || 0;
+      }
+      return entry;
+    });
     return Object.assign(base, {
       energy: state.energy[you],
       link: { you: state.link[you], them: state.link[them] },
@@ -441,17 +456,27 @@ function createDuelRooms(opts) {
     if (!card) return { ok: false, status: 400, error: 'unknown_card' };
     if (card.cost > state.energy[side]) return { ok: false, status: 409, error: 'not_enough_energy' };
 
+    const target = other(side);
+    const linkBefore = state.link[target];
+    const shieldBefore = state.shield[target];
+    const ownLinkBefore = state.link[side];
     state.hand[side].splice(at, 1);
     state.energy[side] -= card.cost;
     state.discard[side].push(card.id);
     state.plays[side] += 1;
     applyCard(state, side, card);
+    const dealt = Math.max(0, linkBefore - state.link[target]);
+    const blocked = card.pierce ? 0 : Math.min(Math.max(0, card.damage || 0), shieldBefore);
+    const self = Math.max(0, ownLinkBefore - state.link[side]);
     const label = side === 'host' ? (room.host || 'Host') : (room.bot ? 'Router bot' : (room.guest || 'Guest'));
     const parts = [];
     if (card.damage) parts.push(card.damage + ' damage' + (card.pierce ? ' through shield' : ''));
     if (card.shield) parts.push('+' + card.shield + ' shield');
     if (card.draw) parts.push('drew ' + card.draw);
-    note(state, side, label + ' played ' + card.name + (parts.length ? ' — ' + parts.join(', ') : '') + '.');
+    note(state, side, label + ' played ' + card.name + (parts.length ? ' — ' + parts.join(', ') : '') + '.', 'play', {
+      card: card.id, cost: card.cost, dealt, blocked, gained: card.shield || 0, self,
+      pierced: Boolean(card.pierce && shieldBefore > 0),
+    });
     if (room.bot && side === 'guest' && !state.over) {
       if ((card.damage || 0) >= 5) banter(state, 'hit');
       else if (state.link.guest <= 6) banter(state, 'hurt');
