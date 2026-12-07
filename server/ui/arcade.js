@@ -1,7 +1,8 @@
-/* NOC Agent arcade: three canvas games plus Packet Duel, no assets and no dependencies.
+/* NOC Agent arcade: three canvas games plus Packet Duel, with generated art and no external dependencies.
  *
- * The page's CSP allows only this origin's scripts and styles, so everything here is code and drawing:
- * no images, no fonts, no audio files. Sound is synthesised with WebAudio on the first Play click.
+ * The page's CSP allows only this origin's scripts, styles and images, so the games are drawn in code
+ * and the duel's art is served from art/ under this folder: no fonts or audio files, and sound is
+ * synthesised with WebAudio on the first Play click.
  * Scores go to the hub (`POST /api/v1/arcade/score`) and each ladder keeps one best run per person;
  * the duel is drawn by server/ui/duel.js from a match the hub owns.
  *
@@ -64,14 +65,14 @@
     },
     duel: {
       name: 'Packet Duel',
-      blurb: 'Two links, twenty integrity each, one shared table. Trade packets with the router bot or another signed-in tech until a link drops.',
-      keys: 'click a card · end turn to draw · fullscreen for a big table',
+      blurb: 'Hold the link. Break theirs. Two links, twenty integrity and one fiber between them — play packets from your hand until the far side drops.',
+      keys: 'click a card to play it · End turn banks leftover energy · F fullscreens the table',
       duration: 'one match · about 3 minutes',
       brief: {
-        goal: 'Two links, 20 integrity each. Trade packets until one link drops — or hold more integrity when the turn limit is reached.',
-        controls: ['Click a card to play it', 'End turn draws two cards and refreshes your three energy', 'Play the bot in one click, or share a four-letter room code'],
-        score: ['Damage dealt + 4 per integrity left + 50 for the win', 'Cards cost 0-2 energy; you get three a turn', 'Shield absorbs damage and decays by 3 when your turn starts'],
-        tip: 'TRACE ignores shield, THROTTLE buys a turn, FLOOD hits hardest but costs you a point of link.',
+        goal: 'Hold your link. Break theirs. Every turn deals you cards and three energy: play what you can afford, then end the turn.',
+        controls: ['Click a card to play it', 'End turn draws two cards and refills your energy to three', 'Duel the router bot in one click, or share a four-letter room code'],
+        score: ['Damage dealt + 4 for every integrity left + 50 for a win', 'Cards cost 0-2 energy. Shield soaks damage and decays by 3 on your turn', 'A link at zero ends the match; at the 24-turn limit the healthier link wins'],
+        tip: 'TRACE ignores shield. THROTTLE buys a turn. FLOOD hits hardest and costs you a point of link — so make it count.',
         input: 'two players',
       },
     },
@@ -166,6 +167,15 @@
     alarm() { this.tone(560, 440, 0.22, { type: 'square', vol: 0.14 }); this.tone(440, 560, 0.24, { type: 'square', vol: 0.12, delay: 0.26 }); },
     wave() { [523, 659, 784, 1047].forEach((f, i) => this.tone(f, f, 0.12, { type: 'triangle', vol: 0.18, delay: i * 0.07 })); },
     over() { [392, 330, 262, 196].forEach((f, i) => this.tone(f, f * 0.9, 0.24, { type: 'sawtooth', vol: 0.16, delay: i * 0.13 })); },
+    duelOpen() { [330, 440, 660].forEach((f, i) => this.tone(f, f, 0.16, { type: 'triangle', vol: 0.16, delay: i * 0.08 })); },
+    duelJoin() { [440, 554, 660, 880].forEach((f, i) => this.tone(f, f, 0.11, { type: 'triangle', vol: 0.15, delay: i * 0.07 })); },
+    duelCard() { this.tone(520, 760, 0.07, { type: 'triangle', vol: 0.16 }); },
+    duelHit() { this.tone(180, 60, 0.16, { type: 'square', vol: 0.2 }); this.noise(0.12, { vol: 0.14, cutoff: 2400, type: 'highpass' }); },
+    duelHurt() { this.tone(120, 40, 0.26, { type: 'sawtooth', vol: 0.22 }); this.noise(0.26, { vol: 0.18, cutoff: 600 }); },
+    duelShield() { this.tone(300, 900, 0.12, { type: 'sine', vol: 0.16 }); },
+    duelTurn() { this.tone(620, 620, 0.08, { type: 'triangle', vol: 0.11 }); this.tone(820, 820, 0.09, { type: 'triangle', vol: 0.09, delay: 0.09 }); },
+    duelWin() { [523, 659, 784, 1047].forEach((f, i) => this.tone(f, f, 0.14, { type: 'triangle', vol: 0.2, delay: i * 0.1 })); },
+    duelLose() { [392, 330, 262, 196].forEach((f, i) => this.tone(f, f * 0.95, 0.2, { type: 'sawtooth', vol: 0.15, delay: i * 0.12 })); },
   };
 
   // ---------------------------------------------------------------- helpers
@@ -1396,6 +1406,7 @@
     $('arcade-title').textContent = info.name;
     $('arcade-blurb').textContent = info.blurb;
     $('arcade-keys').textContent = info.keys;
+    if ($('arcade-over-keys')) $('arcade-over-keys').textContent = info.keys;
     $('arcade-duration').textContent = info.duration;
     $('arcade-input').textContent = info.brief.input;
     $('arcade-play').hidden = duel;
@@ -1406,6 +1417,7 @@
     }
     paintBrief(id);
     updateHeaderBest();
+    syncFullscreen();
     if (duel) {
       $('arcade-status').textContent = 'Rooms are made on the spot; nothing is stored but the score.';
       return;
@@ -1490,7 +1502,7 @@
         cost.textContent = card.cost + '⚡';
         const text = document.createElement('span');
         text.className = 'brief-card-text';
-        text.textContent = card.text;
+        text.textContent = card.flavor ? card.text + ' ' + card.flavor : card.text;
         row.append(name, cost, text);
         list.appendChild(row);
       }
@@ -1500,24 +1512,33 @@
   }
 
   // ---------------------------------------------------------------- fullscreen
-  function arcadePane() { return $('arcade-pane'); }
+  // Fullscreen means the game window, not the room around it: the canvas for a solo game, the table
+  // for Packet Duel. The briefing, tabs and boards stay on the page they belong to.
+  function gameSurface() {
+    return active === 'duel' ? $('duel-panel') : $('arcade-screen');
+  }
 
-  function updateFullButton() {
+  function isSurfaceFull(surface) {
+    return Boolean(surface) && (document.fullscreenElement === surface || surface.classList.contains('arcade-immersive'));
+  }
+
+  function syncFullscreen() {
     const button = $('arcade-full');
-    const pane = arcadePane();
-    if (!button || !pane) return;
-    const on = document.fullscreenElement === pane || pane.classList.contains('arcade-immersive');
-    button.textContent = on ? 'Exit fullscreen' : 'Fullscreen';
-    button.setAttribute('aria-pressed', on ? 'true' : 'false');
+    const on = isSurfaceFull(gameSurface());
+    if (button) {
+      button.textContent = on ? 'Exit fullscreen' : 'Fullscreen';
+      button.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
   }
 
   function toggleFullscreen() {
-    const pane = arcadePane();
-    if (!pane) return;
-    // The fallback (a browser or phone without the API) exits with the same button and key.
-    if (pane.classList.contains('arcade-immersive')) {
-      pane.classList.remove('arcade-immersive');
-      updateFullButton();
+    const surface = gameSurface();
+    if (!surface) return;
+    // The fallback (a browser or phone without the API) leaves with the same button and key.
+    if (isSurfaceFull(surface)) {
+      surface.classList.remove('arcade-immersive');
+      if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
+      syncFullscreen();
       return;
     }
     if (document.fullscreenElement) {
@@ -1525,15 +1546,15 @@
         .catch(() => {});
       return;
     }
-    if (pane.requestFullscreen) {
-      pane.requestFullscreen().catch(() => {
+    if (surface.requestFullscreen) {
+      surface.requestFullscreen().catch(() => {
         // A browser that refuses the API (or a phone) still gets the whole screen.
-        pane.classList.toggle('arcade-immersive');
-        updateFullButton();
+        surface.classList.add('arcade-immersive');
+        syncFullscreen();
       });
     } else {
-      pane.classList.toggle('arcade-immersive');
-      updateFullButton();
+      surface.classList.add('arcade-immersive');
+      syncFullscreen();
     }
   }
 
@@ -1612,7 +1633,8 @@
     $('arcade-over-button').addEventListener('click', startGame);
     $('arcade-sound').addEventListener('click', toggleSound);
     if ($('arcade-full')) $('arcade-full').addEventListener('click', toggleFullscreen);
-    document.addEventListener('fullscreenchange', updateFullButton);
+    if ($('arcade-exit')) $('arcade-exit').addEventListener('click', toggleFullscreen);
+    document.addEventListener('fullscreenchange', syncFullscreen);
     window.addEventListener('keydown', (event) => {
       if (!root || root.hidden) return;
       const tag = event.target && event.target.tagName ? String(event.target.tagName).toUpperCase() : '';
@@ -1639,7 +1661,7 @@
       if (!ctx) return;
       submitScore = submit || null;
       if (window.Duel && typeof Duel.start === 'function') Duel.start(apiCall, notifyFn);
-      updateFullButton();
+      syncFullscreen();
       Sound.on = (() => { try { return localStorage.getItem(SOUND_KEY) !== '0'; } catch (_) { return true; } })();
       bind();
       updateSoundButton();
@@ -1655,11 +1677,19 @@
       if (game) stopGame();
       stopLoop();
       if (window.Duel && typeof Duel.stop === 'function') Duel.stop();
-      const pane = arcadePane();
-      if (pane) pane.classList.remove('arcade-immersive');
+      for (const surface of [$('arcade-screen'), $('duel-panel')]) {
+        if (surface) surface.classList.remove('arcade-immersive');
+      }
       if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
-      updateFullButton();
+      syncFullscreen();
     },
+
+    /** The game's own exit control asks the page to re-read which surface is full. */
+    syncFullscreen,
+
+    /** The synthesised sound bank, shared so the duel table is part of the same mute switch. */
+    sound: Sound,
+
 
     /** app.js hands over the last payload so the pane and tabs can show this person's best. */
     board(payload) {
@@ -1667,6 +1697,7 @@
       if (root) paintTabBests();
       return boardData;
     },
+
 
     active() { return active; },
   };

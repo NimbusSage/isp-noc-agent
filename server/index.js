@@ -3415,6 +3415,7 @@ function createApp() {
     + "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
   const uiGate = (req, res, next) => {
     if (!oauthReady()) return next();
+    if (req.path.startsWith('/art/')) return next();
     if (['/app.js', '/arcade.js', '/duel.js', '/board.js', '/style.css', '/favicon.ico'].includes(req.path)) return next();
     if (verifyValue(parseCookies(req.headers.cookie)[SESSION_COOKIE])) return next();
     return res.redirect(302, '/auth/login?next=' + encodeURIComponent('/ui/'));
@@ -3569,7 +3570,7 @@ function createApp() {
   const duelCode = (req) => String(req.params.code || '').trim().toUpperCase();
   app.get('/api/v1/duel', (req, res) => {
     const cards = Object.values(DUEL_CARDS).map((card) => ({
-      id: card.id, name: card.name, cost: card.cost, text: card.text,
+      id: card.id, name: card.name, cost: card.cost, text: card.text, flavor: card.flavor,
     }));
     return res.json({ ok: true, cards, rooms: duel ? duel.summary() : { rooms: 0, live: 0, waiting: 0 } });
   });

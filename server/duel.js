@@ -37,13 +37,55 @@ const HANDLE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
  * a match, so nothing a browser sends can become a card that does not exist here.
  */
 const CARDS = {
-  ack: { id: 'ack', name: 'ACK', cost: 1, damage: 3, text: 'A clean acknowledgement. 3 damage.' },
-  nak: { id: 'nak', name: 'NAK', cost: 1, damage: 2, shield: 2, text: '2 damage, gain 2 shield.' },
-  throttle: { id: 'throttle', name: 'THROTTLE', cost: 1, shield: 5, text: 'Hold the queue. Gain 5 shield.' },
-  reroute: { id: 'reroute', name: 'REROUTE', cost: 1, draw: 2, text: 'Find another path. Draw 2 cards.' },
-  ping: { id: 'ping', name: 'PING', cost: 0, damage: 1, draw: 1, text: 'A cheap probe. 1 damage, draw 1.' },
-  flood: { id: 'flood', name: 'FLOOD', cost: 2, damage: 6, self: 1, text: '6 damage, but 1 damage to you.' },
-  trace: { id: 'trace', name: 'TRACE', cost: 2, damage: 5, pierce: true, text: '5 damage, straight through shield.' },
+  ack: { id: 'ack', name: 'ACK', cost: 1, damage: 3, text: 'A clean acknowledgement. 3 damage.', flavor: 'The smallest courtesy on the wire.' },
+  nak: { id: 'nak', name: 'NAK', cost: 1, damage: 2, shield: 2, text: '2 damage, gain 2 shield.', flavor: 'A no with manners: it shields while it stings.' },
+  throttle: { id: 'throttle', name: 'THROTTLE', cost: 1, shield: 5, text: 'Hold the queue. Gain 5 shield.', flavor: 'Slow is smooth. Smooth does not drop.' },
+  reroute: { id: 'reroute', name: 'REROUTE', cost: 1, draw: 2, text: 'Find another path. Draw 2 cards.', flavor: 'The path of least resistance is still a path.' },
+  ping: { id: 'ping', name: 'PING', cost: 0, damage: 1, draw: 1, text: 'A cheap probe. 1 damage, draw 1.', flavor: 'Cheap, fast and slightly rude.' },
+  flood: { id: 'flood', name: 'FLOOD', cost: 2, damage: 6, self: 1, text: '6 damage, but 1 damage to you.', flavor: 'Someone left the queue unattended.' },
+  trace: { id: 'trace', name: 'TRACE', cost: 2, damage: 5, pierce: true, text: '5 damage, straight through shield.', flavor: 'No shield survives a straight line.' },
+};
+
+/**
+ * The bot's mouth. These are log lines only: nothing here changes a number, and a match is decided by
+ * the same rules whether the bot talks or sulks. Kept short so a turn never becomes a wall of text.
+ */
+const BANTER = {
+  open: [
+    'Router bot: handshake complete. Twenty integrity, zero patience.',
+    'Router bot: I routed your last ticket. This should be quick.',
+    'Router bot: backhaul warmed up. Try to keep up.',
+  ],
+  hit: [
+    'Router bot: your checksum is showing.',
+    'Router bot: that one had a TTL of zero, friend.',
+    'Router bot: dropped like a bad BGP announcement.',
+    'Router bot: shall I open a ticket for that link?',
+  ],
+  hurt: [
+    'Router bot: packet loss? Never heard of her.',
+    'Router bot: thermal alarm. Totally under control.',
+    'Router bot: I have survived worse rain fade than you.',
+  ],
+  taunt: [
+    'Router bot: bandwidth is a privilege.',
+    'Router bot: I bill by the millisecond.',
+    'Router bot: your move, meatspace.',
+    'Router bot: still waiting on that last packet.',
+  ],
+  win: [
+    'Router bot: link held. Log it and weep.',
+    'Router bot: another satisfied customer.',
+    'Router bot: uptime remains undefeated.',
+  ],
+  lose: [
+    'Router bot: rebooting my self-esteem…',
+    'Router bot: fine. Your win goes on the board. I want a rematch.',
+    'Router bot: clearly a routing loop. Not my fault.',
+  ],
+  draw: [
+    'Router bot: dead heat. The graph stays flat, the ego stays intact.',
+  ],
 };
 const DECK = [
   'ack', 'ack', 'ack', 'ack', 'ack', 'ack',
@@ -91,6 +133,13 @@ function drawInto(state, side, count) {
 function note(state, side, text, kind) {
   state.log.push({ side, kind: kind || 'play', text });
   if (state.log.length > LOG_MAX) state.log.splice(0, state.log.length - LOG_MAX);
+}
+
+/** One line from the bot's script. Cosmetic only, and the rng is the room's own. */
+function banter(state, key) {
+  const lines = BANTER[key];
+  if (!lines || !lines.length) return;
+  note(state, 'guest', lines[Math.floor(state.rng() * lines.length) % lines.length], 'banter');
 }
 
 function damage(state, from, to, amount, pierce) {
@@ -341,6 +390,9 @@ function createDuelRooms(opts) {
     room.recorded = true;
     room.status = 'over';
     clearBot(room.code);
+    if (room.bot) {
+      banter(state, state.winner === 'guest' ? 'win' : state.winner === 'draw' ? 'draw' : 'lose');
+    }
     const result = {
       code: room.code,
       winner: state.winner,
@@ -400,6 +452,11 @@ function createDuelRooms(opts) {
     if (card.shield) parts.push('+' + card.shield + ' shield');
     if (card.draw) parts.push('drew ' + card.draw);
     note(state, side, label + ' played ' + card.name + (parts.length ? ' — ' + parts.join(', ') : '') + '.');
+    if (room.bot && side === 'guest' && !state.over) {
+      if ((card.damage || 0) >= 5) banter(state, 'hit');
+      else if (state.link.guest <= 6) banter(state, 'hurt');
+      else if (state.turns.guest % 2 === 0) banter(state, 'taunt');
+    }
     settle(state);
     if (state.over) record(room);
     publish(room.code);
@@ -474,6 +531,7 @@ function createDuelRooms(opts) {
       room.status = 'live';
       room.state = startState(rng);
       note(room.state, null, 'Router bot seated. Match live.', 'system');
+      banter(room.state, 'open');
       publish(code);
       return { ok: true, room: view(code, handle) };
     },

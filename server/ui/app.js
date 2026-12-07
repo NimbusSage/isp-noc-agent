@@ -50,7 +50,8 @@ const VIEWS = [
   { id: 'agent', label: 'Agent', icon: 'terminal', min: 'tech', title: 'Your agent', sub: 'A private terminal on the hub: your workspace, your session, your context.' },
   { id: 'board', label: 'Board', icon: 'board', title: 'Board', sub: 'A shared whiteboard for one incident: what we learned, what we suspect, what we do next.' },
   { id: 'settings', label: 'Settings', icon: 'gear', title: 'Settings and connections', sub: 'Connect your own services once; the hub fills in the rest.' },
-  { id: 'arcade', label: 'Arcade', icon: 'game', title: 'Arcade', sub: 'Three small games for between tickets. Scores are yours, nothing here is operational.' },
+  { id: 'arcade', label: 'Arcade', icon: 'game', title: 'Arcade', sub: 'Four small games for between tickets. Scores are yours, nothing here is operational.' },
+  { id: 'leaderboard', label: 'Hall of Fame', icon: 'trophy', title: 'Hall of Fame', sub: 'Best runs, duel records and recent finishes from the break room.' },
   { id: 'roster', label: 'Team', icon: 'people', min: 'lead', title: 'Team and access', sub: 'Who signs in as what, what their pane may do, and the tokens their agents use.' },
 ];
 
@@ -79,6 +80,7 @@ const state = {
   securityQuery: '',
   securitySelected: null,
   arcade: null,
+  hall: 'duel',
   board: { list: [], board: null, id: null, stream: null, people: [], actions: [], templates: [], inspector: null, busy: false, draft: null, inspectorEditing: null, createRolesReady: false },
   pane: { info: null, active: null, agents: {}, prefill: null },
   settings: null,
@@ -119,6 +121,7 @@ const ICONS = {
   shield: 'M12 3.5l7 2.6v5.4c0 4.3-2.9 7.4-7 8.9-4.1-1.5-7-4.6-7-8.9V6.1zM9 12l2.2 2.2L15.5 10',
   terminal: 'M4 5h16v14H4zM7.5 10l2.5 2-2.5 2M12.5 14h4',
   game: 'M8 6h8a5 5 0 0 1 4.6 7l-1 2.4a2.4 2.4 0 0 1-4 .6L14 14h-4l-1.6 2a2.4 2.4 0 0 1-4-.6L3.4 13A5 5 0 0 1 8 6zM8.5 10v2M7.5 11h2M15 10.5h.01M16.5 12h.01',
+  trophy: 'M9 4h6v4a3 3 0 0 1-6 0zM9 5H5.5v1.5A3.5 3.5 0 0 0 9 10M15 5h3.5v1.5A3.5 3.5 0 0 1 15 10M12 11v4M9 19h6M10.5 19v-4h3v4',
   board: 'M4 5h16v14H4zM4 9.5h16M9.5 9.5V19',
   gear: 'M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM19.4 13.5l1.7 1-2 3.4-1.9-.7a7.4 7.4 0 0 1-1.7 1l-.3 2h-4l-.3-2a7.4 7.4 0 0 1-1.7-1l-1.9.7-2-3.4 1.7-1a7.6 7.6 0 0 1 0-2l-1.7-1 2-3.4 1.9.7a7.4 7.4 0 0 1 1.7-1l.3-2h4l.3 2a7.4 7.4 0 0 1 1.7 1l1.9-.7 2 3.4-1.7 1a7.6 7.6 0 0 1 0 2z',
 };
@@ -333,6 +336,7 @@ function setView(id, arg) {
   else if (state.board.stream && state.view !== 'board') boardClose();
   if (view.id === 'settings') loadSettings();
   if (view.id === 'arcade') renderArcade();
+  if (view.id === 'leaderboard') renderLeaderboard();
   if (view.id === 'roster') loadRoster();
 }
 
@@ -449,6 +453,7 @@ function refreshCurrent() {
   if (state.view === 'sites') return renderSites();
   if (state.view === 'security') return renderSecurity();
   if (state.view === 'arcade') return loadArcade().then(paintArcade);
+  if (state.view === 'leaderboard') return loadArcade().then(paintHall);
   if (state.view === 'settings') return loadSettings();
   if (state.view === 'roster') return loadRoster();
   return Promise.resolve();
@@ -2831,8 +2836,19 @@ async function boardHandoff(copyOnly) {
 async function renderArcade() {
   if (typeof Arcade === 'undefined') return;
   Arcade.start($('view-arcade'), arcadeSubmit, api, toast);
+  bindArcadeHall();
   if (!state.arcade) await loadArcade();
   paintArcade();
+}
+
+/** The arcade and the Hall of Fame are two rooms off the same payload; each jumps to the other. */
+function bindArcadeHall() {
+  for (const id of ['arcade-hall-link', 'arcade-hall-open']) {
+    const button = $(id);
+    if (!button || button.dataset.bound === '1') continue;
+    button.dataset.bound = '1';
+    button.addEventListener('click', () => setView('leaderboard'));
+  }
 }
 
 async function loadArcade() {
@@ -2873,69 +2889,233 @@ function arcadeInitial(handle) {
   return (clean.slice(0, 2) || '??').toUpperCase();
 }
 
-/** One ranked list: a rank, an initial, a name with a bar behind it, the number and the runs. */
-function arcadeRows(rows, me, valueOf, metaOf) {
-  const top = rows.reduce((best, row) => Math.max(best, valueOf(row)), 0);
-  const box = el('div', { class: 'arcade-rows' });
-  rows.forEach((row, index) => {
-    const value = valueOf(row);
-    const width = top > 0 ? Math.max(4, Math.round((value / top) * 100)) : 0;
-    const bar = el('span', { class: 'arcade-bar' }, el('span', { class: 'arcade-bar-fill' }));
-    const fill = bar.firstChild;
-    if (fill) fill.style.width = width + '%';
-    box.append(el('div', { class: 'arcade-row' + (row.handle === me ? ' mine' : '') },
-      el('span', { class: 'arcade-rank' + (index === 0 ? ' top' : ''), text: '#' + (index + 1) }),
-      el('span', { class: 'arcade-avatar', text: arcadeInitial(row.handle) }),
-      el('span', { class: 'arcade-who' }, el('strong', { text: row.handle }), bar),
-      el('span', { class: 'arcade-score', text: arcadeNumber(value) }),
-      el('span', { class: 'arcade-runs', text: metaOf(row) })));
-  });
-  return box;
-}
-
-function arcadeSet(name, note, body) {
-  return el('section', { class: 'arcade-set' },
-    el('div', { class: 'arcade-set-head' }, el('h3', null, name), el('span', null, note)),
-    body);
-}
-
 function paintArcade() {
   const data = state.arcade;
   if (!data) return;
-  const me = (state.who && state.who.handle) || '';
-  // The pane owns its tabs, header and bests; the console draws the shared boards.
+  // The pane owns its tabs and header bests; the console draws the teaser that leads to the Hall.
   if (window.Arcade) Arcade.board(data);
-  const boards = $('arcade-boards');
-  if (!boards) return;
-  clear(boards);
-  let any = false;
-  for (const game of data.games) {
-    if (!game.leaderboard || !game.leaderboard.length) continue;
-    any = true;
-    boards.append(arcadeSet(game.name, 'best ' + game.unit,
-      arcadeRows(game.leaderboard, me, (row) => Number(row.best) || 0,
-        (row) => row.plays + (row.plays === 1 ? ' run' : ' runs'))));
+  paintArcadeTeaser(data);
+}
+
+function paintArcadeTeaser(data) {
+  const me = (state.who && state.who.handle) || '';
+  const ladder = data.duel && Array.isArray(data.duel.ladder) ? data.duel.ladder : [];
+  const title = $('arcade-hall-title');
+  const copy = $('arcade-hall-text');
+  if (title) {
+    title.textContent = ladder.length
+      ? ladder[0].handle + ' leads the Packet Duel ladder'
+      : 'The board is empty';
   }
-  const duel = data.duel || {};
-  const ladder = Array.isArray(duel.ladder) ? duel.ladder : [];
-  if (ladder.length) {
-    any = true;
-    boards.append(arcadeSet('Packet Duel · ladder', 'wins · streak',
-      arcadeRows(ladder, me, (row) => Number(row.wins) || 0,
-        (row) => row.wins + '-' + row.losses + '-' + row.draws)));
+  if (copy) {
+    copy.textContent = ladder.length
+      ? 'Best runs, duel records and every recent finish live one room over.'
+      : 'Play something and the first name goes up. The Hall has every ladder and every recent run.';
   }
-  const recent = Array.isArray(data.recent) ? data.recent : [];
-  const recentBox = $('arcade-recent');
-  if (recentBox) {
-    clear(recentBox);
-    const names = new Map((data.games || []).map((game) => [game.id, game.name]));
-    for (const run of recent) {
-      recentBox.append(el('span', { class: 'arcade-recent-chip' },
-        el('b', { text: run.handle }), ' · ' + (names.get(run.game) || run.game) + ' · ' + arcadeNumber(run.score)));
+  const box = $('arcade-hall-top');
+  if (!box) return;
+  clear(box);
+  for (const [index, row] of ladder.slice(0, 3).entries()) {
+    box.append(el('div', { class: 'arcade-hall-row' + (row.handle === me ? ' mine' : '') },
+      el('span', { class: 'arcade-rank' + (index === 0 ? ' top' : ''), text: '#' + (index + 1) }),
+      el('span', { class: 'arcade-avatar', text: arcadeInitial(row.handle) }),
+      el('span', { class: 'arcade-who' },
+        el('strong', { text: row.handle }),
+        el('span', { class: 'muted small', text: row.wins + '-' + row.losses + '-' + row.draws + ' · best streak ' + row.best_streak })),
+      el('span', { class: 'arcade-score', text: row.wins + 'W' })));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Hall of Fame: the arcade's scoreboard as its own room
+// ---------------------------------------------------------------------------
+
+function hallGame(id) {
+  const data = state.arcade || {};
+  if (id === 'duel') {
+    const duel = data.duel || {};
+    return {
+      id: 'duel', name: 'Packet Duel', kind: 'duel', unit: 'wins',
+      rows: Array.isArray(duel.ladder) ? duel.ladder : [],
+      mine: duel.mine || null,
+      matches: Number(duel.matches) || 0,
+      players: Number(duel.players) || (Array.isArray(duel.ladder) ? duel.ladder.length : 0),
+    };
+  }
+  const game = (Array.isArray(data.games) ? data.games : []).find((entry) => entry.id === id) || {};
+  return {
+    id, name: game.name || id, kind: 'solo', unit: game.unit || 'points',
+    rows: Array.isArray(game.leaderboard) ? game.leaderboard : [],
+    mine: { best: game.my_best === undefined ? null : game.my_best, plays: Number(game.my_plays) || 0 },
+    players: Number(game.players) || 0,
+    runs: Number(game.runs) || 0,
+  };
+}
+
+async function renderLeaderboard() {
+  bindHallTabs();
+  // A duel just finished elsewhere may have moved the ladder: read it fresh on every visit.
+  await loadArcade();
+  paintHall();
+}
+
+function bindHallTabs() {
+  for (const tab of document.querySelectorAll('[data-hall-game]')) {
+    if (tab.dataset.bound === '1') continue;
+    tab.dataset.bound = '1';
+    tab.addEventListener('click', () => {
+      state.hall = tab.dataset.hallGame;
+      paintHall();
+    });
+  }
+}
+
+function paintHall() {
+  const data = state.arcade;
+  if (!data) return;
+  const stats = data.stats || {};
+  const statsBox = $('hall-stats');
+  if (statsBox) {
+    clear(statsBox);
+    for (const [label, value] of [
+      ['Players', stats.players], ['Runs', stats.runs], ['Duels', stats.duels], ['Games', (data.games || []).length],
+    ]) {
+      statsBox.append(el('div', { class: 'hall-stat' },
+        el('b', { text: arcadeNumber(Number(value) || 0) }), el('span', { text: label })));
     }
-    show(recentBox, recent.length > 0);
   }
-  show($('arcade-empty'), !any);
+  paintHallYou(data);
+  paintHallRecent(data);
+
+  const game = hallGame(state.hall);
+  for (const tab of document.querySelectorAll('[data-hall-game]')) {
+    tab.setAttribute('aria-selected', tab.dataset.hallGame === game.id ? 'true' : 'false');
+  }
+  const me = (state.who && state.who.handle) || '';
+  const title = $('hall-board-title');
+  const note = $('hall-board-note');
+  if (title) title.textContent = game.kind === 'duel' ? 'Packet Duel · ladder' : game.name + ' · best runs';
+  if (note) {
+    note.textContent = game.kind === 'duel'
+      ? game.players + ' players · ' + game.matches + ' matches'
+      : game.players + ' players · ' + game.runs + ' runs';
+  }
+
+  const podium = $('hall-podium');
+  const board = $('hall-board');
+  const empty = $('hall-empty');
+  if (!podium || !board) return;
+  clear(podium);
+  clear(board);
+  if (!game.rows.length) {
+    show(podium, false);
+    show(board, false);
+    show(empty, true);
+    return;
+  }
+  show(empty, false);
+  show(podium, true);
+  for (const [index, row] of game.rows.slice(0, 3).entries()) {
+    podium.append(el('div', { class: 'hall-step rank-' + (index + 1) + (row.handle === me ? ' mine' : '') },
+      el('span', { class: 'hall-step-rank', text: '#' + (index + 1) }),
+      el('span', { class: 'hall-step-avatar', text: arcadeInitial(row.handle) }),
+      el('strong', { class: 'hall-step-name', text: row.handle }),
+      el('b', { class: 'hall-step-value', text: game.kind === 'duel' ? row.wins + ' wins' : arcadeNumber(row.best) }),
+      el('span', { class: 'hall-step-meta', text: game.kind === 'duel'
+        ? row.wins + '–' + row.losses + '–' + row.draws + ' · streak ' + row.best_streak
+        : row.plays + (row.plays === 1 ? ' run' : ' runs') })));
+  }
+
+  const rest = game.rows.slice(3);
+  const mineInRows = game.rows.some((row) => row.handle === me);
+  if (rest.length) {
+    show(board, true);
+    board.append(hallTable(rest, me, game.kind, 4));
+  } else {
+    show(board, false);
+  }
+  if (!mineInRows && me) {
+    const mine = game.mine;
+    const played = game.kind === 'duel'
+      ? mine && (mine.wins + mine.losses + mine.draws) > 0
+      : mine && mine.best !== null && mine.best !== undefined;
+    if (played) {
+      board.append(el('p', { class: 'hall-mine' },
+        el('span', { text: 'Your line: ' }),
+        game.kind === 'duel'
+          ? mine.wins + 'W · ' + mine.losses + 'L · ' + mine.draws + 'D · best streak ' + mine.best_streak
+          : 'best ' + arcadeNumber(mine.best) + ' ' + game.unit + ' · ' + mine.plays + ' runs',
+        el('span', { class: 'muted small', text: ' — outside the top rows here.' })));
+      show(board, true);
+    }
+  }
+}
+
+function hallTable(rows, me, kind, startRank) {
+  const table = el('table', { class: 'hall-table' });
+  const head = el('tr');
+  const columns = kind === 'duel'
+    ? ['#', 'Player', 'Wins', 'W–L–D', 'Streak', 'Last match']
+    : ['#', 'Player', 'Best', 'Runs', 'Last run'];
+  for (const column of columns) head.append(el('th', null, column));
+  table.append(el('thead', null, head));
+  const body = el('tbody');
+  rows.forEach((row, index) => {
+    const tr = el('tr', { class: row.handle === me ? 'mine' : null });
+    tr.append(el('td', { class: 'hall-table-rank', text: '#' + (startRank + index) }));
+    tr.append(el('td', null, el('span', { class: 'hall-table-who' },
+      el('span', { class: 'arcade-avatar', text: arcadeInitial(row.handle) }),
+      el('strong', { text: row.handle }))));
+    if (kind === 'duel') {
+      tr.append(el('td', { class: 'num', text: String(row.wins) }));
+      tr.append(el('td', { class: 'mono', text: row.wins + '–' + row.losses + '–' + row.draws }));
+      tr.append(el('td', { class: 'mono', text: row.streak + ' / ' + row.best_streak }));
+    } else {
+      tr.append(el('td', { class: 'num', text: arcadeNumber(row.best) }));
+      tr.append(el('td', { class: 'mono', text: String(row.plays) }));
+    }
+    tr.append(el('td', { class: 'muted small', text: row.last ? timeAgo(row.last) + ' ago' : '—' }));
+    body.append(tr);
+  });
+  table.append(body);
+  return table;
+}
+
+function paintHallYou(data) {
+  const box = $('hall-you');
+  if (!box) return;
+  clear(box);
+  box.append(el('h3', null, 'Your line'));
+  const rows = (data.games || []).filter((game) => game.id !== 'duel').map((game) => [game.name,
+    game.my_best === null || game.my_best === undefined ? '—' : arcadeNumber(game.my_best),
+    game.my_plays ? game.my_plays + ' runs' : 'not played']);
+  const duel = data.duel && data.duel.mine ? data.duel.mine : null;
+  rows.push(['Packet Duel',
+    duel && duel.wins + duel.losses + duel.draws > 0 ? duel.wins + 'W · ' + duel.losses + 'L' : '—',
+    duel && duel.best_streak ? 'best streak ' + duel.best_streak : 'not played']);
+  for (const [name, value, meta] of rows) {
+    box.append(el('div', { class: 'hall-you-row' },
+      el('span', { class: 'hall-you-name', text: name }),
+      el('b', { text: value }),
+      el('span', { class: 'muted small', text: meta })));
+  }
+}
+
+function paintHallRecent(data) {
+  const list = $('hall-recent');
+  if (!list) return;
+  clear(list);
+  const recent = Array.isArray(data.recent) ? data.recent : [];
+  const names = new Map((data.games || []).map((game) => [game.id, game.name]));
+  for (const run of recent) {
+    list.append(el('li', { class: 'hall-recent-row' },
+      el('span', { class: 'arcade-avatar', text: arcadeInitial(run.handle) }),
+      el('span', { class: 'hall-recent-who' }, el('strong', { text: run.handle }),
+        el('span', { class: 'muted small', text: names.get(run.game) || run.game })),
+      el('b', { class: 'hall-recent-score', text: arcadeNumber(run.score) }),
+      el('span', { class: 'hall-recent-when', text: timeAgo(run.at) })));
+  }
+  show($('hall-recent-empty'), recent.length === 0);
 }
 
 // ---------------------------------------------------------------------------
