@@ -953,9 +953,22 @@ input:focus, select:focus {
   border: 1px solid var(--line); border-radius: 14px; background: #050810;
 }
 .duel-arena-art {
-  position: absolute; inset: 0; background-image: url('art/arena.webp');
-  background-size: cover; background-position: center 38%; opacity: 0.55;
+  position: absolute; inset: -2%; background-image: url('art/arena.webp');
+  background-size: cover; background-position: center 42%; opacity: 0.72;
+  animation: duel-drift 26s ease-in-out infinite alternate;
 }
+.duel-arena-glow {
+  position: absolute; inset: 0; pointer-events: none; mix-blend-mode: screen; opacity: 0.75;
+  background:
+    radial-gradient(46% 54% at 50% 108%, rgba(79,214,192,0.16), transparent 72%),
+    radial-gradient(50% 40% at 50% -10%, rgba(197,140,255,0.10), transparent 70%),
+    repeating-linear-gradient(0deg, rgba(255,255,255,0.045) 0 1px, transparent 1px 4px);
+  background-size: auto, auto, 100% 5px;
+  animation: duel-scan 9s linear infinite;
+}
+.duel-arena.duel-them-turn { box-shadow: inset 0 0 0 1px rgba(242,180,85,0.22), inset 0 0 90px rgba(242,180,85,0.07); }
+.duel-arena.duel-you-turn { box-shadow: inset 0 0 0 1px rgba(79,214,192,0.22), inset 0 0 90px rgba(79,214,192,0.06); }
+.duel-fx { position: absolute; inset: 0; z-index: 2; pointer-events: none; overflow: hidden; }
 .duel-arena::after {
   content: ''; position: absolute; inset: 0;
   background:
@@ -1062,6 +1075,176 @@ input:focus, select:focus {
 .duel-callout[data-tone="them"] { color: var(--warn); border-color: rgba(242,180,85,0.46); }
 .duel-callout.show { animation: duel-callout 1.5s ease forwards; }
 
+/* --- the bot's side of the table: a thought bubble, a breathing agenda, a hidden hand. */
+.duel-thought {
+  position: absolute; top: -12px; right: -6px; z-index: 3;
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 8px; border-radius: 999px 999px 999px 3px;
+  background: rgba(8,12,20,0.94); border: 1px solid rgba(242,180,85,0.4);
+  font-family: var(--mono); font-size: 8.5px; letter-spacing: 0.08em; text-transform: uppercase;
+  color: #f4d9ac; white-space: nowrap; box-shadow: 0 6px 18px -8px rgba(0,0,0,0.9);
+}
+.duel-thought[hidden] { display: none; }
+.duel-thought > span:last-child { max-width: 17ch; overflow: hidden; text-overflow: ellipsis; }
+.duel-thought::after {
+  content: ''; position: absolute; left: 8px; bottom: -5px;
+  width: 7px; height: 7px; transform: rotate(45deg);
+  background: rgba(8,12,20,0.94); border-right: 1px solid rgba(242,180,85,0.4); border-bottom: 1px solid rgba(242,180,85,0.4);
+}
+.duel-thought-dots { display: inline-flex; gap: 2px; }
+.duel-thought-dots i { width: 3px; height: 3px; border-radius: 50%; background: var(--warn); animation: duel-dot 1.1s ease-in-out infinite; }
+.duel-thought-dots i:nth-child(2) { animation-delay: 0.15s; }
+.duel-thought-dots i:nth-child(3) { animation-delay: 0.3s; }
+.duel-portrait img { transition: filter 0.3s ease, transform 0.5s ease; }
+.duel-them-turn .duel-portrait.bot { border-color: rgba(242,180,85,0.75); box-shadow: 0 0 40px rgba(242,180,85,0.28); }
+.duel-them-turn .duel-portrait.bot img { filter: saturate(1.15) brightness(1.08); }
+.duel-portrait.reeling { border-color: rgba(255,111,111,0.9); box-shadow: 0 0 46px rgba(255,111,111,0.45); }
+.duel-portrait.reeling img { filter: saturate(1.5) brightness(1.12); animation: duel-reel 0.5s ease; }
+.duel-you-turn .duel-portrait.human { border-color: rgba(79,214,192,0.7); box-shadow: 0 0 34px rgba(79,214,192,0.2); }
+.duel-hand-tag { display: inline-flex; align-items: center; gap: 5px; }
+.duel-cardbacks { display: inline-flex; align-items: center; min-height: 12px; }
+.duel-cardbacks img {
+  width: 9px; height: 12px; object-fit: cover; border-radius: 2px;
+  border: 1px solid rgba(122,162,255,0.45); margin-left: -4px; display: block;
+}
+.duel-cardbacks img:first-child { margin-left: 0; }
+
+/* --- the card as it comes off the table: back for the bot, face for you, then it commits. */
+.duel-reveal {
+  position: absolute; z-index: 5; left: 50%; top: 47%; transform: translate(-50%, -50%);
+  display: flex; flex-direction: column; align-items: center; gap: 7px;
+  pointer-events: none; opacity: 0; transition: opacity 0.16s ease;
+}
+.duel-reveal[hidden] { display: none; }
+.duel-reveal.show { opacity: 1; }
+.duel-reveal-label {
+  margin: 0; font-family: var(--mono); font-size: 9px; letter-spacing: 0.2em;
+  text-transform: uppercase; color: var(--muted);
+}
+.duel-reveal[data-side="them"] .duel-reveal-label { color: #f4d9ac; }
+.duel-reveal[data-side="you"] .duel-reveal-label { color: var(--accent); }
+.duel-reveal-text {
+  margin: -1px 0 0; max-width: 30ch; text-align: center;
+  font-size: 10.5px; line-height: 1.35; color: #cfd8e8;
+  text-shadow: 0 1px 10px rgba(0,0,0,0.9);
+}
+.duel-reveal-card { width: clamp(124px, 16vw, 176px); perspective: 800px; filter: drop-shadow(0 24px 34px rgba(0,0,0,0.65)); }
+.duel-reveal-inner {
+  position: relative; width: 100%; aspect-ratio: 4 / 3;
+  transform-style: preserve-3d; transition: transform 0.42s cubic-bezier(0.3, 0.8, 0.3, 1);
+}
+.duel-reveal[data-side="them"] .duel-reveal-inner { transform: rotateY(180deg); }
+.duel-reveal.flipped .duel-reveal-inner { transform: rotateY(0deg); }
+.duel-reveal-face, .duel-reveal-back {
+  position: absolute; inset: 0; overflow: hidden; border-radius: 12px;
+  backface-visibility: hidden; -webkit-backface-visibility: hidden;
+  border: 1px solid rgba(122,162,255,0.35); background: #070b14;
+}
+.duel-reveal-back { transform: rotateY(180deg); border-color: rgba(122,162,255,0.45); }
+.duel-reveal-back img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.duel-reveal-face img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.duel-reveal-name {
+  position: absolute; left: 0; right: 0; bottom: 0; padding: 20px 10px 6px;
+  font-family: var(--mono); font-size: 13px; font-weight: 800; letter-spacing: 0.12em; color: #fff;
+  background: linear-gradient(180deg, rgba(4,7,12,0), rgba(4,7,12,0.94));
+}
+.duel-reveal-cost {
+  position: absolute; top: 7px; right: 7px; width: 22px; height: 22px; display: grid; place-items: center;
+  border-radius: 50%; background: var(--warn); color: #0a0d13;
+  font-family: var(--mono); font-size: 11px; font-weight: 800;
+}
+.duel-reveal[data-card="nak"] .duel-reveal-face { border-color: rgba(255,111,111,0.55); box-shadow: inset 0 0 30px rgba(255,111,111,0.2); }
+.duel-reveal[data-card="trace"] .duel-reveal-face { border-color: rgba(197,140,255,0.6); box-shadow: inset 0 0 34px rgba(197,140,255,0.22); }
+.duel-reveal[data-card="flood"] .duel-reveal-face { border-color: rgba(255,111,111,0.6); }
+
+/* --- projectiles, beams and impacts, all drawn over the arena. */
+.duel-shot {
+  position: absolute; width: 15px; height: 15px; border-radius: 50%;
+  background: radial-gradient(circle at 34% 30%, #fff, #7ff5dd 35%, rgba(79,214,192,0.1) 72%);
+  box-shadow: 0 0 18px 4px rgba(79,214,192,0.65);
+  will-change: transform, opacity;
+}
+.duel-shot::after {
+  content: ''; position: absolute; right: 60%; top: 50%; width: 34px; height: 5px;
+  transform: translateY(-50%); border-radius: 999px;
+  background: linear-gradient(90deg, transparent, rgba(127,245,221,0.7));
+  filter: blur(1px);
+}
+.duel-shot-ack { background: radial-gradient(circle at 34% 30%, #fff, #69f0c8 38%, rgba(70,211,154,0.1) 74%); }
+.duel-shot-ping { width: 9px; height: 9px; box-shadow: 0 0 14px 3px rgba(79,214,192,0.8); }
+.duel-shot-ping::after { width: 22px; height: 3px; }
+.duel-shot-nak {
+  width: 17px; height: 17px; border-radius: 3px; transform-origin: center;
+  clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
+  background: radial-gradient(circle at 40% 35%, #ffdede, #ff6f6f 45%, rgba(255,111,111,0.2) 78%);
+  box-shadow: 0 0 20px 5px rgba(255,111,111,0.55);
+}
+.duel-shot-nak::after { display: none; }
+.duel-shot-flood {
+  width: 26px; height: 26px;
+  background: radial-gradient(circle at 35% 30%, #eafcff, #6bb9ff 38%, rgba(107,185,255,0.05) 76%);
+  box-shadow: 0 0 30px 9px rgba(107,185,255,0.45);
+}
+.duel-shot-flood::after { width: 60px; height: 10px; background: linear-gradient(90deg, transparent, rgba(107,185,255,0.5)); }
+.duel-beam {
+  position: absolute; height: 6px; margin-top: -3px; border-radius: 999px;
+  transform-origin: 0 50%;
+  background: linear-gradient(90deg, rgba(255,255,255,0.25), #fff 14%, #e6d6ff 55%, #c58cff 88%, rgba(197,140,255,0.2));
+  box-shadow: 0 0 20px rgba(255,255,255,0.8), 0 0 54px rgba(197,140,255,0.6);
+  will-change: transform, opacity;
+}
+.duel-burst {
+  position: absolute; width: min(38%, 176px); aspect-ratio: 1; margin: 0;
+  background: url('art/burst.webp') center / contain no-repeat;
+  mix-blend-mode: screen; pointer-events: none; will-change: transform, opacity;
+}
+.duel-burst.self { width: min(28%, 118px); }
+.duel-burst[data-card="ack"] { filter: hue-rotate(-28deg) saturate(1.05); }
+.duel-burst[data-card="nak"] { filter: hue-rotate(-58deg) saturate(1.3) brightness(1.05); }
+.duel-burst[data-card="flood"] { filter: hue-rotate(8deg) saturate(1.2) brightness(1.1); }
+.duel-burst[data-card="trace"] { filter: hue-rotate(228deg) saturate(1.25) brightness(1.15); }
+.duel-burst[data-card="ping"] { filter: hue-rotate(-12deg) brightness(1.05); }
+.duel-burst[data-card="throttle"] { filter: hue-rotate(38deg) saturate(1.1); }
+.duel-shield-ring {
+  position: absolute; border-radius: 50%;
+  border: 2px solid rgba(122,162,255,0.85);
+  box-shadow: 0 0 34px rgba(122,162,255,0.55), inset 0 0 28px rgba(122,162,255,0.28);
+  background: radial-gradient(circle, rgba(122,162,255,0.14), transparent 62%);
+  will-change: transform, opacity;
+}
+.duel-blocked {
+  position: absolute; z-index: 4; white-space: nowrap;
+  padding: 2px 7px; border-radius: 999px;
+  background: rgba(8,13,26,0.92); border: 1px solid rgba(122,162,255,0.55);
+  font-family: var(--mono); font-size: 9.5px; letter-spacing: 0.06em; color: #bfd3ff;
+}
+.duel-blocked.pierce { color: #e3ccff; border-color: rgba(197,140,255,0.65); }
+.duel-blocked.gain { color: #bdf7e9; border-color: rgba(79,214,192,0.55); }
+.duel-swirl { position: absolute; width: 0; height: 0; z-index: 3; }
+.duel-swirl-card {
+  position: absolute; width: 26px; height: 34px; object-fit: cover; border-radius: 4px;
+  margin: -17px 0 0 -13px; border: 1px solid rgba(122,162,255,0.55);
+  animation: duel-swirl 0.9s ease-out forwards; will-change: transform, opacity;
+}
+.duel-swirl-card:nth-child(1) { --r: 0deg; }
+.duel-swirl-card:nth-child(2) { --r: 90deg; }
+.duel-swirl-card:nth-child(3) { --r: 180deg; }
+.duel-swirl-card:nth-child(4) { --r: 270deg; }
+.duel-arena.fx-flash .duel-arena-art { animation: duel-bright 0.42s ease; }
+.duel-arena.fx-flash-trace { box-shadow: inset 0 0 120px rgba(197,140,255,0.24); }
+.duel-arena.fx-flash-flood { box-shadow: inset 0 0 120px rgba(107,185,255,0.24); }
+.duel-arena.fx-flash-nak { box-shadow: inset 0 0 120px rgba(255,111,111,0.2); }
+
+/* The feed names the card that caused each line, quietly. */
+.duel-log-line[data-card] { padding-left: 7px; }
+.duel-log-line[data-card="ack"] { box-shadow: inset 2px 0 0 rgba(79,214,192,0.65); }
+.duel-log-line[data-card="nak"] { box-shadow: inset 2px 0 0 rgba(255,111,111,0.65); }
+.duel-log-line[data-card="throttle"] { box-shadow: inset 2px 0 0 rgba(242,180,85,0.65); }
+.duel-log-line[data-card="reroute"] { box-shadow: inset 2px 0 0 rgba(122,162,255,0.65); }
+.duel-log-line[data-card="ping"] { box-shadow: inset 2px 0 0 rgba(79,214,192,0.45); }
+.duel-log-line[data-card="flood"] { box-shadow: inset 2px 0 0 rgba(255,111,111,0.85); }
+.duel-log-line[data-card="trace"] { box-shadow: inset 2px 0 0 rgba(197,140,255,0.8); }
+
 /* Below the arena: the hand is the hero; the feed is the commentary box. */
 .duel-bottom {
   display: grid; grid-template-columns: minmax(0, 1fr) 288px;
@@ -1099,6 +1282,7 @@ input:focus, select:focus {
 .duel-card.playable:hover { transform: translateY(-6px); border-color: rgba(79,214,192,0.9); box-shadow: 0 20px 34px -18px rgba(79,214,192,0.9); }
 .duel-card:hover:not(:disabled) .duel-card-art img { transform: scale(1.06); }
 .duel-card.spent { opacity: 0.5; cursor: default; }
+.duel-card.in-flight { opacity: 0.18; transform: translateY(-10px) scale(0.96); }
 .duel-card-art { position: relative; display: block; aspect-ratio: 4 / 3; overflow: hidden; background: #060a11; }
 .duel-card-art img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform 0.35s ease; }
 .duel-card-name {
@@ -1167,7 +1351,7 @@ input:focus, select:focus {
   background: url('art/trophy.webp') center 24% / min(34vh, 300px) no-repeat;
   opacity: 0.12;
 }
-.duel-over[data-result="loss"]::before { background-image: url('art/bot.webp'); opacity: 0.14; }
+.duel-over[data-result="loss"]::before { background-image: url('art/bot-win.webp'); opacity: 0.16; }
 .duel-over[data-result="draw"]::before { opacity: 0.06; }
 .duel-over h3 { margin: 0; font-size: clamp(26px, 3.6vw, 40px); letter-spacing: -0.03em; text-transform: none; color: var(--text); }
 .duel-over p { margin: 0; max-width: 56ch; }
@@ -1222,6 +1406,38 @@ input:focus, select:focus {
   16% { opacity: 1; transform: translate(-50%, 0) scale(1); }
   82% { opacity: 1; }
   100% { opacity: 0; transform: translate(-50%, -4px) scale(1); }
+}
+@keyframes duel-drift {
+  from { transform: scale(1.02) translateY(0); }
+  to { transform: scale(1.07) translateY(-6px); }
+}
+@keyframes duel-scan {
+  from { background-position: 0 0, 0 0, 0 0; }
+  to { background-position: 0 0, 0 0, 0 5px; }
+}
+@keyframes duel-dot {
+  0%, 100% { opacity: 0.25; transform: translateY(0); }
+  40% { opacity: 1; transform: translateY(-1px); }
+}
+@keyframes duel-bright {
+  0%, 100% { filter: none; }
+  18% { filter: brightness(1.7) saturate(1.2); }
+}
+@keyframes duel-reel {
+  0%, 100% { transform: translateX(0) rotate(0); }
+  25% { transform: translateX(-2px) rotate(-1deg); }
+  70% { transform: translateX(2px) rotate(1deg); }
+}
+@keyframes duel-swirl {
+  0% { opacity: 0; transform: rotate(var(--r)) translateX(10px) scale(0.5); }
+  28% { opacity: 1; }
+  100% { opacity: 0; transform: rotate(calc(var(--r) + 210deg)) translateX(78px) scale(0.85); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .duel-arena-art, .duel-arena-glow, .duel-them-turn .duel-portrait.bot { animation: none; }
+  .duel-reveal-inner { transition: none; }
+  .duel-shot, .duel-beam, .duel-burst, .duel-shield-ring, .duel-swirl-card { will-change: auto; }
 }
 
 /* --- fullscreen: the game surface alone, letterboxed, nothing around it. */

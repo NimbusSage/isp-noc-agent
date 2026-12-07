@@ -94,6 +94,20 @@ test('a card play is checked against the hand, the turn and the energy, and the 
   if (remaining.ok === false) assert.equal(remaining.error, 'not_enough_energy');
 });
 
+test('a play line carries the card and resolved numbers the table animates', () => {
+  const { duel } = makeDuel();
+  const code = botRoom(duel, 'ada');
+  const before = duel.view(code, 'ada');
+  const card = before.hand[0];
+  const out = duel.play(code, 'ada', 0);
+  const line = out.room.log.at(-1);
+  assert.equal(line.kind, 'play');
+  assert.equal(line.card, card.id, 'the card is named by id, not parsed out of the sentence');
+  assert.equal(line.cost, card.cost);
+  for (const field of ['dealt', 'blocked', 'gained', 'self']) assert.equal(typeof line[field], 'number');
+  assert.equal(typeof line.pierced, 'boolean');
+});
+
 test('a match against the bot finishes, records one result, and scores the host', () => {
   const { duel, finished } = makeDuel();
   const code = botRoom(duel, 'ada');

@@ -46,7 +46,7 @@ scripts/demo/ :: Fixtures and files for the zero-credential demo
 scripts/hooks/ :: Claude Code hook that blocks edits writing secrets
 server/ :: Node.js/Express webhook server and its batch prompt template
 server/ui/ :: Browser dashboard shell (HTML, JS, CSS) the webhook serves at /ui/
-server/ui/art/ :: Generated arcade art: card faces, the router bot, the duel arena and the trophy
+server/ui/art/ :: Generated arcade art: card faces, bot moods, arena, card back, hit burst and trophy
 site-pack/ :: Your organization's own data; only the README and examples are tracked
 site-pack/example/ :: Fictional example data files to copy and fill in
 +.env :: Your settings and secrets; created from .env.example, never committed

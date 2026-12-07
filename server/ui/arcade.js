@@ -176,6 +176,13 @@
     duelTurn() { this.tone(620, 620, 0.08, { type: 'triangle', vol: 0.11 }); this.tone(820, 820, 0.09, { type: 'triangle', vol: 0.09, delay: 0.09 }); },
     duelWin() { [523, 659, 784, 1047].forEach((f, i) => this.tone(f, f, 0.14, { type: 'triangle', vol: 0.2, delay: i * 0.1 })); },
     duelLose() { [392, 330, 262, 196].forEach((f, i) => this.tone(f, f * 0.95, 0.2, { type: 'sawtooth', vol: 0.15, delay: i * 0.12 })); },
+    duelBotThink() { this.tone(196, 220, 0.06, { type: 'square', vol: 0.05 }); this.tone(294, 330, 0.05, { type: 'square', vol: 0.04, delay: 0.12 }); },
+    duelAck() { this.tone(660, 990, 0.09, { type: 'triangle', vol: 0.16 }); this.tone(1320, 1320, 0.06, { type: 'sine', vol: 0.08, delay: 0.08 }); },
+    duelNak() { this.tone(220, 90, 0.16, { type: 'square', vol: 0.16 }); this.noise(0.1, { vol: 0.1, cutoff: 3200, type: 'highpass' }); },
+    duelReroute() { [392, 523, 659, 880].forEach((f, i) => this.tone(f, f * 1.02, 0.08, { type: 'sine', vol: 0.1, delay: i * 0.05 })); },
+    duelPing() { this.tone(1180, 1480, 0.05, { type: 'sine', vol: 0.13 }); },
+    duelFlood() { this.noise(0.42, { vol: 0.18, cutoff: 900 }); this.tone(120, 46, 0.34, { type: 'sawtooth', vol: 0.16 }); },
+    duelTrace() { this.tone(1800, 320, 0.2, { type: 'sawtooth', vol: 0.13 }); this.tone(880, 440, 0.18, { type: 'sine', vol: 0.08, delay: 0.03 }); },
   };
 
   // ---------------------------------------------------------------- helpers
