@@ -23,10 +23,10 @@ const GAMES = [
 ];
 const GAME_IDS = new Set(GAMES.map((g) => g.id));
 const SCORE_MAX = 1000000;
-const LEADERBOARD_LEN = 10;
+const LEADERBOARD_LEN = 25;
 const SUBMITS_PER_MINUTE = 30;
 const HANDLE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
-const RECENT_LEN = 12;
+const RECENT_LEN = 20;
 const DUEL_OUTCOMES = new Set(['win', 'loss', 'draw']);
 
 function emptyState() {
@@ -144,25 +144,49 @@ function createArcade(opts) {
   return {
     games: GAMES,
 
-    /** Everything the view needs in one read: the boards and this person's own bests. */
+    /** Everything the view needs in one read: the boards, the totals and this person's own bests. */
     view(handle) {
+      const players = new Set();
+      let runs = 0;
+      let duels = 0;
+      const games = GAMES.map((game) => {
+        const rows = board(game.id);
+        const all = state.scores[game.id] || {};
+        const mine = all[handle] || null;
+        let plays = 0;
+        for (const [name, row] of Object.entries(all)) {
+          if (!row) continue;
+          plays += Number(row.plays) || 0;
+          players.add(name);
+        }
+        runs += plays;
+        return {
+          id: game.id,
+          name: game.name,
+          unit: game.unit,
+          blurb: game.blurb,
+          leaderboard: rows,
+          my_best: mine && validScore(mine.best) ? mine.best : null,
+          my_plays: mine ? Number(mine.plays) || 0 : 0,
+          top: rows.length ? rows[0].best : null,
+          players: Object.keys(all).length,
+          runs: plays,
+        };
+      });
+      for (const name of Object.keys(state.duel)) {
+        const row = state.duel[name];
+        if (!row) continue;
+        players.add(name);
+        duels += (Number(row.wins) || 0) + (Number(row.losses) || 0) + (Number(row.draws) || 0);
+      }
       return {
-        games: GAMES.map((game) => {
-          const rows = board(game.id);
-          const mine = (state.scores[game.id] || {})[handle] || null;
-          return {
-            id: game.id,
-            name: game.name,
-            unit: game.unit,
-            blurb: game.blurb,
-            leaderboard: rows,
-            my_best: mine && validScore(mine.best) ? mine.best : null,
-            my_plays: mine ? Number(mine.plays) || 0 : 0,
-            top: rows.length ? rows[0].best : null,
-          };
-        }),
-        duel: { mine: duelRow(handle), ladder: duelBoard() },
-        recent: state.recent.slice(0, 8),
+        games,
+        duel: {
+          mine: duelRow(handle), ladder: duelBoard(), matches: duels,
+          players: Object.keys(state.duel).length,
+        },
+        recent: state.recent.slice(0, 16),
+        stats: { players: players.size, runs: runs + duels, duels },
       };
     },
 

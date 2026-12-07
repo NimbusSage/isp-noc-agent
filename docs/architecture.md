@@ -297,6 +297,18 @@ NocAgent/
 │   └── (55 test files)                       # matching *.test.mjs, test_*.py
 ├── server/                                   # Node.js/Express webhook server and its batch prompt template
 │   ├── ui/                                   # Browser dashboard shell (HTML, JS, CSS) the webhook serves at /ui/
+│   │   ├── art/                              # Generated arcade art: card faces, the router bot, the duel arena and the trophy
+│   │   │   ├── cards/
+│   │   │   │   ├── ack.webp
+│   │   │   │   ├── flood.webp
+│   │   │   │   ├── nak.webp
+│   │   │   │   ├── ping.webp
+│   │   │   │   ├── reroute.webp
+│   │   │   │   ├── throttle.webp
+│   │   │   │   └── trace.webp
+│   │   │   ├── arena.webp
+│   │   │   ├── bot.webp
+│   │   │   └── trophy.webp
 │   │   ├── vendor/
 │   │   │   ├── addon-canvas.js
 │   │   │   ├── addon-fit.js
@@ -306,7 +318,7 @@ NocAgent/
 │   │   │   ├── xterm.css
 │   │   │   └── xterm.js
 │   │   ├── app.js
-│   │   ├── arcade.js                         # NOC Agent arcade: three canvas games plus Packet Duel, no assets and no dependencies
+│   │   ├── arcade.js                         # NOC Agent arcade: three canvas games plus Packet Duel, with generated art and no external dependencies
 │   │   ├── board.js                          # The board canvas: an infinite, shared surface with lanes you can copy
 │   │   ├── duel.js                           # Packet Duel, in the browser: a table for a match the hub already owns
 │   │   ├── index.html

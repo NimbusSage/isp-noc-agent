@@ -397,6 +397,7 @@
             <span class="arcade-tab-name">Packet Duel</span><span class="arcade-tab-best" data-best="duel">no best</span>
             <span class="arcade-tab-new">2P</span>
           </button>
+          <button type="button" class="arcade-hall-link" id="arcade-hall-link">Hall of Fame <span aria-hidden="true">→</span></button>
         </div>
 
         <article class="arcade-pane" id="arcade-pane">
@@ -422,12 +423,15 @@
               <div class="arcade-screen" id="arcade-screen">
                 <canvas id="arcade-canvas" width="1280" height="720" tabindex="0"
                         aria-label="Arcade game"></canvas>
+                <div class="arcade-fx" aria-hidden="true"></div>
                 <div class="arcade-overlay" id="arcade-overlay">
                   <p class="arcade-eyebrow" id="arcade-over-eyebrow">NOC ARCADE</p>
                   <h2 id="arcade-over-title">Fiber Splicer</h2>
                   <p id="arcade-over-text" class="muted"></p>
+                  <p class="arcade-over-keys" id="arcade-over-keys"></p>
                   <button type="button" class="button" id="arcade-over-button">Play</button>
                 </div>
+                <button type="button" class="arcade-exit" id="arcade-exit">Exit fullscreen</button>
               </div>
 
               <!-- Packet Duel: a card table, not a canvas. The hub owns the match; this is its face. -->
@@ -435,11 +439,11 @@
                 <div class="duel-bar">
                   <div class="duel-room" id="duel-room">
                     <strong>Packet Duel</strong>
-                    <span>Play the router bot, or open a room and share its four-letter code.</span>
+                    <span>Two links, twenty integrity, one shared table.</span>
                   </div>
                   <div class="duel-actions">
-                    <button type="button" class="button small" id="duel-bot">Play the bot</button>
-                    <button type="button" class="button small ghost" id="duel-create">Create room</button>
+                    <button type="button" class="button small" id="duel-bot">Duel the bot</button>
+                    <button type="button" class="button small ghost" id="duel-create">Open a room</button>
                     <form class="duel-join" id="duel-join" autocomplete="off">
                       <input id="duel-code" type="text" maxlength="5" placeholder="CODE" aria-label="Room code" spellcheck="false">
                       <button type="submit" class="button small ghost">Join</button>
@@ -448,46 +452,92 @@
                   </div>
                 </div>
 
-                <div class="duel-code-box" id="duel-code-box" hidden>
-                  <div>
-                    <span class="muted small" id="duel-code-label">Room code</span>
-                    <strong id="duel-code-value">—</strong>
+                <div class="duel-lobby" id="duel-lobby" hidden>
+                  <div class="duel-lobby-main">
+                    <p class="arcade-eyebrow" id="duel-code-label">Room open · waiting for a second player</p>
+                    <div class="duel-lobby-code" id="duel-code-value">—</div>
+                    <p class="muted small">Send the code to whoever is between tickets. The table starts the moment they join.</p>
+                    <div class="duel-lobby-actions">
+                      <button type="button" class="button" id="duel-copy">Copy invite</button>
+                      <button type="button" class="button ghost" id="duel-lobby-bot">Duel the bot instead</button>
+                    </div>
+                    <p class="duel-lobby-wait"><span class="duel-pulse" aria-hidden="true"></span><span id="duel-lobby-note">Listening for a challenger</span></p>
                   </div>
-                  <button type="button" class="button ghost small" id="duel-copy">Copy invite</button>
+                  <div class="duel-lobby-art" aria-hidden="true"><img src="art/bot.webp" alt=""></div>
                 </div>
 
                 <div class="duel-table" id="duel-table" hidden>
-                  <div class="duel-side duel-side-them" id="duel-them">
-                    <div class="duel-side-head"><span class="duel-who" id="duel-them-name">Waiting</span><span class="duel-chip" id="duel-them-hand">—</span></div>
-                    <div class="duel-meter"><div class="duel-meter-fill them" id="duel-them-link-fill"></div></div>
-                    <div class="duel-side-foot"><span id="duel-them-link">20</span><span class="muted small">link</span><span id="duel-them-shield" class="duel-shield">0 shield</span></div>
+                  <div class="duel-arena" id="duel-arena">
+                    <div class="duel-arena-art" aria-hidden="true"></div>
+                    <div class="duel-fighter them" id="duel-them">
+                      <div class="duel-portrait bot" id="duel-them-portrait">
+                        <img src="art/bot.webp" alt="" draggable="false">
+                        <span class="duel-initials" id="duel-them-initials">RB</span>
+                      </div>
+                      <div class="duel-fighter-name" id="duel-them-name">Router bot</div>
+                      <div class="duel-integrity"><b id="duel-them-link">20</b><span>/ 20 link</span></div>
+                      <div class="duel-meter"><div class="duel-meter-fill them" id="duel-them-link-fill"></div></div>
+                      <div class="duel-tags">
+                        <span class="duel-tag shield" id="duel-them-shield">0 shield</span>
+                        <span class="duel-tag" id="duel-them-hand">—</span>
+                      </div>
+                      <div class="duel-delta" id="duel-them-delta" aria-hidden="true"></div>
+                    </div>
+
+                    <div class="duel-wire" aria-hidden="true">
+                      <span class="duel-wire-node"></span>
+                      <span class="duel-wire-run"><span class="duel-wire-packets" id="duel-packets"></span></span>
+                      <span class="duel-wire-node"></span>
+                      <span class="duel-wire-label">the link</span>
+                    </div>
+
+                    <div class="duel-fighter you" id="duel-you">
+                      <div class="duel-portrait human" id="duel-you-portrait">
+                        <span class="duel-initials" id="duel-you-initials">—</span>
+                      </div>
+                      <div class="duel-fighter-name" id="duel-you-name">You</div>
+                      <div class="duel-integrity"><b id="duel-you-link">20</b><span>/ 20 link</span></div>
+                      <div class="duel-meter"><div class="duel-meter-fill you" id="duel-you-link-fill"></div></div>
+                      <div class="duel-tags">
+                        <span class="duel-tag shield" id="duel-you-shield">0 shield</span>
+                        <span class="duel-tag" id="duel-you-hand">—</span>
+                      </div>
+                      <div class="duel-delta" id="duel-you-delta" aria-hidden="true"></div>
+                    </div>
+
+                    <div class="duel-callout" id="duel-callout" hidden><span id="duel-callout-text">Your turn</span></div>
                   </div>
-                  <div class="duel-arena">
-                    <div class="duel-turnline" id="duel-turnline">Waiting for a second player…</div>
-                    <ol class="duel-log" id="duel-log"></ol>
+
+                  <div class="duel-bottom">
+                    <aside class="duel-feed" aria-label="Match feed">
+                      <div class="duel-feed-head"><span>Feed</span><span class="duel-feed-live" aria-hidden="true"></span></div>
+                      <ol class="duel-log" id="duel-log"></ol>
+                    </aside>
+                    <div class="duel-play">
+                      <div class="duel-play-head">
+                        <span class="duel-turnline" id="duel-turnline">Waiting for a second player…</span>
+                        <span class="duel-energy" id="duel-energy" aria-label="Energy"></span>
+                      </div>
+                      <div class="duel-hand" id="duel-hand"></div>
+                      <div class="duel-foot">
+                        <span class="muted small" id="duel-hint">Cards cost energy. Spend all three, then end the turn.</span>
+                        <button type="button" class="button small ghost" id="duel-pass" hidden>End turn</button>
+                      </div>
+                    </div>
                   </div>
                 </div>
 
-                <div class="duel-you" id="duel-you" hidden>
-                  <div class="duel-side-head"><span class="duel-who">You</span><span class="duel-energy" id="duel-energy" aria-label="Energy"></span></div>
-                  <div class="duel-meter"><div class="duel-meter-fill you" id="duel-you-link-fill"></div></div>
-                  <div class="duel-side-foot"><span id="duel-you-link">20</span><span class="muted small">link</span><span id="duel-you-shield" class="duel-shield">0 shield</span></div>
-                </div>
-
-                <div class="duel-hand" id="duel-hand"></div>
-                <div class="duel-foot">
-                  <span class="muted small" id="duel-hint">Cards cost energy. Spend all three, then end the turn.</span>
-                  <button type="button" class="button small ghost" id="duel-pass" hidden>End turn</button>
-                </div>
                 <div class="duel-over" id="duel-over" hidden>
                   <p class="arcade-eyebrow" id="duel-over-eyebrow">MATCH OVER</p>
                   <h3 id="duel-over-title">Link held</h3>
                   <p id="duel-over-text" class="muted small"></p>
+                  <div class="duel-over-stats" id="duel-over-stats"></div>
                   <div class="duel-over-actions">
-                    <button type="button" class="button" id="duel-again">Play the bot again</button>
+                    <button type="button" class="button" id="duel-again">Rematch the bot</button>
                     <button type="button" class="button ghost" id="duel-dismiss">Back to the table</button>
                   </div>
                 </div>
+                <button type="button" class="arcade-exit" id="duel-exit">Exit fullscreen</button>
               </div>
 
               <div class="arcade-controls">
@@ -510,14 +560,15 @@
         </article>
 
         <div class="arcade-lower">
-          <article class="card">
-            <div class="card-head">
-              <h2>Leaderboard</h2>
-              <span class="muted small">best run per person · duel ladder by wins</span>
+          <article class="card arcade-hall-teaser">
+            <div class="arcade-hall-teaser-art" aria-hidden="true"><img src="art/trophy.webp" alt=""></div>
+            <div class="arcade-hall-teaser-copy">
+              <p class="arcade-eyebrow">Hall of Fame</p>
+              <h2 id="arcade-hall-title">The board is empty</h2>
+              <p class="muted small" id="arcade-hall-text">Every run lands against your handle. Open the Hall for the full ladders, duel records and recent runs.</p>
+              <div class="arcade-hall-top" id="arcade-hall-top"></div>
+              <button type="button" class="button small" id="arcade-hall-open">Open the Hall of Fame</button>
             </div>
-            <div id="arcade-boards" class="arcade-boards"></div>
-            <div id="arcade-recent" class="arcade-recent"></div>
-            <p id="arcade-empty" class="muted empty" hidden>No scores yet. Play something.</p>
           </article>
           <article class="card">
             <div class="card-head"><h2>House rules</h2></div>
@@ -526,9 +577,54 @@
               <li>Fiber Splicer is a 60-second shift; Spectrum Tuner runs until the signal dies; Rain Fade Defender until the last site falls.</li>
               <li>Packet Duel is two signed-in people — or the router bot — on a table the hub runs. A room code is the only invite, and rooms vanish with the process.</li>
               <li>Nothing here touches tickets, devices or the agent. It is a break room.</li>
-              <li>Keyboard first: every game plays without a mouse. F toggles fullscreen, and sound can be muted.</li>
+              <li>Keyboard first: every game plays without a mouse. F fullscreens the game itself, and sound can be muted.</li>
             </ul>
           </article>
+        </div>
+      </section>
+
+      <!-- The Hall of Fame: the arcade's scoreboard as its own room. It reads the same
+           /api/v1/arcade payload the arcade does, and writes nothing. -->
+      <section id="view-leaderboard" class="view" hidden>
+        <div class="hall-hero">
+          <div class="hall-hero-art" aria-hidden="true"><img src="art/trophy.webp" alt=""></div>
+          <div class="hall-hero-copy">
+            <p class="arcade-eyebrow">Hall of Fame</p>
+            <h2>Bragging rights, with receipts</h2>
+            <p class="muted">One best run per person per game, a duel ladder kept by wins and streaks, and
+every recent run on the board. Scores are self-reported except Packet Duel, where the hub counts
+its own matches.</p>
+            <div class="hall-stats" id="hall-stats"></div>
+          </div>
+        </div>
+
+        <div class="hall-tabs" id="hall-tabs" role="tablist" aria-label="Leaderboards">
+          <button type="button" class="hall-tab" role="tab" data-hall-game="duel">Packet Duel</button>
+          <button type="button" class="hall-tab" role="tab" data-hall-game="splicer">Fiber Splicer</button>
+          <button type="button" class="hall-tab" role="tab" data-hall-game="tuner">Spectrum Tuner</button>
+          <button type="button" class="hall-tab" role="tab" data-hall-game="fade">Rain Fade Defender</button>
+        </div>
+
+        <div class="hall-grid">
+          <article class="card hall-main">
+            <div class="card-head">
+              <h2 id="hall-board-title">Packet Duel · ladder</h2>
+              <span class="muted small" id="hall-board-note"></span>
+            </div>
+            <div class="hall-podium" id="hall-podium"></div>
+            <div class="hall-board" id="hall-board"></div>
+            <p id="hall-empty" class="muted empty" hidden>No one has played this one yet. Be the first name on it.</p>
+          </article>
+          <aside class="card hall-side">
+            <div class="hall-you" id="hall-you"></div>
+            <div class="card-head">
+              <h2>Recent runs</h2>
+              <span class="muted small">newest first</span>
+            </div>
+            <ol class="hall-recent" id="hall-recent"></ol>
+            <p id="hall-recent-empty" class="muted empty" hidden>Nothing on the wire yet.</p>
+            <p class="muted small hall-side-foot">A run is a single game finished. A duel is a whole match, so a win is worth more than a lucky score.</p>
+          </aside>
         </div>
       </section>
 

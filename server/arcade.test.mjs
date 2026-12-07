@@ -115,12 +115,17 @@ test('the board survives a restart and a corrupt file does not take the service 
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('a leaderboard keeps its top ten and the file is private', () => {
+test('a leaderboard keeps its top rows, totals its players and keeps the file private', () => {
   const { arcade, file, dir } = makeArcade();
   for (let i = 0; i < LEADERBOARD_LEN + 4; i += 1) arcade.submit('player' + i, 'splicer', 10 + i);
-  const board = arcade.view('player0').games.find((game) => game.id === 'splicer').leaderboard;
-  assert.equal(board.length, LEADERBOARD_LEN);
-  assert.equal(board[0].best, 23, 'the highest score leads');
+  const view = arcade.view('player0');
+  const splicer = view.games.find((game) => game.id === 'splicer');
+  assert.equal(splicer.leaderboard.length, LEADERBOARD_LEN);
+  assert.equal(splicer.leaderboard[0].best, 10 + LEADERBOARD_LEN + 3, 'the highest score leads');
+  assert.equal(splicer.players, LEADERBOARD_LEN + 4, 'the table counts every player, not just the top rows');
+  assert.equal(splicer.runs, LEADERBOARD_LEN + 4);
+  assert.equal(view.stats.players, LEADERBOARD_LEN + 4);
+  assert.equal(view.stats.runs, LEADERBOARD_LEN + 4);
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   fs.rmSync(dir, { recursive: true, force: true });
 });

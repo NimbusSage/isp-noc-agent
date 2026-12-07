@@ -123,6 +123,15 @@ test('a match against the bot finishes, records one result, and scores the host'
   assert.equal(duel.play(code, 'ada', 0).error, 'match_over');
 });
 
+test('the router bot talks, and every card carries its own flavour on the table', () => {
+  const { duel } = makeDuel();
+  const code = botRoom(duel, 'ada');
+  const view = duel.view(code, 'ada');
+  assert.ok(view.log.some((line) => line.kind === 'banter'), 'the bot opens with a line');
+  assert.ok(view.log.some((line) => line.kind === 'system'), 'and the table still calls the match');
+  assert.ok(view.hand.every((card) => typeof card.flavor === 'string' && card.flavor.length > 0));
+});
+
 test('passing hands the turn over and draws the next side back up', () => {
   const { duel } = makeDuel();
   const { room } = duel.create('ada');
