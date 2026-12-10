@@ -40,8 +40,10 @@ so the map shows what is broken and which ticket owns it.
      device (the direct problem device, or each down device for site-wide
      power).
    - Format (exact, operator-verified): `{M/D/YYYY} {issue-short},
-     {contact-note}, ticket #{n} -NOC_Agent`, e.g. `MM/DD/YYYY no power,
-     contact TH in AM, ticket #<ticket-id> -NOC_Agent`. Contact-note follows
+     {contact-note}, ticket #{n} -<agent name>`, e.g. `MM/DD/YYYY no power,
+     contact TH in AM, ticket #<ticket-id> -Ethans Agent`. `<agent name>` is
+     this install's `AGENT_NAME` (`python3 scripts/agent_identity.py` prints
+     it; default `NOC Agent`). Contact-note follows
      the ticket facts (`contact TH in AM` past 9pm, `SMS sent` /
      `TH contacted` / `Left VM` otherwise).
    - **The leading date is TODAY in CT** (`TZ=America/Chicago date
@@ -53,7 +55,8 @@ so the map shows what is broken and which ticket owns it.
      device down since 11/17 was written `11/17/2026 recover, ticket #…` on
      11/22 and the operator had to correct it by hand.)
    - **Signature rule (operator, explicit):** EVERY MyMate device note
-     written by the agent ends with ` -NOC_Agent` (space, dash, `NOC_Agent`)
+     written by the agent ends with ` -<agent name>` (space, dash, then
+     `AGENT_NAME` — default `NOC Agent`, e.g. `-Ethans Agent`)
      — directly after the ticket reference on ticket rows, or after the
      final fact on alert-only notes. MyMate does store the creating user
      (`author_name`), but the signature in the note body makes attribution
@@ -130,7 +133,7 @@ ticket-note standard but with the ticket reference explicitly disclaimed
 {M/D/YYYY} grid outage, alert only — no ticket, ticket # —
 ```
 
-Every alert-only note still ends with the standard ` -NOC_Agent` suffix
+Every alert-only note still ends with the standard ` -<agent name>` suffix
 (signature rule §12.2). Live example: `MM/DD/YYYY grid
 outage, alert only — no ticket, ticket # —` on each of the 4 down devices at
 the site. Like §12.2, the leading date is TODAY in CT, not the grid
