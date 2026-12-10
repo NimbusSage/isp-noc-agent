@@ -83,6 +83,7 @@ NocAgent/
 │       ├── temp-site-connection/             # SKILL.md, references/ (4 files)
 │       ├── temp-site-connection-undo/        # SKILL.md
 │       ├── ticket-context/                   # SKILL.md
+│       ├── ticket-processing/                # SKILL.md
 │       ├── tracker-sheet/                    # SKILL.md, references/ (3 files)
 │       ├── wave-gui/                         # SKILL.md
 │       └── wireless-health/                  # SKILL.md
@@ -288,7 +289,7 @@ NocAgent/
 │   ├── temp_bgp_rollback.sh                  # Temp BGP Rollback — disable only TEMP peers created during outage
 │   ├── temp_ospf_sheet.mjs                   # Temp OSPF sheet: read-only inspector and gated row reservation for the temporary-site workflow
 │   ├── ticket_facts.py                       # Fetch each batch ticket's record, email replies and comments once, before the agent starts
-│   ├── ticket_rules.py                       # The literal keyword rules of the AGENTS.md ticket workflow, in one place
+│   ├── ticket_rules.py                       # The literal keyword rules of the ticket workflow, in one place
 │   ├── tracker_sheet.mjs                     # Tracker Sheet helper — NOC Ticket Tracker 2.1 append-only writer
 │   ├── tree_guard.py                         # Notice when the running checkout stops matching what was reviewed and committed (stdlib + git)
 │   ├── wave_gui.mjs                          # Wave radio web UI driver (puppeteer-core + system Chrome)
@@ -296,6 +297,22 @@ NocAgent/
 │   └── (55 test files)                       # matching *.test.mjs, test_*.py
 ├── server/                                   # Node.js/Express webhook server and its batch prompt template
 │   ├── ui/                                   # Browser dashboard shell (HTML, JS, CSS) the webhook serves at /ui/
+│   │   ├── art/                              # Generated arcade art: card faces, bot moods, arena, card back, hit burst and trophy
+│   │   │   ├── cards/
+│   │   │   │   ├── ack.webp
+│   │   │   │   ├── flood.webp
+│   │   │   │   ├── nak.webp
+│   │   │   │   ├── ping.webp
+│   │   │   │   ├── reroute.webp
+│   │   │   │   ├── throttle.webp
+│   │   │   │   └── trace.webp
+│   │   │   ├── arena.webp
+│   │   │   ├── bot-hurt.webp
+│   │   │   ├── bot-win.webp
+│   │   │   ├── bot.webp
+│   │   │   ├── burst.webp
+│   │   │   ├── cardback.webp
+│   │   │   └── trophy.webp
 │   │   ├── vendor/
 │   │   │   ├── addon-canvas.js
 │   │   │   ├── addon-fit.js
@@ -305,18 +322,22 @@ NocAgent/
 │   │   │   ├── xterm.css
 │   │   │   └── xterm.js
 │   │   ├── app.js
-│   │   ├── arcade.js                         # NOC Agent arcade: three full-size canvas games, no assets and no dependencies
+│   │   ├── arcade.js                         # NOC Agent arcade: three canvas games plus Packet Duel, with generated art and no external dependencies
+│   │   ├── board.js                          # The board canvas: an infinite, shared surface with lanes you can copy
+│   │   ├── duel.js                           # Packet Duel, in the browser: a table for a match the hub already owns
 │   │   ├── index.html
 │   │   └── style.css
 │   ├── arcade.js
 │   ├── batch_prompt_template.md
 │   ├── boards.js
+│   ├── duel.js
 │   ├── index.js
+│   ├── member_secrets.js
 │   ├── package-lock.json
 │   ├── package.json
 │   ├── pane.js
 │   ├── roster.js
-│   └── (5 test files)                        # matching *.test.mjs
+│   └── (7 test files)                        # matching *.test.mjs
 ├── site-pack/                                # Your organization's own data; only the README and examples are tracked
 │   ├── example/                              # Fictional example data files to copy and fill in
 │   │   ├── bgp-rr-map.example.json
@@ -339,7 +360,7 @@ NocAgent/
 ├── .gitignore                                # Excludes .env, logs, credentials and real site-pack data from git
 ├── .gitleaks.toml                            # Gitleaks CI scan config; test file fake credentials are allowed
 ├── .mcp.json                                 # Registers the MCP server for Claude Code
-├── AGENTS.md                                 # Agent instructions: ticket workflow gates, thresholds, exit codes and credential rules
+├── AGENTS.md                                 # Agent instructions: shared rules, skills index and device access; points to the ticket-processing skill
 ├── CLAUDE.md                                 # Imports AGENTS.md for Claude Code and states credential rules
 ├── CONTRIBUTING.md                           # Contribution guide: protected files, skill tiers, sign-off, hooks and secrets
 ├── LICENSE                                   # GPL-3.0

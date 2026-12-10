@@ -62,6 +62,8 @@ async function harness(opts = {}) {
       memberScope: opts.memberScope,
       credentialsFile: opts.credentialsFile,
       passphrase: opts.passphrase,
+      memberEnv: opts.memberEnv,
+      memberFiles: opts.memberFiles,
     },
     log: (message, meta) => logs.push({ message, meta }),
     repoRoot: opts.repoRoot || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),
@@ -350,28 +352,95 @@ test('the store filter keeps only the scope and never another person\'s credenti
   assert.equal(filterStore(data, 'admin', 'alice'), data, 'admin is the untouched store');
 });
 
-test('the shared tab stays read-only, with no store and no passphrase', async () => {
-  const store = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'pane-store-')), 'credentials.enc');
-  fs.writeFileSync(store, 'encrypted-blob');
+test('the shared tab carries the hub\'s read-only credentials, never a write', async () => {
+  const store = storeFixture();
   const sharedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pane-shared-'));
   const agents = [
     { id: 'freebuff', label: 'freebuff', command: 'fake-agent', args: [] },
     { id: 'shared', label: 'NOC agent (shared)', command: 'fake-agent', args: [], home: sharedHome, shared: true },
   ];
-  const h = await harness({ agents, orgContext: true, credentialsFile: store, passphrase: 'passphrase-value' });
+  // A lead with an admin scope still gets a read-only tab: the shared account is not that person.
+  const h = await harness({
+    roles: { alice: 'lead' }, agents, orgContext: true, credentialsFile: store.file, passphrase: PASSPHRASE,
+    memberScope: () => 'admin',
+  });
 
-  const shared = connect(h.port, { handle: 'bob', agent: 'shared' });
+  const shared = connect(h.port, { handle: 'alice', agent: 'shared' });
   const sharedReady = await frames(shared).until((f) => f.t === 'ready', 'shared ready');
   assert.equal(sharedReady.shared, true);
-  assert.equal(sharedReady.context, 'readonly');
+  assert.equal(sharedReady.context, 'org', 'the shared account works like a session on the box');
+  assert.equal(sharedReady.scope, 'read', 'the shared account never writes');
   const sharedEnv = h.ptys[0].options.env;
-  assert.equal(typeof sharedEnv.NOC_HUB_TOKEN, 'string', 'a read-only session asks the hub instead');
-  assert.equal(sharedEnv.NOC_MCP_PASSPHRASE, undefined);
-  assert.equal(sharedEnv.NOC_CREDENTIALS_ENC, undefined);
-  assert.equal(fs.existsSync(path.join(sharedHome, '.noc')), false, 'the shared account keeps no credential');
+  assert.equal(sharedEnv.NOC_PANE_CONTEXT, 'org');
+  assert.equal(sharedEnv.NOC_PANE_SCOPE, 'read');
+  assert.equal(sharedEnv.NOC_OPERATOR, 'alice', 'a post is still the person who opened the tab');
+  assert.equal(typeof sharedEnv.NOC_HUB_TOKEN, 'string');
+  assert.equal(sharedEnv.NOC_MCP_PASSPHRASE, PASSPHRASE);
+  assert.equal(sharedEnv.NOC_CREDENTIALS_ENC, path.join(sharedHome, '.noc', 'credentials.enc'));
+  for (const name of ['NOC_WRITE_POE', 'NOC_WRITE_ALLOWED_HOSTS']) {
+    assert.equal(sharedEnv[name], undefined, `${name} never reaches the shared account`);
+  }
+
+  const scoped = readStore(path.join(sharedHome, '.noc', 'credentials.enc'), PASSPHRASE).data;
+  assert.deepEqual(scoped.deviceTypes.map((g) => g.deviceType).sort(), ['mikrotik-ssh', 'ubnt-wave'],
+    'the shared account gets the infrastructure pools, not customer CPE');
+  assert.deepEqual(scoped.deviceTypes.find((g) => g.deviceType === 'mikrotik-ssh').credentials.map((c) => c.name), ['infra'],
+    'no personal pool travels into the shared account');
+  assert.equal(scoped.exactDeviceCredentials.length, 0, 'exact bindings are only for the gated writes');
   await h.close();
-  fs.rmSync(path.dirname(store), { recursive: true, force: true });
+  fs.rmSync(store.dir, { recursive: true, force: true });
   fs.rmSync(sharedHome, { recursive: true, force: true });
+});
+
+test('a personal pane carries its own Sonar token; the shared tab keeps the team token', async () => {
+  const store = storeFixture();
+  const sharedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pane-personal-'));
+  const agents = [
+    { id: 'freebuff', label: 'freebuff', command: 'fake-agent', args: [] },
+    { id: 'shared', label: 'NOC agent (shared)', command: 'fake-agent', args: [], home: sharedHome, shared: true },
+  ];
+  const previous = process.env.SONAR_TOKEN;
+  process.env.SONAR_TOKEN = 'team-sonar-token';
+  const h = await harness({
+    roles: { alice: 'tech' }, agents, orgContext: true, credentialsFile: store.file, passphrase: PASSPHRASE,
+    memberEnv: async (handle) => (handle === 'alice'
+      ? { SONAR_TOKEN: 'alice-personal-token', MYMATE_USER: 'alice@example.com', MYMATE_PASS: 'alice-mymate-pass' }
+      : {}),
+    memberFiles: async (handle, ctx) => {
+      if (handle !== 'alice') return {};
+      const file = path.join(ctx.dir, 'google-oauth.json');
+      fs.writeFileSync(file, JSON.stringify({ refresh_token: 'alice-google-refresh' }), { mode: 0o600 });
+      return {
+        CALENDAR_OAUTH_FILE: path.join(ctx.visibleDir, 'google-oauth.json'),
+        TRACKER_OAUTH_FILE: path.join(ctx.visibleDir, 'google-oauth.json'),
+      };
+    },
+  });
+  try {
+    await frames(connect(h.port)).until((f) => f.t === 'ready', 'personal ready');
+    const personalEnv = h.ptys[0].options.env;
+    assert.equal(personalEnv.SONAR_TOKEN, 'alice-personal-token',
+      'the person\'s own connection replaces the team token in their pane');
+    assert.equal(personalEnv.MYMATE_USER, 'alice@example.com');
+    assert.equal(personalEnv.MYMATE_PASS, 'alice-mymate-pass');
+    const googleFile = path.join(h.dir, 'pane', 'alice', 'home', '.noc', 'google-oauth.json');
+    assert.equal(personalEnv.CALENDAR_OAUTH_FILE, googleFile);
+    assert.equal(personalEnv.TRACKER_OAUTH_FILE, personalEnv.CALENDAR_OAUTH_FILE);
+    assert.equal(fs.existsSync(googleFile), true);
+
+    const shared = connect(h.port, { handle: 'alice', agent: 'shared' });
+    await frames(shared).until((f) => f.t === 'ready', 'shared ready');
+    assert.equal(h.ptys[1].options.env.SONAR_TOKEN, 'team-sonar-token',
+      'the shared account is not a person: it keeps the team token');
+    assert.equal(h.ptys[1].options.env.MYMATE_USER, undefined, 'and never a personal MyMate login');
+    assert.equal(h.ptys[1].options.env.CALENDAR_OAUTH_FILE, undefined, 'and never a personal Google file');
+  } finally {
+    await h.close();
+    if (previous === undefined) delete process.env.SONAR_TOKEN;
+    else process.env.SONAR_TOKEN = previous;
+    fs.rmSync(store.dir, { recursive: true, force: true });
+    fs.rmSync(sharedHome, { recursive: true, force: true });
+  }
 });
 
 test('the output ring keeps the newest screen and drops the oldest', () => {

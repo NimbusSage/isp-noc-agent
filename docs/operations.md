@@ -168,7 +168,7 @@ Set `WINDOW_DURATION_MS` in `.env` (default 60000ms) or edit `server/index.js`. 
 
 | Task | Edit this file |
 |------|----------------|
-| Change the ticket workflow | `AGENTS.md` |
+| Change the ticket workflow | `.opencode/skills/ticket-processing/SKILL.md` (AGENTS.md points to it) |
 | Add a new skill | `python3 scripts/new_skill.py` — creates `.opencode/skills/<name>/SKILL.md` and adds it to the Skills index in `AGENTS.md` |
 | Update an existing skill | `.opencode/skills/<name>/SKILL.md` |
 | Change webhook port | `.env` -> `WEBHOOK_PORT` |

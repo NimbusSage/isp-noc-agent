@@ -22,9 +22,11 @@ const os = require('os');
 const net = require('net');
 
 const { createPane, PANE_PATH, sandboxAgentCommand } = require('./pane');
-const { paneScopeFor } = require('./roster');
+const { paneScopeFor, memberEntry } = require('./roster');
+const { createMemberSecrets } = require('./member_secrets');
 const { createArcade } = require('./arcade');
 const { createBoards, writePlanFile } = require('./boards');
+const { createDuelRooms, CARDS: DUEL_CARDS } = require('./duel');
 
 const REPO_ROOT = path.join(__dirname, '..');
 const UI_DIR = path.join(__dirname, 'ui');
@@ -565,15 +567,17 @@ function collectChecks(env, opts = {}) {
     : path.join(cfg.stateDir, 'pane');
   // The shared account pane: the team's own agent CLI is signed in once in this directory, and a tech
   // who does not want to spend their own quota opens a session against it. Opt-in, and it runs in the
-  // same sandbox as every other pane (read-only checkout, masked secrets, unprivileged user), so it can
-  // read the organization's work but cannot change the hub, reach a credential or write a device.
+  // same sandbox as every other pane (read-only checkout, masked hub secrets, unprivileged user). It gets
+  // the same read-scope organization context as a personal pane -- service credentials and a filtered
+  // copy of the store -- but never the device-write flags or exact-device bindings.
   cfg.paneSharedHome = envStr(env, 'PANE_SHARED_HOME')
     ? path.resolve(REPO_ROOT, envStr(env, 'PANE_SHARED_HOME'))
     : '';
-  // A personal pane is a working NOC agent, not a viewer: the tech already signed in to the hub, so the
-  // pane gets the organization's own context the hub holds -- the site pack in the checkout it reads, a copy
-  // of the encrypted credential store (refreshed at every session), its own state and log directories, and
-  // the handle the team roster knows. A viewer's pane and the shared tab stay read-only and secret-free.
+  // A tech's or lead's pane is a working NOC agent, not a viewer: the tech already signed in to the hub, so
+  // the pane gets the organization's own context the hub holds -- the site pack in the checkout it reads, a
+  // copy of the encrypted credential store (refreshed at every session), its own state and log directories,
+  // and the handle the team roster knows. The shared account tab gets the same context in read scope; a
+  // viewer's pane stays secret-free.
   cfg.paneOrgContext = !['0', 'false', 'no', 'off'].includes(String(envStr(env, 'PANE_ORG_CONTEXT') || '').toLowerCase());
   // PANE_ORG_WRITE is a three-way switch now that the roster carries a per-member pane scope: unset
   // means the roster (or the role default) decides, 1 means every personal pane gets write, and 0 turns
@@ -583,6 +587,10 @@ function collectChecks(env, opts = {}) {
     : ['0', 'false', 'no', 'off'].includes(paneWriteRaw) ? 'off' : 'auto';
   cfg.paneCredentialsFile = path.resolve(REPO_ROOT, envStr(env, 'NOC_CREDENTIALS_ENC') || path.join('mcp-server', 'config', 'credentials.enc'));
   cfg.panePassphrase = envStr(env, 'NOC_MCP_PASSPHRASE') || '';
+  // The per-member connections (Sonar token, MyMate login, Google refresh token) sit beside the device
+  // store but are a different file: one person's connections follow that person into their own pane,
+  // never the shared account tab or the batch. Same NOCENC2 format and passphrase.
+  cfg.memberSecretsFile = path.resolve(REPO_ROOT, envStr(env, 'NOC_MEMBER_SECRETS_ENC') || path.join('mcp-server', 'config', 'member-secrets.enc'));
   cfg.paneAuditFile = path.join(cfg.logDir, 'pane_audit.jsonl');
   // The arcade's scoreboard: one best score per person per game, nothing operational in it.
   cfg.arcadeFile = envStr(env, 'ARCADE_FILE')
@@ -689,7 +697,7 @@ function collectChecks(env, opts = {}) {
           args: [...base.args], home: cfg.paneSharedHome, shared: true,
         });
         if (!cfg.paneSandbox) {
-          add('WARN', 'PANE_SHARED_HOME', 'set without PANE_SANDBOX: the shared account would run outside the read-only sandbox');
+          add('WARN', 'PANE_SHARED_HOME', 'set without PANE_SANDBOX: the shared account would run outside the read-only sandbox, with the credential passphrase in its environment');
         } else {
           const inside = path.relative(cfg.paneSandboxRoot, cfg.paneSharedHome);
           if (!inside || inside.startsWith('..') || path.isAbsolute(inside)) {
@@ -697,7 +705,7 @@ function collectChecks(env, opts = {}) {
           } else {
             try {
               fs.mkdirSync(cfg.paneSharedHome, { recursive: true, mode: 0o700 });
-              add('PASS', 'PANE_SHARED_HOME', `shared ${base.id} account in ${path.basename(cfg.paneSharedHome)}: read-only checkout, no secrets`);
+              add('PASS', 'PANE_SHARED_HOME', `shared ${base.id} account in ${path.basename(cfg.paneSharedHome)}: read-only checkout, read-scope credentials`);
             } catch (err) {
               add('FAIL', 'PANE_SHARED_HOME', `cannot create it (${err.code || 'error'})`);
             }
@@ -716,7 +724,7 @@ function collectChecks(env, opts = {}) {
         const writePolicy = cfg.paneOrgWriteMode === 'off' ? 'device writes are off for every pane (PANE_ORG_WRITE=0)'
           : cfg.paneOrgWriteMode === 'on' ? 'every personal pane gets the device-write flags (PANE_ORG_WRITE=1)'
             : 'the roster pane scope decides: read, write, or admin';
-        add('PASS', 'PANE_ORG_CONTEXT', `a personal pane gets a private copy of the credential store, filed to its scope, and its own state; ${writePolicy}`);
+        add('PASS', 'PANE_ORG_CONTEXT', `a tech or lead pane (including the shared account, always read) gets a private copy of the credential store, filed to its scope, and its own state; ${writePolicy}`);
       }
     } else {
       add('PASS', 'PANE_ORG_CONTEXT', 'off: every pane is read-only and holds no secret');
@@ -927,8 +935,10 @@ let shuttingDown = false;
 // an SSE response is never an idle connection for httpServer.closeIdleConnections().
 const eventStreams = new Set();
 let pane = null; // the agent pane (server/pane.js), created in startServer() and never before
+let memberSecrets = null; // per-member connected credentials (server/member_secrets.js), same
 let arcade = null; // the arcade scoreboard (server/arcade.js), same
 let boards = null; // collaboration boards (server/boards.js), same
+let duel = null; // Packet Duel rooms (server/duel.js), in memory only
 const boardStreams = new Map(); // board id -> Set of SSE responses watching it
 let startedAt = Date.now();
 let lastBatchAt = null;
@@ -1102,6 +1112,234 @@ function safeFetch(url, opts = {}) {
     return Promise.reject(new Error(`blocked by NOC_FETCH_LOOPBACK_ONLY: non-loopback host "${host}"`));
   }
   return fetch(url, { ...opts, signal: AbortSignal.timeout(CFG ? CFG.fetchTimeoutMs : 10000) });
+}
+
+// ---------------------------------------------------------------------------
+// Member connections: the per-person services a tech connects once
+// ---------------------------------------------------------------------------
+
+const SONAR_ME_QUERY = 'query NocHubMe { me { id name username email_address } }';
+
+/** The site pack's profile (non-secret org identity), or null when it is not localised. */
+function siteProfile() {
+  const file = envStr(process.env, 'NOC_PROFILE_FILE')
+    || path.join(envStr(process.env, 'NOC_SITE_PACK_DIR') || path.join(REPO_ROOT, 'site-pack'), 'profile.json');
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { return null; }
+}
+
+/** A base URL the hub may send a credential to: https, or http only on loopback, never with userinfo. */
+function usableBaseUrl(value, opts = {}) {
+  const text = String(value || '').trim();
+  if (!text) return '';
+  let url;
+  try { url = new URL(text); } catch (_) { return ''; }
+  if (url.username || url.password || url.search || url.hash) return '';
+  const httpOk = url.protocol === 'http:' && (opts.allowHttp === true || isLoopbackAddress(url.hostname));
+  if (url.protocol !== 'https:' && !httpOk) return '';
+  return text.replace(/\/+$/, '');
+}
+
+/** Sonar's address, in the order the scripts use: env, then the org profile, then its resource entry. */
+function sonarBaseUrl() {
+  const profile = siteProfile();
+  const resource = profile && profile.resources && profile.resources.sonar;
+  const candidates = [
+    process.env.SONAR_BASE_URL,
+    process.env.ORG_SONAR_BASE_URL,
+    profile && profile.org && profile.org.sonar_base_url,
+    typeof resource === 'string' ? resource : (resource && (resource.url || resource.value)),
+  ];
+  for (const candidate of candidates) {
+    const base = usableBaseUrl(candidate);
+    if (base) return base;
+  }
+  return '';
+}
+
+/**
+ * Verify a pasted Sonar token and read the identity behind it. The hub never stores a token it could
+ * not verify, and the address Sonar reports is what the roster binding is checked against.
+ */
+async function sonarMe(token) {
+  const base = sonarBaseUrl();
+  if (!base) return { ok: false, status: 503, error: 'sonar_not_configured', detail: 'The hub has no Sonar URL configured; ask a lead to register it.' };
+  let res;
+  try {
+    res = await safeFetch(base + '/api/graphql', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ query: SONAR_ME_QUERY }),
+    });
+  } catch (_) {
+    return { ok: false, status: 502, error: 'sonar_unreachable', detail: 'The hub could not reach Sonar; try again shortly.' };
+  }
+  if (res.status === 401 || res.status === 403) {
+    return { ok: false, status: 400, error: 'token_refused', detail: 'Sonar refused that token. Create a personal access token and paste it again.' };
+  }
+  if (!res.ok) {
+    return { ok: false, status: 502, error: 'sonar_error', detail: 'Sonar answered ' + res.status + '.' };
+  }
+  let payload = null;
+  try { payload = await res.json(); } catch (_) { payload = null; }
+  const me = payload && payload.data && payload.data.me;
+  const email = me && me.email_address ? String(me.email_address).trim().toLowerCase() : '';
+  if (!me || !email) {
+    return { ok: false, status: 400, error: 'token_refused', detail: 'Sonar did not accept that token as a personal token for a user with an email address.' };
+  }
+  return {
+    ok: true,
+    me: { id: me.id, name: String(me.name || me.public_name || me.username || ''), email },
+  };
+}
+
+/** MyMate's address: MYMATE_URL, then the profile's resource entry. MyMate is often plain http on the LAN. */
+function mymateBaseUrl() {
+  const profile = siteProfile();
+  const resource = profile && profile.resources && profile.resources.mymate;
+  const candidates = [
+    process.env.MYMATE_URL,
+    typeof resource === 'string' ? resource : (resource && (resource.url || resource.value)),
+  ];
+  for (const candidate of candidates) {
+    const base = usableBaseUrl(candidate, { allowHttp: true });
+    if (base) return base;
+  }
+  return '';
+}
+
+/**
+ * Log in to MyMate with the credentials the person pasted. The low-level request helper skips the
+ * self-signed certificate for that one request only (it is the org's own monitor), and the password
+ * goes in the body, never a command line. A 2xx login plus an authenticated read proves the account.
+ */
+async function mymateLogin(user, password) {
+  const base = mymateBaseUrl();
+  if (!base) return { ok: false, status: 503, error: 'mymate_not_configured', detail: 'The hub has no MyMate URL configured; ask a lead to register it.' };
+  try {
+    const { mymateRequest, mergeCookies } = await import('../scripts/mymate_session.mjs');
+    let jar = [];
+    const csrf = await mymateRequest(base + '/sanctum/csrf-cookie', { headers: { Accept: 'application/json' } });
+    jar = mergeCookies(jar, csrf.setCookies);
+    const xsrf = decodeURIComponent((jar.find((cookie) => cookie.startsWith('XSRF-TOKEN=')) || '=').split('=').slice(1).join('=') || '');
+    const login = await mymateRequest(base + '/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json', Accept: 'application/json', 'X-XSRF-TOKEN': xsrf,
+        Cookie: jar.join('; '), Origin: base, Referer: base + '/',
+      },
+      body: JSON.stringify({ email: user, password }),
+    });
+    if (login.status === 401 || login.status === 403 || login.status === 422) {
+      return { ok: false, status: 400, error: 'login_refused', detail: 'MyMate refused that email and password.' };
+    }
+    if (login.status < 200 || login.status >= 300) {
+      return { ok: false, status: 502, error: 'mymate_error', detail: 'MyMate answered ' + login.status + ' during login.' };
+    }
+    jar = mergeCookies(jar, login.setCookies);
+    const check = await mymateRequest(base + '/api/system-status', {
+      headers: { Accept: 'application/json', Origin: base, Referer: base + '/', Cookie: jar.join('; ') },
+    });
+    if (check.status === 401 || check.status === 403) {
+      return { ok: false, status: 400, error: 'login_refused', detail: 'MyMate accepted the login but the session could not read the monitor.' };
+    }
+    return { ok: true, me: { user } };
+  } catch (_) {
+    return { ok: false, status: 502, error: 'mymate_unreachable', detail: 'The hub could not log in to MyMate; try again shortly.' };
+  }
+}
+
+/**
+ * Write one person's Google OAuth file for a pane. Pure enough to test: the caller passes the paths,
+ * the decrypted record and the client credentials. The file is owner-only and must live outside the
+ * checkout, because scripts/google_user_auth.mjs refuses a secret file inside the repository.
+ */
+function writeMemberGoogleFile(opts) {
+  const { dir, visibleDir, google, clientId, clientSecret } = opts;
+  const log = typeof opts.log === 'function' ? opts.log : () => {};
+  const repoRoot = opts.repoRoot || REPO_ROOT;
+  const file = path.join(dir, 'google-oauth.json');
+  try {
+    if (!google || !clientId || !clientSecret) {
+      fs.rmSync(file, { force: true });
+      return {};
+    }
+    const repo = fs.realpathSync(repoRoot);
+    const realDir = fs.realpathSync(dir);
+    if (realDir === repo || realDir.startsWith(repo + path.sep)) {
+      log('Pane Google OAuth file would sit inside the checkout; set PANE_DIR outside the repo');
+      return {};
+    }
+    fs.writeFileSync(file, JSON.stringify({
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: google.refresh_token,
+    }, null, 2) + '\n', { mode: 0o600 });
+    fs.chmodSync(file, 0o600);
+    if (opts.sandboxUid != null) {
+      try { fs.chownSync(file, opts.sandboxUid, opts.sandboxGid); } catch (_) { /* the scripts report access */ }
+    }
+    const visible = path.join(visibleDir, 'google-oauth.json');
+    return { CALENDAR_OAUTH_FILE: visible, TRACKER_OAUTH_FILE: visible };
+  } catch (err) {
+    log('Pane Google OAuth file unavailable', { error: err && err.message });
+    return {};
+  }
+}
+
+/** Presence of the hub-provided services a pane uses. Never a value, only ready or missing. */
+function sharedConnections() {
+  const profile = siteProfile();
+  const resource = (name) => {
+    const value = profile && profile.resources && profile.resources[name];
+    if (typeof value === 'string') return value;
+    return (value && (value.url || value.value)) || '';
+  };
+  const envOn = (name) => Boolean(envStr(process.env, name));
+  const fileOn = (name) => {
+    const value = envStr(process.env, name);
+    if (!value) return false;
+    try { return fs.statSync(path.resolve(REPO_ROOT, value)).isFile(); } catch (_) { return false; }
+  };
+  // Either the encrypted store, or the plain-env device credentials an install may use instead.
+  const storeReady = Boolean(CFG && CFG.paneCredentialsFile && CFG.panePassphrase && fs.existsSync(CFG.paneCredentialsFile))
+    || envOn('NOC_MIKROTIK_SSH_PASSWORD') || envOn('NOC_UBNT_WAVE_PASSWORD') || envOn('NOC_UBNT_UISP_API_TOKEN');
+  return [
+    {
+      key: 'devices', label: 'Network devices', used_for: 'Device reads, gated writes and the troubleshooting tools',
+      status: storeReady ? 'ready' : 'missing',
+      note: storeReady ? 'The hub holds the encrypted device credential store.' : 'A lead still needs to load the device credential store or its passphrase.',
+    },
+    {
+      key: 'sonar-team', label: 'Team Sonar token', used_for: 'Batch runs and the shared account tab',
+      status: envOn('SONAR_TOKEN') ? 'ready' : 'missing',
+      note: envOn('SONAR_TOKEN') ? 'Your personal token replaces it only in your own panes.' : 'A lead needs to set SONAR_TOKEN in the hub environment.',
+    },
+    {
+      key: 'mymate', label: 'MyMate', used_for: 'Live device status, outages and link topology',
+      status: envOn('MYMATE_USER') && envOn('MYMATE_PASS') ? 'ready' : 'missing',
+      note: envOn('MYMATE_USER') && envOn('MYMATE_PASS') ? 'One read-only account shared by the team.' : 'Ask a lead to add the read-only MyMate account.',
+    },
+    {
+      key: 'librenms', label: 'LibreNMS', used_for: 'Corroborating a device or interface',
+      status: envOn('LIBRENMS_URL') && envOn('LIBRENMS_TOKEN') ? 'ready' : 'missing',
+      note: envOn('LIBRENMS_TOKEN') ? 'Shared read-only API token.' : 'Not configured on this hub.',
+    },
+    {
+      key: 'uisp', label: 'UISP', used_for: 'Radio and CPE inventory lookups',
+      status: envOn('NOC_UBNT_UISP_API_TOKEN') || resource('uisp') ? 'ready' : 'missing',
+      note: envOn('NOC_UBNT_UISP_API_TOKEN') ? 'Shared controller token.' : (resource('uisp') ? 'Registered; credentials come from the device store.' : 'Not registered on this hub.'),
+    },
+    {
+      key: 'calendar', label: 'Google Calendar', used_for: 'Dispatching a field tech',
+      status: fileOn('CALENDAR_OAUTH_FILE') ? 'ready' : 'missing',
+      note: fileOn('CALENDAR_OAUTH_FILE') ? 'The hub holds the OAuth file.' : 'Not set up on this hub.',
+    },
+    {
+      key: 'tracker', label: 'Ticket tracker sheet', used_for: 'Creating a tracker row',
+      status: fileOn('TRACKER_OAUTH_FILE') && envOn('TRACKER_SPREADSHEET_ID') ? 'ready' : 'missing',
+      note: fileOn('TRACKER_OAUTH_FILE') && envOn('TRACKER_SPREADSHEET_ID') ? 'The hub holds the OAuth file and sheet id.' : 'Not set up on this hub.',
+    },
+  ];
 }
 
 // ---------------------------------------------------------------------------
@@ -3016,6 +3254,52 @@ function createApp() {
   // verifier travel in a short-lived HttpOnly cookie, never in the URL, so the request that
   // finishes the flow is provably the browser that started it.
   const authLimiter = makeRateLimiter({ name: 'auth', getLimit: () => 60, getWindowMs: () => 60000 });
+  // One consent covers the Calendar and Sheets work a NOC agent does on the person's own behalf. The
+  // refresh token is stored per member; the pane gets a private OAuth file written from it.
+  const GOOGLE_CONNECT_SCOPES = [
+    'openid', 'email',
+    'https://www.googleapis.com/auth/calendar.events',
+    'https://www.googleapis.com/auth/calendar.readonly',
+    'https://www.googleapis.com/auth/spreadsheets',
+    'https://www.googleapis.com/auth/drive.readonly',
+  ].join(' ');
+
+  // A second, incremental consent for an already signed-in person. Same OAuth client and redirect URI
+  // as sign-in, with offline access and the integration scopes; the callback stores only their refresh
+  // token, never a session replacement.
+  app.get('/auth/google/connect', authLimiter, (req, res) => {
+    if (!oauthReady()) return res.redirect(302, '/ui/#settings');
+    if (!memberSecrets || !memberSecrets.ready()) return res.redirect(302, '/ui/#settings');
+    const session = verifyValue(parseCookies(req.headers.cookie)[SESSION_COOKIE]);
+    if (!session || typeof session.e !== 'string' || !session.e) {
+      return res.redirect(302, '/auth/login?next=' + encodeURIComponent('/ui/#settings'));
+    }
+    const oauth = CFG.oauth;
+    try {
+      const state = b64u(crypto.randomBytes(24));
+      const verifier = b64u(crypto.randomBytes(32));
+      const challenge = b64u(crypto.createHash('sha256').update(verifier).digest());
+      res.setHeader('Set-Cookie', setCookieHeader(OAUTH_COOKIE,
+        signValue({ s: state, v: verifier, g: 'google', e: session.e, exp: Date.now() + SESSION_STATE_MS }), 600));
+      const url = new URL(oauth.authorizeUrl);
+      url.searchParams.set('client_id', oauth.clientId);
+      url.searchParams.set('redirect_uri', oauth.publicUrl + '/auth/callback');
+      url.searchParams.set('response_type', 'code');
+      url.searchParams.set('scope', GOOGLE_CONNECT_SCOPES);
+      url.searchParams.set('state', state);
+      url.searchParams.set('code_challenge', challenge);
+      url.searchParams.set('code_challenge_method', 'S256');
+      url.searchParams.set('access_type', 'offline');
+      url.searchParams.set('include_granted_scopes', 'true');
+      url.searchParams.set('prompt', 'consent');
+      url.searchParams.set('login_hint', session.e);
+      url.searchParams.set('hd', oauth.domain);
+      return res.redirect(302, url.toString());
+    } catch (err) {
+      log('Google connect start failed', { error: errSummary(err) });
+      return res.redirect(302, '/ui/#settings');
+    }
+  });
 
   app.get('/auth/login', authLimiter, (req, res) => {
     if (!oauthReady()) return res.redirect(302, '/ui/');
@@ -3075,6 +3359,29 @@ function createApp() {
       const data = await exchange.json();
       const claims = claimsFromIdToken(data && data.id_token, oauth);
       if (!claims.email) return fail(claims.error || 'claims');
+      // The incremental Google connection: the consent must come from the same person who is signed
+      // in, the account must still be on the roster, and only the refresh token is kept.
+      if (pending.g === 'google') {
+        if (pending.e !== claims.email) return fail('connect_email');
+        const who = await resolveEmail(claims.email);
+        if (!who || !['tech', 'lead'].includes(String(who.role))) return fail('connect_role');
+        if (!data.refresh_token) return fail('connect_no_token');
+        const granted = String(data.scope || '').split(/\s+/).filter(Boolean);
+        const needed = ['https://www.googleapis.com/auth/calendar.events', 'https://www.googleapis.com/auth/spreadsheets'];
+        if (!needed.every((scope) => granted.includes(scope))) return fail('connect_scope');
+        if (!memberSecrets || !memberSecrets.ready()) return fail('connect_store');
+        try {
+          await memberSecrets.setGoogle(String(who.handle), {
+            refresh_token: data.refresh_token, email: claims.email, scopes: granted.join(' '),
+          });
+        } catch (err) {
+          log('Google connection could not be saved', { error: errSummary(err) });
+          return fail('connect_store');
+        }
+        log('Google connection stored', { handle: String(who.handle), email: claims.email });
+        res.setHeader('Set-Cookie', clearCookieHeader(OAUTH_COOKIE));
+        return res.redirect(302, '/ui/#settings');
+      }
       const ttlSec = Math.round(oauth.ttlMs / 1000);
       res.setHeader('Set-Cookie', [
         setCookieHeader(SESSION_COOKIE, signValue({ e: claims.email, exp: Date.now() + oauth.ttlMs }), ttlSec),
@@ -3108,7 +3415,8 @@ function createApp() {
     + "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
   const uiGate = (req, res, next) => {
     if (!oauthReady()) return next();
-    if (req.path === '/app.js' || req.path === '/style.css' || req.path === '/favicon.ico') return next();
+    if (req.path.startsWith('/art/')) return next();
+    if (['/app.js', '/arcade.js', '/duel.js', '/board.js', '/style.css', '/favicon.ico'].includes(req.path)) return next();
     if (verifyValue(parseCookies(req.headers.cookie)[SESSION_COOKIE])) return next();
     return res.redirect(302, '/auth/login?next=' + encodeURIComponent('/ui/'));
   };
@@ -3188,6 +3496,8 @@ function createApp() {
     name: req.broker.name || '',
     service: SERVICE_NAME,
     service_ok: !shuttingDown,
+    // The page needs this to link a ticket id to the real ticket; it is an address, never a credential.
+    sonar_base_url: sonarBaseUrl(),
   }));
   app.use('/api/v1', requireRegistered);
 
@@ -3237,7 +3547,7 @@ function createApp() {
         : path.join(CFG.paneDir, req.broker.handle),
     });
   });
-  // The arcade: three small games in the page, one leaderboard per game here. Every signed-in role may
+  // The arcade: four small games in the page, one ladder per game here. Every signed-in role may
   // play; nothing it stores is operational, and a score never leaves this file.
   app.get('/api/v1/arcade', (req, res) => {
     if (!arcade) return res.status(503).json({ error: 'unavailable' });
@@ -3254,14 +3564,98 @@ function createApp() {
     return res.status(result.status).json({ error: result.error, detail: result.detail });
   });
 
-  // Collaboration boards: shared cards for one incident, and a plan handed to a tech's own agent.
-  const boardError = (res, out) => res.status(out.status).json({ error: out.error, detail: out.detail, card: out.card });
+  // Packet Duel: rooms live in memory only, and every move is decided here. The browser sends a card
+  // index, never a hand, a link total or an opponent's state. Only seated players receive a hand.
+  const duelError = (res, out) => res.status(out.status || 400).json({ error: out.error, detail: out.detail });
+  const duelCode = (req) => String(req.params.code || '').trim().toUpperCase();
+  app.get('/api/v1/duel', (req, res) => {
+    const cards = Object.values(DUEL_CARDS).map((card) => ({
+      id: card.id, name: card.name, cost: card.cost, text: card.text, flavor: card.flavor,
+    }));
+    return res.json({ ok: true, cards, rooms: duel ? duel.summary() : { rooms: 0, live: 0, waiting: 0 } });
+  });
+  app.post('/api/v1/duel/rooms', jsonParser, (req, res) => {
+    if (!duel) return res.status(503).json({ error: 'unavailable' });
+    if (!requireBrokerRole(req, res, 'viewer')) return;
+    const out = duel.create(req.broker.handle);
+    if (!out.ok) return duelError(res, out);
+    return res.status(out.reused ? 200 : 201).json(out);
+  });
+  app.post('/api/v1/duel/rooms/:code/join', jsonParser, (req, res) => {
+    if (!duel) return res.status(503).json({ error: 'unavailable' });
+    if (!requireBrokerRole(req, res, 'viewer')) return;
+    const out = duel.join(duelCode(req), req.broker.handle);
+    if (!out.ok) return duelError(res, out);
+    return res.json(out);
+  });
+  app.post('/api/v1/duel/rooms/:code/bot', jsonParser, (req, res) => {
+    if (!duel) return res.status(503).json({ error: 'unavailable' });
+    if (!requireBrokerRole(req, res, 'viewer')) return;
+    const out = duel.bot(duelCode(req), req.broker.handle);
+    if (!out.ok) return duelError(res, out);
+    return res.json(out);
+  });
+  app.post('/api/v1/duel/rooms/:code/play', jsonParser, (req, res) => {
+    if (!duel) return res.status(503).json({ error: 'unavailable' });
+    if (!requireBrokerRole(req, res, 'viewer')) return;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const out = duel.play(duelCode(req), req.broker.handle, body.card);
+    if (!out.ok) return duelError(res, out);
+    return res.json(out);
+  });
+  app.post('/api/v1/duel/rooms/:code/pass', jsonParser, (req, res) => {
+    if (!duel) return res.status(503).json({ error: 'unavailable' });
+    if (!requireBrokerRole(req, res, 'viewer')) return;
+    const out = duel.pass(duelCode(req), req.broker.handle);
+    if (!out.ok) return duelError(res, out);
+    return res.json(out);
+  });
+  app.post('/api/v1/duel/rooms/:code/leave', jsonParser, (req, res) => {
+    if (!duel) return res.status(503).json({ error: 'unavailable' });
+    if (!requireBrokerRole(req, res, 'viewer')) return;
+    return res.json(duel.leave(duelCode(req), req.broker.handle));
+  });
+  // Reattaching after a refresh: the caller only ever gets the view for their own seat.
+  app.get('/api/v1/duel/rooms/:code', (req, res) => {
+    const view = duel && duel.view(duelCode(req), req.broker.handle);
+    // A code is not a seat: only the two players get the table, never someone who guessed the room.
+    if (!view || !view.you) return res.status(404).json({ error: 'unknown_room' });
+    return res.json({ ok: true, room: view });
+  });
+  // One stream per room; every viewer is sent their own view, so a hand never crosses seats.
+  app.get('/api/v1/duel/rooms/:code/stream', (req, res) => {
+    if (!duel) return res.status(503).json({ error: 'unavailable' });
+    const code = duelCode(req);
+    const first = duel.view(code, req.broker.handle);
+    if (!first || !first.you) return res.status(404).json({ error: 'unknown_room' });
+    res.status(200).set({
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    if (res.flushHeaders) res.flushHeaders();
+    const send = (event, data) => { try { res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n'); } catch (_) { /* client gone */ } };
+    send('ready', { code, at: new Date().toISOString() });
+    send('room', first);
+    const unsubscribe = duel.subscribe(code, req.broker.handle, send);
+    const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch (_) { /* gone */ } }, 25000);
+    req.on('close', () => {
+      clearInterval(ping);
+      if (unsubscribe) unsubscribe();
+    });
+  });
+
+  // Collaboration boards: a shared canvas for one incident, and a plan handed to a tech's own agent.
+  const boardError = (res, out) => res.status(out.status).json({ error: out.error, detail: out.detail, card: out.card, node: out.node, edge: out.edge });
   app.get('/api/v1/boards', (req, res) => {
     if (!boards) return res.status(503).json({ error: 'unavailable' });
     return res.json({
       ok: true,
       columns: boards.columns,
       roles: boards.roles,
+      actions: boards.actions,
+      templates: boards.templates,
       me: { handle: req.broker.handle, role: req.broker.role },
       boards: boards.list(req.broker.role),
     });
@@ -3297,6 +3691,172 @@ function createApp() {
     if (!out.ok) return boardError(res, out);
     return res.json(out);
   });
+
+  // Canvas nodes: free notes, a ticket, a site, an action, and the lane groups that hold notes.
+  app.post('/api/v1/boards/:id/nodes', jsonParser, (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const out = boards.addNode(req.broker.handle, req.broker.role, String(req.params.id), req.body || {});
+    if (!out.ok) return boardError(res, out);
+    return res.status(201).json(out);
+  });
+  app.patch('/api/v1/boards/:id/nodes/:node', jsonParser, (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const out = boards.putNode(req.broker.handle, req.broker.role, String(req.params.id), String(req.params.node), req.body || {});
+    if (!out.ok) return boardError(res, out);
+    return res.json(out);
+  });
+  app.delete('/api/v1/boards/:id/nodes/:node', (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const out = boards.removeNode(req.broker.handle, req.broker.role, String(req.params.id), String(req.params.node), req.query && req.query.rev);
+    if (!out.ok) return boardError(res, out);
+    return res.json(out);
+  });
+  // Reproduce a lane (or any node) under a new name: the three starting lanes are a pattern, not a fixture.
+  app.post('/api/v1/boards/:id/nodes/:node/duplicate', jsonParser, (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const out = boards.duplicateNode(req.broker.handle, req.broker.role, String(req.params.id), String(req.params.node), req.body || {});
+    if (!out.ok) return boardError(res, out);
+    return res.status(201).json(out);
+  });
+  app.post('/api/v1/boards/:id/edges', jsonParser, (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const out = boards.addEdge(req.broker.handle, req.broker.role, String(req.params.id), req.body || {});
+    if (!out.ok) return boardError(res, out);
+    return res.status(201).json(out);
+  });
+  app.delete('/api/v1/boards/:id/edges/:edge', (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const out = boards.removeEdge(req.broker.handle, req.broker.role, String(req.params.id), String(req.params.edge));
+    if (!out.ok) return boardError(res, out);
+    return res.json(out);
+  });
+  // The shared camera: the last person to pan leaves it where they were looking.
+  app.patch('/api/v1/boards/:id/view', jsonParser, (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const out = boards.setView(req.broker.handle, req.broker.role, String(req.params.id), req.body || {});
+    if (!out.ok) return boardError(res, out);
+    return res.json(out);
+  });
+
+  // Who is working where: a cursor and the node being edited, for a name tag on the canvas.
+  app.post('/api/v1/boards/:id/presence', jsonParser, (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const out = boards.touchPresence(req.broker.handle, req.broker.role, String(req.params.id), req.body || {});
+    if (!out.ok) return boardError(res, out);
+    return res.json(out);
+  });
+  app.get('/api/v1/boards/:id/presence', (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    const people = boards.presence(String(req.params.id), req.broker.role, req.broker.handle);
+    if (people === null) return res.status(404).json({ error: 'unknown_board' });
+    return res.json({ ok: true, people });
+  });
+
+  // Board actions: a closed catalog of things the hub already knows how to read or say. Never an
+  // arbitrary fetch, never a device or Sonar write, and every run is a person pressing Run.
+  const BOARD_RUN_LIMIT = 8;
+  const boardRuns = new Map();
+  function boardRunAllowed(handle) {
+    const at = Date.now();
+    const stamps = (boardRuns.get(handle) || []).filter((t) => at - t < 60000);
+    if (stamps.length >= BOARD_RUN_LIMIT) { boardRuns.set(handle, stamps); return false; }
+    stamps.push(at);
+    boardRuns.set(handle, stamps);
+    return true;
+  }
+
+  async function sendBoardChatAlert(boardTitle, message, handle) {
+    const title = 'NOC board · ' + String(boardTitle || 'untitled').slice(0, 80);
+    const body = String(message || '').slice(0, 400) + ' — ' + handle;
+    if (await notifyViaProvider(title, body, 'warn')) return true;
+    const webhookUrl = process.env.NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL;
+    if (!webhookUrl) return false;
+    try {
+      await safeFetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '<b>' + escapeHtml(title) + '</b><br>' + escapeHtml(body) }),
+      });
+      log('Board alert sent', { handle });
+      return true;
+    } catch (err) {
+      log('Board alert failed', { error: errSummary(err) });
+      return false;
+    }
+  }
+
+  async function runBoardAction(handle, role, boardId, nodeId) {
+    const board = boards && boards.get(boardId, role, handle);
+    if (!board) return { ok: false, status: 404, error: 'unknown_board' };
+    const node = (board.nodes || []).find((entry) => entry.id === nodeId && entry.type === 'action');
+    if (!node) return { ok: false, status: 404, error: 'unknown_node' };
+    const actionId = node.data && node.data.action ? String(node.data.action) : '';
+    const meta = (boards.actions || []).find((entry) => entry.id === actionId);
+    if (!meta) return { ok: false, status: 400, error: 'unknown_action' };
+    if ((ROLE_RANK[role] || 0) < (ROLE_RANK[meta.role] || 99)) {
+      return { ok: false, status: 403, error: 'forbidden', detail: 'that action needs the ' + meta.role + ' role' };
+    }
+    const params = (node.data && node.data.params) || {};
+
+    if (actionId === 'site.summary') {
+      const name = String(params.site || '').trim();
+      if (!SITE_ARG_RE.test(name)) return { ok: false, status: 400, error: 'invalid_site' };
+      const wanted = name.toLowerCase();
+      const rows = readDecisionRows()
+        .filter((row) => String(row.tower_site || '').trim().toLowerCase() === wanted)
+        .sort((a, b) => epochOf(b) - epochOf(a));
+      const tickets = new Set();
+      let needing = 0;
+      for (const row of rows) {
+        if (row.ticket_id) tickets.add(String(row.ticket_id));
+        if (row.requires_human_review === true || String(row.status || '') === 'needs_human') needing += 1;
+      }
+      const peak = readPeakQueue().filter((item) => String(item.tower_site || item.site || '').trim().toLowerCase() === wanted).length;
+      const last = rows[0];
+      const summary = rows.length
+        ? rows.length + ' records · ' + tickets.size + ' tickets · ' + needing + ' needing a human · ' + peak + ' queued for peak. Last: '
+          + (last.status || 'unknown') + (last.ticket_id ? ' on #' + last.ticket_id : '') + (last.ts ? ' at ' + String(last.ts).slice(0, 19).replace('T', ' ') : '')
+        : 'No NOC decisions recorded for ' + name + ' yet.';
+      return { ok: true, title: 'Site · ' + name, summary };
+    }
+
+    if (actionId === 'ticket.summary') {
+      const id = String(params.ticket_id || '').trim();
+      if (!TICKET_ARG_RE.test(id)) return { ok: false, status: 400, error: 'invalid_ticket' };
+      const row = readDecisionRows()
+        .filter((entry) => String(entry.ticket_id || '') === id)
+        .sort((a, b) => epochOf(b) - epochOf(a))[0];
+      if (!row) return { ok: true, title: 'Ticket · ' + id, summary: 'No NOC record for ticket ' + id + ' in the decision log.' };
+      const bits = [row.status || 'unknown', row.tower_site || 'no site', row.category || 'uncategorized'];
+      if (row.confidence !== null && row.confidence !== undefined) bits.push(row.confidence + '%');
+      if (row.escalation_reason) bits.push(row.escalation_reason);
+      if (row.ts) bits.push(String(row.ts).slice(0, 19).replace('T', ' '));
+      return { ok: true, title: 'Ticket · ' + id, summary: bits.join(' · ') };
+    }
+
+    if (actionId === 'chat.alert') {
+      const message = String(params.message || '').trim().slice(0, 400);
+      if (!message) return { ok: false, status: 400, error: 'message_required' };
+      const sent = await sendBoardChatAlert(board.title, message, handle);
+      return {
+        ok: true,
+        title: 'Chat alert',
+        summary: sent ? 'Sent to the NOC Chat: ' + message : 'Chat is not configured on this hub, so nothing was sent.',
+      };
+    }
+
+    return { ok: false, status: 400, error: 'unknown_action' };
+  }
+
+  app.post('/api/v1/boards/:id/nodes/:node/run', jsonParser, async (req, res) => {
+    if (!boards) return res.status(503).json({ error: 'unavailable' });
+    if (!boardRunAllowed(req.broker.handle)) return res.status(429).json({ error: 'too_fast', detail: 'a board runs at most ' + BOARD_RUN_LIMIT + ' actions a minute' });
+    const id = String(req.params.id);
+    const out = await runBoardAction(req.broker.handle, req.broker.role, id, String(req.params.node));
+    if (!out.ok) return res.status(out.status || 400).json({ error: out.error, detail: out.detail });
+    const saved = boards.recordResult(req.broker.handle, req.broker.role, id, String(req.params.node), out);
+    return res.json({ ok: true, result: out, node: saved.ok ? saved.node : null });
+  });
   // Who can see a board: its creator and leads move it between community and a named audience.
   app.patch('/api/v1/boards/:id/visibility', jsonParser, (req, res) => {
     if (!boards) return res.status(503).json({ error: 'unavailable' });
@@ -3317,6 +3877,8 @@ function createApp() {
     if (res.flushHeaders) res.flushHeaders();
     const send = (event, data) => { try { res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n'); } catch (_) { /* client gone */ } };
     send('ready', { board: id, at: new Date().toISOString() });
+    // A name tag only appears once the page knows who is already looking at the board.
+    send('presence', { people: boards.presence(id, req.broker.role, req.broker.handle) || [] });
     if (!boardStreams.has(id)) boardStreams.set(id, new Set());
     boardStreams.get(id).add(res);
     const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch (_) { /* gone */ } }, 25000);
@@ -3363,6 +3925,150 @@ function createApp() {
       return res.status(400).json({ error: 'unknown_agent' });
     }
     return res.json({ ok: true, closed: pane.closeHandle(req.broker.handle, 'closed', agent || undefined) });
+  });
+
+  // --- Settings: the one-time personal connections ---------------------------
+  // A person connects their own Sonar token here instead of asking a lead to copy a token into an
+  // environment. The hub verifies it with Sonar, checks that the address behind it is the roster
+  // address on this person's handle, and keeps it encrypted for that handle alone. The Settings page
+  // sees presence and the address Sonar reported; no route ever returns the token.
+  const normEmail = (value) => String(value || '').trim().toLowerCase();
+
+  app.get('/api/v1/settings', async (req, res) => {
+    const handle = req.broker.handle;
+    const canWork = ['tech', 'lead'].includes(req.broker.role);
+    const member = memberEntry(handle, { env: process.env, repoRoot: REPO_ROOT }) || {};
+    const conn = memberSecrets
+      ? await memberSecrets.status(handle)
+      : { ready: false, reason: 'unavailable', sonar: { connected: false }, mymate: { connected: false }, google: { connected: false } };
+    return res.json({
+      ok: true,
+      handle,
+      name: req.broker.name || String(member.name || ''),
+      role: req.broker.role,
+      email: normEmail(member.email),
+      email_linked: Boolean(normEmail(member.email)),
+      store: { ready: conn.ready, reason: conn.reason || null },
+      sonar: conn.sonar,
+      sonar_base_url: sonarBaseUrl(),
+      mymate: conn.mymate,
+      mymate_url: mymateBaseUrl(),
+      google: conn.google,
+      google_connect: {
+        available: oauthReady() && Boolean(CFG.oauth.clientId && CFG.oauth.clientSecret)
+          && Boolean(memberSecrets && memberSecrets.ready()),
+      },
+      can_connect: canWork,
+      agent: {
+        pane_enabled: Boolean(CFG.paneEnabled && canWork),
+        scope: CFG.paneOrgContext
+          ? paneScopeFor(handle, req.broker.role, { repoRoot: REPO_ROOT, env: process.env, writeMode: CFG.paneOrgWriteMode })
+          : 'read',
+      },
+      shared: sharedConnections(),
+    });
+  });
+
+  app.post('/api/v1/settings/sonar', jsonParser, async (req, res) => {
+    if (!requireBrokerRole(req, res, 'tech')) return;
+    if (!memberSecrets || !memberSecrets.ready()) {
+      return res.status(503).json({
+        error: 'not_configured',
+        detail: 'The hub cannot store personal tokens yet: it needs NOC_MCP_PASSPHRASE (and NOC_MEMBER_SECRETS_ENC, if you moved the file).',
+      });
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const token = typeof body.token === 'string' ? body.token.trim() : '';
+    if (!/^\S{20,512}$/.test(token)) {
+      return res.status(400).json({ error: 'invalid_token', detail: 'That does not look like a Sonar personal access token.' });
+    }
+    const verified = await sonarMe(token);
+    if (!verified.ok) return res.status(verified.status).json({ error: verified.error, detail: verified.detail });
+    const handle = req.broker.handle;
+    const rosterEmail = normEmail((memberEntry(handle, { env: process.env, repoRoot: REPO_ROOT }) || {}).email);
+    if (rosterEmail && verified.me.email !== rosterEmail) {
+      return res.status(403).json({
+        error: 'token_email_mismatch',
+        detail: 'That token belongs to ' + verified.me.email + ', but the roster has ' + rosterEmail + ' for ' + handle + '. Sign in to Sonar as yourself and create the token there.',
+      });
+    }
+    let out;
+    try {
+      out = await memberSecrets.setSonar(handle, { ...verified.me, token, verified: Boolean(rosterEmail) });
+    } catch (err) {
+      log('Member Sonar token could not be saved', { handle, error: errSummary(err) });
+      return res.status(500).json({ error: 'save_failed', detail: 'The hub could not write its encrypted member store.' });
+    }
+    log('Member Sonar token connected', { handle, sonar_user_id: verified.me.id, email: verified.me.email, verified: Boolean(rosterEmail) });
+    return res.json({ ok: true, sonar: out.sonar, store: { ready: out.ready, reason: out.reason || null } });
+  });
+
+  app.delete('/api/v1/settings/sonar', async (req, res) => {
+    if (!memberSecrets) return res.status(503).json({ error: 'unavailable' });
+    try {
+      const out = await memberSecrets.clear(req.broker.handle, 'sonar');
+      log('Member Sonar token disconnected', { handle: req.broker.handle, by: req.broker.handle });
+      return res.json({ ok: true, sonar: out.sonar });
+    } catch (err) {
+      log('Member Sonar token could not be disconnected', { handle: req.broker.handle, error: errSummary(err) });
+      return res.status(500).json({ error: 'save_failed', detail: 'The hub could not write its encrypted member store.' });
+    }
+  });
+
+  app.post('/api/v1/settings/mymate', jsonParser, async (req, res) => {
+    if (!requireBrokerRole(req, res, 'tech')) return;
+    if (!memberSecrets || !memberSecrets.ready()) {
+      return res.status(503).json({ error: 'not_configured', detail: 'The hub cannot store personal credentials yet: it needs NOC_MCP_PASSPHRASE.' });
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const user = typeof body.user === 'string' ? body.user.trim() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!/^\S{3,254}$/.test(user) || !password || password.length > 512 || /[\r\n]/.test(password)) {
+      return res.status(400).json({ error: 'invalid_credentials', detail: 'Enter the email and password you use to sign in to MyMate.' });
+    }
+    const member = memberEntry(req.broker.handle, { env: process.env, repoRoot: REPO_ROOT }) || {};
+    const rosterEmail = normEmail(member.email);
+    if (rosterEmail && user.toLowerCase() !== rosterEmail) {
+      return res.status(403).json({
+        error: 'mymate_email_mismatch',
+        detail: 'Use the MyMate account for ' + rosterEmail + ', the address on your roster handle, so changes are attributed to you.',
+      });
+    }
+    const verified = await mymateLogin(user, password);
+    if (!verified.ok) return res.status(verified.status).json({ error: verified.error, detail: verified.detail });
+    let out;
+    try {
+      out = await memberSecrets.setMyMate(req.broker.handle, { user, pass: password });
+    } catch (err) {
+      log('Member MyMate credentials could not be saved', { handle: req.broker.handle, error: errSummary(err) });
+      return res.status(500).json({ error: 'save_failed', detail: 'The hub could not write its encrypted member store.' });
+    }
+    log('Member MyMate account connected', { handle: req.broker.handle, mymate_user: user });
+    return res.json({ ok: true, mymate: out.mymate, store: { ready: out.ready, reason: out.reason || null } });
+  });
+
+  app.delete('/api/v1/settings/mymate', async (req, res) => {
+    if (!memberSecrets) return res.status(503).json({ error: 'unavailable' });
+    try {
+      const out = await memberSecrets.clear(req.broker.handle, 'mymate');
+      log('Member MyMate account disconnected', { handle: req.broker.handle });
+      return res.json({ ok: true, mymate: out.mymate });
+    } catch (err) {
+      log('Member MyMate account could not be disconnected', { handle: req.broker.handle, error: errSummary(err) });
+      return res.status(500).json({ error: 'save_failed', detail: 'The hub could not write its encrypted member store.' });
+    }
+  });
+
+  app.delete('/api/v1/settings/google', async (req, res) => {
+    if (!memberSecrets) return res.status(503).json({ error: 'unavailable' });
+    try {
+      const out = await memberSecrets.clear(req.broker.handle, 'google');
+      log('Member Google connection disconnected', { handle: req.broker.handle });
+      return res.json({ ok: true, google: out.google });
+    } catch (err) {
+      log('Member Google connection could not be disconnected', { handle: req.broker.handle, error: errSummary(err) });
+      return res.status(500).json({ error: 'save_failed', detail: 'The hub could not write its encrypted member store.' });
+    }
   });
 
   app.get('/api/v1/state', async (req, res) => {
@@ -4006,8 +4712,41 @@ function createApp() {
       log('Roster read failed', { handle: req.broker.handle, code: out.code });
       return res.status(500).json({ error: 'roster unavailable' });
     }
+    // Presence only: whether each person has connected their own accounts, never a value.
+    const present = memberSecrets
+      ? await Promise.all(['sonar', 'mymate', 'google'].map((field) => memberSecrets.handlesWith(field)))
+      : [[], [], []];
+    const connected = {
+      sonar: new Set(present[0]), mymate: new Set(present[1]), google: new Set(present[2]),
+    };
+    payload.members = (Array.isArray(payload.members) ? payload.members : []).map((member) => ({
+      ...member,
+      sonar_connected: connected.sonar.has(member.handle),
+      mymate_connected: connected.mymate.has(member.handle),
+      google_connected: connected.google.has(member.handle),
+    }));
     return res.json(payload);
   });
+
+  // Offboarding: a lead disconnects a member's personal connection without their password or token.
+  // The Sonar token itself may still exist in Sonar; the member (or a Sonar admin) revokes it there.
+  // A Google refresh token is revoked at myaccount.google.com/permissions.
+  for (const field of ['sonar', 'mymate', 'google']) {
+    app.delete('/api/v1/members/:handle/connections/' + field, async (req, res) => {
+      if (!requireBrokerRole(req, res, 'lead')) return;
+      const handle = String(req.params.handle || '').trim().toLowerCase();
+      if (!HANDLE_ARG_RE.test(handle)) return res.status(400).json({ error: 'invalid handle' });
+      if (!memberSecrets) return res.status(503).json({ error: 'unavailable' });
+      try {
+        const out = await memberSecrets.clear(handle, field);
+        log('Member connection disconnected', { field, handle, by: req.broker.handle, via: req.team ? req.team.via : 'token' });
+        return res.json({ ok: true, handle, connection: field, state: out[field] });
+      } catch (err) {
+        log('Member connection could not be disconnected', { field, handle, by: req.broker.handle, error: errSummary(err) });
+        return res.status(500).json({ error: 'save_failed', detail: 'The hub could not write its encrypted member store.' });
+      }
+    });
+  }
 
   const MEMBER_ROLES = ['viewer', 'tech', 'lead'];
   const MEMBER_PANE_SCOPES = ['read', 'write', 'admin', 'default'];
@@ -4202,6 +4941,7 @@ async function gracefulShutdown(signal) {
     }
   }
   boardStreams.clear();
+  try { if (duel) duel.cleanup(); } catch (_) { /* rooms are in memory; nothing to flush */ }
   // Panes are interactive shells: end the sessions and their processes with the hub.
   try { if (pane) pane.closeAll('shutdown'); } catch (_) { /* ignore */ }
 
@@ -4284,6 +5024,28 @@ function startServer() {
   if (CFG.fetchLoopbackOnly) log('NOC_FETCH_LOOPBACK_ONLY=1: outbound fetch is limited to loopback addresses');
 
   arcade = createArcade({ file: CFG.arcadeFile, log });
+  duel = createDuelRooms({
+    log,
+    onFinish: (result) => {
+      if (!arcade) return;
+      if (result.bot) {
+        const outcome = result.winner === 'draw' ? 'draw' : result.winner === 'host' ? 'win' : 'loss';
+        if (result.host) {
+          arcade.recordDuel(result.host, outcome);
+          if (result.points) arcade.recordScore(result.host, 'duel', Math.max(0, Math.min(1000000, Math.round(result.points.host))));
+        }
+        return;
+      }
+      if (result.winner === 'draw') {
+        if (result.host) arcade.recordDuel(result.host, 'draw');
+        if (result.guest) arcade.recordDuel(result.guest, 'draw');
+      } else if (result.winner) {
+        const loser = result.winner === 'host' ? result.guest : result.host;
+        if (result.winner === 'host' ? result.host : result.guest) arcade.recordDuel(result.winner === 'host' ? result.host : result.guest, 'win');
+        if (loser) arcade.recordDuel(loser, 'loss');
+      }
+    },
+  });
   boards = createBoards({
     file: CFG.boardsFile,
     log,
@@ -4292,10 +5054,18 @@ function startServer() {
     onEvent: (boardId, event) => {
       const set = boardStreams.get(boardId);
       if (!set) return;
+      // A presence frame and a board change are different events: one tag does not need a refetch.
+      const name = event && event.type === 'presence' ? 'presence' : 'board';
       for (const res of set) {
-        try { res.write('event: board\ndata: ' + JSON.stringify(event) + '\n\n'); } catch (_) { /* client gone */ }
+        try { res.write('event: ' + name + '\ndata: ' + JSON.stringify(event) + '\n\n'); } catch (_) { /* client gone */ }
       }
     },
+  });
+
+  memberSecrets = createMemberSecrets({
+    file: CFG.memberSecretsFile,
+    passphrase: CFG.panePassphrase,
+    log,
   });
 
   pane = createPane({
@@ -4336,6 +5106,21 @@ function startServer() {
       memberScope: (handle, role) => paneScopeFor(handle, role, { repoRoot: REPO_ROOT, env: process.env, writeMode: CFG.paneOrgWriteMode }),
       credentialsFile: CFG.paneCredentialsFile,
       passphrase: CFG.panePassphrase,
+      // A tech's or lead's own pane gets their connected Sonar token and MyMate login instead of the
+      // team's; the shared account tab passes no handle here, so it keeps the organization's values.
+      memberEnv: (handle) => memberSecrets.envFor(handle),
+      // A connected Google account becomes an owner-only OAuth file in this pane's .noc, so the Calendar
+      // and tracker scripts refresh on that person's own grant. No file exists when they have not connected.
+      memberFiles: async (handle, ctx) => writeMemberGoogleFile({
+        dir: ctx.dir,
+        visibleDir: ctx.visibleDir,
+        google: await memberSecrets.googleFor(handle),
+        clientId: CFG.oauth.clientId,
+        clientSecret: CFG.oauth.clientSecret,
+        sandboxUid: CFG.paneSandboxUid,
+        sandboxGid: CFG.paneSandboxGid,
+        log,
+      }),
     },
     log,
     authorize: paneAuthorize,
@@ -4414,6 +5199,7 @@ if (require.main === module) {
 
 module.exports = {
   shlexSplit, substitutePlaceholders, collectChecks, buildAgentEnv, buildAgentCommand, escapeHtml, wrapUntrusted,
+  writeMemberGoogleFile,
   neutralizeUntrusted, fillTemplate, extractCredential, safeEqual, isPlaceholderToken, parseBytes,
   zonedParts, wallToEpoch, isInPeakWindow, nextPeakFire, peakWindowDateKey, redactString, extractJsonArrays, detectQuotaError,
   _setSecretsForTest: (list) => { secretValues = list; },

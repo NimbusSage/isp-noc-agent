@@ -24,14 +24,15 @@ _STRIP = ("BOUNCE_", "CS_", "IHN_", "SLOW_", "NIGHT_", "WEATHER_", "SYSADMIN_", 
 
 
 class Rules(unittest.TestCase):
-    def test_every_rule_term_is_still_in_agents_md(self):
-        text = (REPO / "AGENTS.md").read_text(encoding="utf-8").lower()
+    def test_every_rule_term_is_still_in_agents_or_the_ticket_skill(self):
+        text = "\n".join((REPO / rel).read_text(encoding="utf-8")
+                          for rel in ("AGENTS.md", ".opencode/skills/ticket-processing/SKILL.md")).lower()
         terms = [*ticket_rules.OOO_SUBJECT, *ticket_rules.OOO_BODY, *ticket_rules.WEATHER, *ticket_rules.NIGHT_PEAK,
                  ticket_rules.PBS_SUBJECT, ticket_rules.NIGHT_CHECK_SUBJECT, ticket_rules.MAINTENANCE_SUBJECT,
                  ticket_rules.SYS_ADMIN_NAME, ticket_rules.BLACKLIST_SUBJECT, ticket_rules.BLACKLIST_SENDER,
                  *(lits[0] for lits in ticket_rules.MARKERS.values())]
         missing = [t for t in terms if t.lower() not in text]
-        self.assertEqual(missing, [], "AGENTS.md no longer names these; update scripts/ticket_rules.py to match")
+        self.assertEqual(missing, [], "AGENTS.md and the ticket-processing skill no longer name these; update scripts/ticket_rules.py to match")
 
     def test_terms_match_at_word_start_only(self):
         self.assertEqual(ticket_rules.hits("It has been raining all week", ["rain"]), ["rain"])

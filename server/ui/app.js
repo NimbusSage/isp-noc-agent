@@ -18,6 +18,11 @@ const SIGNIN_ERRORS = {
   claims: 'Your Google account could not be verified for this hub. Use your company account.',
   code: 'That sign-in link was incomplete. Start again.',
   start: 'The hub could not start the sign-in. Check its configuration.',
+  connect_email: 'You approved a different Google account than the one signed in to the hub. Start again and choose your own account.',
+  connect_role: 'Only a tech or lead can connect a Google account for their pane.',
+  connect_no_token: 'Google did not return offline access. Remove the hub from your Google permissions and connect again.',
+  connect_scope: 'The consent did not include both Calendar and Sheets access. Connect again and leave every requested permission on.',
+  connect_store: 'The hub could not save the Google connection. Ask a lead to check the hub log.',
 };
 
 const STATUS_LABEL = {
@@ -44,7 +49,9 @@ const VIEWS = [
   { id: 'security', label: 'Security', icon: 'shield', min: 'tech', title: 'Suspected injections', sub: 'Tickets whose text tried to instruct the agent, with who delivered them.' },
   { id: 'agent', label: 'Agent', icon: 'terminal', min: 'tech', title: 'Your agent', sub: 'A private terminal on the hub: your workspace, your session, your context.' },
   { id: 'board', label: 'Board', icon: 'board', title: 'Board', sub: 'A shared whiteboard for one incident: what we learned, what we suspect, what we do next.' },
-  { id: 'arcade', label: 'Arcade', icon: 'game', title: 'Arcade', sub: 'Three small games for between tickets. Scores are yours, nothing here is operational.' },
+  { id: 'settings', label: 'Settings', icon: 'gear', title: 'Settings and connections', sub: 'Connect your own services once; the hub fills in the rest.' },
+  { id: 'arcade', label: 'Arcade', icon: 'game', title: 'Arcade', sub: 'Four small games for between tickets. Scores are yours, nothing here is operational.' },
+  { id: 'leaderboard', label: 'Hall of Fame', icon: 'trophy', title: 'Hall of Fame', sub: 'Best runs, duel records and recent finishes from the break room.' },
   { id: 'roster', label: 'Team', icon: 'people', min: 'lead', title: 'Team and access', sub: 'Who signs in as what, what their pane may do, and the tokens their agents use.' },
 ];
 
@@ -73,8 +80,10 @@ const state = {
   securityQuery: '',
   securitySelected: null,
   arcade: null,
-  board: { list: [], board: null, id: null, stream: null, editing: null, pending: false },
+  hall: 'duel',
+  board: { list: [], board: null, id: null, stream: null, people: [], actions: [], templates: [], inspector: null, busy: false, draft: null, inspectorEditing: null, createRolesReady: false },
   pane: { info: null, active: null, agents: {}, prefill: null },
+  settings: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -112,7 +121,9 @@ const ICONS = {
   shield: 'M12 3.5l7 2.6v5.4c0 4.3-2.9 7.4-7 8.9-4.1-1.5-7-4.6-7-8.9V6.1zM9 12l2.2 2.2L15.5 10',
   terminal: 'M4 5h16v14H4zM7.5 10l2.5 2-2.5 2M12.5 14h4',
   game: 'M8 6h8a5 5 0 0 1 4.6 7l-1 2.4a2.4 2.4 0 0 1-4 .6L14 14h-4l-1.6 2a2.4 2.4 0 0 1-4-.6L3.4 13A5 5 0 0 1 8 6zM8.5 10v2M7.5 11h2M15 10.5h.01M16.5 12h.01',
+  trophy: 'M9 4h6v4a3 3 0 0 1-6 0zM9 5H5.5v1.5A3.5 3.5 0 0 0 9 10M15 5h3.5v1.5A3.5 3.5 0 0 1 15 10M12 11v4M9 19h6M10.5 19v-4h3v4',
   board: 'M4 5h16v14H4zM4 9.5h16M9.5 9.5V19',
+  gear: 'M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM19.4 13.5l1.7 1-2 3.4-1.9-.7a7.4 7.4 0 0 1-1.7 1l-.3 2h-4l-.3-2a7.4 7.4 0 0 1-1.7-1l-1.9.7-2-3.4 1.7-1a7.6 7.6 0 0 1 0-2l-1.7-1 2-3.4 1.9.7a7.4 7.4 0 0 1 1.7-1l.3-2h4l.3 2a7.4 7.4 0 0 1 1.7 1l1.9-.7 2 3.4-1.7 1a7.6 7.6 0 0 1 0 2z',
 };
 
 function icon(name) {
@@ -173,6 +184,45 @@ function ageOf(seconds) {
 
 function statusLabel(status) {
   return STATUS_LABEL[status] || text(status, 'unknown');
+}
+
+// ---------------------------------------------------------------------------
+// Sonar links: a ticket id on this page opens the real ticket in a new tab
+// ---------------------------------------------------------------------------
+// The base is the hub's configured Sonar address (an address, never a token); Sonar's ticket route is
+// /app#/tickets/show/<id>. Without a configured base the id stays plain text rather than a dead link.
+function sonarTicketUrl(id) {
+  const base = state.who && state.who.sonar_base_url ? String(state.who.sonar_base_url).replace(/\/+$/, '') : '';
+  const value = String(id === undefined || id === null ? '' : id).trim();
+  if (!base || !value || value === '?') return '';
+  return base + '/app#/tickets/show/' + encodeURIComponent(value);
+}
+
+function ticketLink(id, options) {
+  const opts = options || {};
+  const label = opts.label || ('#' + String(id === undefined || id === null ? '?' : id));
+  const url = sonarTicketUrl(id);
+  if (!url) return el('span', { class: 'ticket-id', text: label });
+  return el('a', {
+    class: 'ticket-link',
+    href: url,
+    target: '_blank',
+    rel: 'noopener noreferrer',
+    title: 'Open ' + label + ' in Sonar',
+    onclick: (event) => event.stopPropagation(),
+  }, label, el('span', { class: 'ticket-link-arrow', text: ' ↗' }));
+}
+
+function ticketButton(id, label) {
+  const url = sonarTicketUrl(id);
+  if (!url) return null;
+  return el('a', {
+    class: 'button small ghost ticket-open',
+    href: url,
+    target: '_blank',
+    rel: 'noopener noreferrer',
+    title: 'Open this ticket in Sonar',
+  }, label || 'Open in Sonar ↗');
 }
 
 function setStatus(message) {
@@ -284,7 +334,9 @@ function setView(id, arg) {
   if (view.id === 'agent') renderAgent();
   if (view.id === 'board') renderBoard(arg);
   else if (state.board.stream && state.view !== 'board') boardClose();
+  if (view.id === 'settings') loadSettings();
   if (view.id === 'arcade') renderArcade();
+  if (view.id === 'leaderboard') renderLeaderboard();
   if (view.id === 'roster') loadRoster();
 }
 
@@ -401,6 +453,8 @@ function refreshCurrent() {
   if (state.view === 'sites') return renderSites();
   if (state.view === 'security') return renderSecurity();
   if (state.view === 'arcade') return loadArcade().then(paintArcade);
+  if (state.view === 'leaderboard') return loadArcade().then(paintHall);
+  if (state.view === 'settings') return loadSettings();
   if (state.view === 'roster') return loadRoster();
   return Promise.resolve();
 }
@@ -440,12 +494,12 @@ function renderOverviewFeed(nodeId, events, emptyId) {
       el('span', { class: 'dot ' + (event.severity || 'info') }),
       el('span', { class: 'what' },
         el('span', { class: 'title', text: event.source === 'ticket' ? statusLabel(event.title) : event.title }),
-        el('span', { class: 'meta', text: [
-          event.ticket_id ? 'ticket ' + event.ticket_id : null,
-          event.site,
-          event.operator ? 'by ' + event.operator : null,
-          event.detail,
-        ].filter(Boolean).join(' · ') })),
+        (() => {
+          const meta = el('span', { class: 'meta' });
+          if (event.ticket_id) meta.append('ticket ', ticketLink(event.ticket_id), ' · ');
+          meta.append([event.site, event.operator ? 'by ' + event.operator : null, event.detail].filter(Boolean).join(' · '));
+          return meta;
+        })()),
       el('span', { class: 'when', text: timeAgo(event.ts) }),
     );
     node.appendChild(line);
@@ -509,7 +563,8 @@ async function loadClaims() {
     const row = el('tr');
     const id = text(claim.ticket_id, '?');
     const holder = text(claim.holder, '?');
-    for (const value of [id, holder, text(claim.expires_at), text(claim.note, '')]) {
+    row.appendChild(el('td', null, ticketLink(id, { label: id })));
+    for (const value of [holder, text(claim.expires_at), text(claim.note, '')]) {
       row.appendChild(el('td', null, value));
     }
     const actions = el('td');
@@ -626,7 +681,7 @@ function renderInboxList() {
       class: selected ? 'on' : null,
       onclick: () => openInboxItem(item.ticket_id),
     },
-    el('span', { class: 'id', text: '#' + text(item.ticket_id, '?') }),
+    el('span', { class: 'id' }, ticketLink(item.ticket_id, { label: '#' + text(item.ticket_id, '?') })),
     el('span', { class: 'what' },
       el('span', { class: 'line1' },
         badge(item.status === 'needs_human' ? 'warn' : 'info', statusLabel(item.status)),
@@ -715,6 +770,8 @@ function openInboxItem(ticketId) {
       },
     }));
   }
+  const sonar = ticketButton(item.ticket_id, 'Open in Sonar ↗');
+  if (sonar) actions.appendChild(sonar);
   actions.appendChild(el('button', {
     type: 'button',
     class: 'button ghost',
@@ -818,15 +875,18 @@ function renderActivityList() {
       onclick: event.ticket_id && event.source !== 'device' ? () => setView('inbox') : null,
     },
     el('span', { class: 'dot ' + (event.severity || 'info') }),
-    el('span', { class: 'what' },
-      el('span', { class: 'title', text: event.source === 'ticket' ? statusLabel(event.title) : text(event.title) }),
-      el('span', { class: 'meta', text: [
-        event.ticket_id ? 'ticket ' + event.ticket_id : null,
-        event.site,
-        event.operator ? 'by ' + event.operator : null,
-        event.detail,
-        event.confidence === null || event.confidence === undefined ? null : event.confidence + '%',
-      ].filter(Boolean).join(' · ') })),
+          el('span', { class: 'what' },
+        el('span', { class: 'title', text: event.source === 'ticket' ? statusLabel(event.title) : text(event.title) }),
+        (() => {
+          const meta = el('span', { class: 'meta' });
+          if (event.ticket_id) meta.append('ticket ', ticketLink(event.ticket_id), ' · ');
+          meta.append([event.site,
+            event.operator ? 'by ' + event.operator : null,
+            event.detail,
+            event.confidence === null || event.confidence === undefined ? null : event.confidence + '%',
+          ].filter(Boolean).join(' · '));
+          return meta;
+        })()),
     el('span', { class: 'when', text: timeAgo(event.ts) }),
     ));
   }
@@ -909,8 +969,8 @@ async function openSite(name) {
       panel.append(el('h3', { style: 'margin-top:16px', text: 'Peak queue' }));
       const list = el('ul', { class: 'evidence' });
       for (const item of payload.peak) {
-        list.appendChild(el('li', null, 'ticket ' + text(item.ticket_id, '?')
-          + (item.enqueued_at ? ' · queued ' + timeAgo(item.enqueued_at) + ' ago' : '')));
+        list.appendChild(el('li', null, 'ticket ', ticketLink(item.ticket_id),
+          item.enqueued_at ? ' · queued ' + timeAgo(item.enqueued_at) + ' ago' : ''));
       }
       panel.append(list);
     }
@@ -924,12 +984,11 @@ async function openSite(name) {
             el('span', { class: 'title', text: row.kind === 'bounce'
               ? 'Bounce · ' + text(row.reason, '')
               : statusLabel(row.status) }),
-            el('span', { class: 'meta', text: [
-              row.ticket_id ? 'ticket ' + row.ticket_id : null,
-              row.category,
-              row.confidence === null || row.confidence === undefined ? null : row.confidence + '%',
-              row.escalation_reason,
-            ].filter(Boolean).join(' · ') })),
+            el('span', { class: 'meta' },
+              row.ticket_id ? el('span', null, 'ticket ', ticketLink(row.ticket_id, { label: row.ticket_id }), ' · ') : null,
+              [row.category,
+                row.confidence === null || row.confidence === undefined ? null : row.confidence + '%',
+                row.escalation_reason].filter(Boolean).join(' · '))),
           el('span', { class: 'when', text: timeAgo(row.ts) }),
         ));
       }
@@ -967,7 +1026,7 @@ function renderSecurityList() {
   for (const item of items) {
     const origin = item.origin || {};
     body.appendChild(el('tr', { class: 'clickable', onclick: () => openSecurityItem(item.ticket_id) },
-      el('td', null, '#' + text(item.ticket_id, '?')),
+      el('td', null, ticketLink(item.ticket_id)),
       el('td', null, text(item.subject, '—')),
       el('td', null, text(origin.forwarded_for || origin.remote, 'not recorded')),
       el('td', null, timeAgo(item.ts) + ' ago')));
@@ -1035,6 +1094,7 @@ function openSecurityItem(ticketId) {
     facts,
     el('p', { class: 'muted small', text: 'The poster is whoever delivered the webhook to this hub — N8N, or a proxy in front of it. A forwarded-for header, when present, is the chain in front of that peer. The ticket body is not stored here; the lines below are what the agent quoted when it declined.' }),
     el('div', { class: 'actions' },
+      (() => { const link = ticketButton(item.ticket_id, 'Open ticket in Sonar ↗'); return link; })(),
       el('button', {
         type: 'button',
         class: 'button ghost',
@@ -1071,6 +1131,273 @@ async function renderSecurity(select) {
   } catch (err) {
     if (err && (err.message === 'unauthorized' || err.message === 'not_registered')) return;
     setStatus('Could not load the security view: ' + err.message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Settings: your own connections, and what the hub provides
+// ---------------------------------------------------------------------------
+
+const SETTINGS_REASON = {
+  no_passphrase: 'The hub has no credential passphrase yet, so it cannot store personal tokens. Ask a lead to set NOC_MCP_PASSPHRASE, then restart the service.',
+  no_store_path: 'The hub has no path for its member connection store. Ask a lead to check NOC_MEMBER_SECRETS_ENC.',
+  store_unreadable: 'The hub could not read its member connection store. Ask a lead to check NOC_MCP_PASSPHRASE and the encrypted file.',
+  unavailable: 'Personal connections are not available on this hub right now.',
+};
+
+async function loadSettings() {
+  try {
+    state.settings = await api('/api/v1/settings');
+    renderSettings();
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    setStatus('Could not load your settings: ' + err.message);
+  }
+}
+
+function setupStep(title, severity, label, detail) {
+  return el('li', { class: 'setup-step' },
+    el('div', { class: 'setup-step-head' }, el('strong', null, title), badge(severity, label)),
+    el('p', { class: 'muted small', text: detail }));
+}
+
+function renderSettings() {
+  const s = state.settings;
+  if (!s) return;
+  fillFacts($('settings-who'), [
+    ['Handle', text(s.handle)],
+    ['Role', text(s.role)],
+    ['Roster email', s.email || 'not linked (ask a lead)'],
+    ['Agent pane', s.agent && s.agent.pane_enabled ? s.agent.scope : 'off'],
+  ]);
+  $('settings-agent-note').textContent = s.agent && s.agent.pane_enabled
+    ? 'The Agent tab is a private terminal on the hub. Open it once and sign in there; that login stays in your own pane home, not in this page.'
+    : 'The agent pane is not enabled on this hub.';
+
+  const sonar = s.sonar || { connected: false };
+  const mymate = s.mymate || { connected: false };
+  const google = s.google || { connected: false };
+  const shared = s.shared || [];
+  const sharedReady = shared.filter((item) => item.status === 'ready').length;
+  const stepState = (connected) => (connected ? ['ok', 'done'] : (s.can_connect ? ['warn', 'to do'] : ['info', 'not needed']));
+  $('setup-steps').replaceChildren(
+    setupStep('Connect Sonar', ...(sonar.connected ? ['ok', 'done'] : stepState(false)),
+      sonar.connected
+        ? 'Your comments, categories and bounces post as ' + (sonar.email || 'you') + '.'
+        : (s.can_connect
+          ? 'Paste a personal access token below so your work is attributed to you. It takes about a minute.'
+          : 'A viewer reads and analyses; only a tech or lead posts to Sonar.')),
+    setupStep('Connect MyMate', ...(mymate.connected ? ['ok', 'done'] : stepState(false)),
+      mymate.connected
+        ? 'Monitor changes and notes are made as ' + (mymate.user || 'you') + '.'
+        : (s.can_connect
+          ? 'Use your own MyMate login so changes there show your account.'
+          : 'A viewer does not change the monitor.')),
+    setupStep('Connect Google', ...(google.connected ? ['ok', 'done'] : (s.can_connect && s.google_connect && s.google_connect.available ? ['warn', 'to do'] : ['info', 'not available'])),
+      google.connected
+        ? 'Calendar and Sheets act as ' + (google.email || 'your Google account') + '.'
+        : (s.google_connect && s.google_connect.available
+          ? 'Grant Calendar and Sheets once so they act as you, not the shared account.'
+          : 'Google consent is not configured on this hub.')),
+    setupStep('Team tools', 'ok', 'provided',
+      sharedReady + ' of ' + shared.length + ' shared services are ready from the hub; there is nothing for you to configure.'),
+    setupStep('Sign in to your agent', 'info', 'once',
+      s.agent && s.agent.pane_enabled
+        ? 'Open the Agent tab and sign in the first time you use it. It stays signed in for that pane.'
+        : 'The agent pane is off on this hub.'),
+  );
+
+  $('sonar-status').replaceChildren(badge(sonar.connected ? 'ok' : 'warn', sonar.connected ? 'connected' : 'not connected'));
+  const storeReady = Boolean(s.store && s.store.ready);
+  const note = $('sonar-store-note');
+  let noteText = '';
+  if (!storeReady) noteText = SETTINGS_REASON[s.store && s.store.reason] || SETTINGS_REASON.unavailable;
+  else if (!s.sonar_base_url) noteText = 'The hub has no Sonar URL configured, so it cannot verify a token. Ask a lead to register Sonar.';
+  note.textContent = noteText;
+  show(note, Boolean(noteText));
+
+  show($('sonar-connected'), Boolean(sonar.connected));
+  show($('sonar-form'), !sonar.connected);
+  if (sonar.connected) {
+    fillFacts($('sonar-facts'), [
+      ['Signed in as', (sonar.name ? sonar.name + ' · ' : '') + (sonar.email || 'unknown')],
+      ['Connected', sonar.connected_at ? timeAgo(sonar.connected_at) + ' ago' : '—'],
+      ['Roster check', sonar.verified ? 'email matches' : (s.email_linked ? 'not verified' : 'roster email not linked')],
+    ]);
+  }
+
+  $('sonar-token-name').textContent = 'NOC hub - ' + s.handle;
+  const link = $('sonar-link');
+  if (s.sonar_base_url) {
+    link.href = s.sonar_base_url + '/profile';
+    link.textContent = 'your Sonar profile';
+  } else {
+    link.removeAttribute('href');
+    link.textContent = 'your Sonar profile (address not configured)';
+  }
+  const canConnect = Boolean(s.can_connect) && storeReady && Boolean(s.sonar_base_url) && !sonar.connected;
+  $('sonar-token').disabled = !canConnect;
+  $('sonar-save').disabled = !canConnect;
+
+  // MyMate: a personal login, verified by an actual login before it is stored.
+  $('mymate-status').replaceChildren(badge(mymate.connected ? 'ok' : 'warn', mymate.connected ? 'connected' : 'not connected'));
+  const mymateNote = $('mymate-store-note');
+  const mymateNoteText = !storeReady
+    ? (SETTINGS_REASON[s.store && s.store.reason] || SETTINGS_REASON.unavailable)
+    : (!s.can_connect ? 'Only a tech or lead can connect a MyMate account.' : '');
+  mymateNote.textContent = mymateNoteText;
+  show(mymateNote, Boolean(mymateNoteText));
+  show($('mymate-connected'), Boolean(mymate.connected));
+  show($('mymate-form'), !mymate.connected);
+  if (mymate.connected) {
+    fillFacts($('mymate-facts'), [
+      ['MyMate login', mymate.user || 'unknown'],
+      ['Connected', mymate.connected_at ? timeAgo(mymate.connected_at) + ' ago' : '—'],
+    ]);
+  }
+  const mymateCan = Boolean(s.can_connect) && storeReady && !mymate.connected;
+  $('mymate-user').disabled = !mymateCan;
+  $('mymate-password').disabled = !mymateCan;
+  $('mymate-save').disabled = !mymateCan;
+
+  // Google: a real incremental consent, separate from the dashboard session.
+  $('google-status').replaceChildren(badge(google.connected ? 'ok' : 'warn', google.connected ? 'connected' : 'not connected'));
+  const googleAvailable = Boolean(s.google_connect && s.google_connect.available);
+  const googleNote = $('google-note');
+  let googleNoteText = '';
+  if (!storeReady) googleNoteText = SETTINGS_REASON[s.store && s.store.reason] || SETTINGS_REASON.unavailable;
+  else if (!s.can_connect) googleNoteText = 'Only a tech or lead can connect a Google account.';
+  else if (!googleAvailable) googleNoteText = 'The hub has no Google sign-in configured, so it cannot request your consent.';
+  googleNote.textContent = googleNoteText;
+  show(googleNote, Boolean(googleNoteText));
+  show($('google-connected'), Boolean(google.connected));
+  show($('google-form'), !google.connected);
+  if (google.connected) {
+    fillFacts($('google-facts'), [
+      ['Google account', google.email || 'unknown'],
+      ['Connected', google.connected_at ? timeAgo(google.connected_at) + ' ago' : '—'],
+    ]);
+  }
+  $('google-connect').disabled = !(s.can_connect && googleAvailable && !google.connected);
+
+  const body = $('shared-body');
+  clear(body);
+  for (const item of shared) {
+    body.appendChild(el('tr', null,
+      el('td', null, text(item.label)),
+      el('td', { class: 'muted small' }, text(item.used_for)),
+      el('td', null, badge(item.status === 'ready' ? 'ok' : 'warn', item.status === 'ready' ? 'ready' : 'missing')),
+      el('td', { class: 'muted small' }, text(item.note, ''))));
+  }
+}
+
+async function connectSonar() {
+  const input = $('sonar-token');
+  const token = input.value.trim();
+  show($('sonar-error'), false);
+  if (!token) {
+    $('sonar-error').textContent = 'Paste the token Sonar showed you.';
+    show($('sonar-error'), true);
+    return;
+  }
+  const button = $('sonar-save');
+  button.disabled = true;
+  button.textContent = 'Checking…';
+  try {
+    const out = await api('/api/v1/settings/sonar', { method: 'POST', body: { token } });
+    input.value = '';
+    if (state.settings) state.settings.sonar = out.sonar;
+    renderSettings();
+    toast('Sonar connected');
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    $('sonar-error').textContent = (err.payload && err.payload.detail) || ('Could not connect: ' + err.message);
+    show($('sonar-error'), true);
+  } finally {
+    button.textContent = 'Connect Sonar';
+    button.disabled = !(state.settings && state.settings.can_connect && state.settings.store.ready
+      && state.settings.sonar_base_url && !(state.settings.sonar && state.settings.sonar.connected));
+  }
+}
+
+async function disconnectSonar() {
+  if (!confirm('Disconnect your Sonar token from this hub? Your panes fall back to the team token.')) return;
+  show($('sonar-disconnect-error'), false);
+  try {
+    const out = await api('/api/v1/settings/sonar', { method: 'DELETE' });
+    if (state.settings) state.settings.sonar = out.sonar;
+    renderSettings();
+    toast('Sonar disconnected');
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    $('sonar-disconnect-error').textContent = (err.payload && err.payload.detail) || ('Could not disconnect: ' + err.message);
+    show($('sonar-disconnect-error'), true);
+  }
+}
+
+async function connectMyMate() {
+  const userInput = $('mymate-user');
+  const passInput = $('mymate-password');
+  const user = userInput.value.trim();
+  const password = passInput.value;
+  show($('mymate-error'), false);
+  if (!user || !password) {
+    $('mymate-error').textContent = 'Enter the email and password you use for MyMate.';
+    show($('mymate-error'), true);
+    return;
+  }
+  const button = $('mymate-save');
+  button.disabled = true;
+  button.textContent = 'Checking…';
+  try {
+    const out = await api('/api/v1/settings/mymate', { method: 'POST', body: { user, password } });
+    passInput.value = '';
+    userInput.value = '';
+    if (state.settings) state.settings.mymate = out.mymate;
+    renderSettings();
+    toast('MyMate connected');
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    $('mymate-error').textContent = (err.payload && err.payload.detail) || ('Could not connect: ' + err.message);
+    show($('mymate-error'), true);
+  } finally {
+    button.textContent = 'Connect MyMate';
+    button.disabled = !(state.settings && state.settings.can_connect && state.settings.store.ready
+      && !(state.settings.mymate && state.settings.mymate.connected));
+  }
+}
+
+async function disconnectMyMate() {
+  if (!confirm('Disconnect your MyMate account from this hub? Your panes fall back to the shared account.')) return;
+  show($('mymate-disconnect-error'), false);
+  try {
+    const out = await api('/api/v1/settings/mymate', { method: 'DELETE' });
+    if (state.settings) state.settings.mymate = out.mymate;
+    renderSettings();
+    toast('MyMate disconnected');
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    $('mymate-disconnect-error').textContent = (err.payload && err.payload.detail) || ('Could not disconnect: ' + err.message);
+    show($('mymate-disconnect-error'), true);
+  }
+}
+
+function connectGoogle() {
+  location.assign('/auth/google/connect');
+}
+
+async function disconnectGoogle() {
+  if (!confirm('Disconnect your Google account from this hub? Calendar and Sheets fall back to the team file.')) return;
+  show($('google-disconnect-error'), false);
+  try {
+    const out = await api('/api/v1/settings/google', { method: 'DELETE' });
+    if (state.settings) state.settings.google = out.google;
+    renderSettings();
+    toast('Google disconnected');
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    $('google-disconnect-error').textContent = (err.payload && err.payload.detail) || ('Could not disconnect: ' + err.message);
+    show($('google-disconnect-error'), true);
   }
 }
 
@@ -1113,6 +1440,24 @@ async function loadMembers() {
     const email = el('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'data-field': 'email', size: '24' });
     email.value = member.email || '';
     row.appendChild(el('td', null, email));
+    // A personal connection belongs to that person: a lead sees only whether it is connected and can
+    // remove it during offboarding. No value ever leaves the hub.
+    const connectionCell = (connected, field) => {
+      const cell = el('td');
+      if (connected) {
+        cell.append(badge('ok', 'connected'));
+        cell.append(el('button', {
+          type: 'button', class: 'link', text: 'disconnect',
+          onclick: () => disconnectMemberConnection(member.handle, field),
+        }));
+      } else {
+        cell.append(el('span', { class: 'muted small', text: '—' }));
+      }
+      return cell;
+    };
+    row.appendChild(connectionCell(member.sonar_connected, 'sonar'));
+    row.appendChild(connectionCell(member.mymate_connected, 'mymate'));
+    row.appendChild(connectionCell(member.google_connected, 'google'));
     const active = el('input', { type: 'checkbox', 'data-field': 'active', 'aria-label': 'Active' });
     active.checked = member.active !== false;
     row.appendChild(el('td', null, active));
@@ -1152,6 +1497,24 @@ async function saveMember(row, member) {
     $('members-error').textContent = (err.payload && err.payload.detail)
       ? err.payload.detail
       : 'Could not save ' + member.handle + ': ' + err.message;
+    show($('members-error'), true);
+  }
+}
+
+const CONNECTION_LABEL = { sonar: 'Sonar', mymate: 'MyMate', google: 'Google' };
+
+async function disconnectMemberConnection(handle, field) {
+  const label = CONNECTION_LABEL[field] || field;
+  if (!confirm('Disconnect ' + handle + '\'s personal ' + label + ' connection from this hub? Their panes fall back to the team account.')) return;
+  try {
+    await api('/api/v1/members/' + encodeURIComponent(handle) + '/connections/' + encodeURIComponent(field), { method: 'DELETE' });
+    await loadRoster();
+    setStatus('Disconnected ' + handle + ' from ' + label + '.');
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    $('members-error').textContent = (err.payload && err.payload.detail)
+      ? err.payload.detail
+      : 'Could not disconnect ' + handle + ': ' + err.message;
     show($('members-error'), true);
   }
 }
@@ -1384,9 +1747,10 @@ function paneRenderCover() {
     ? { title: 'Session ended', body: PANE_EXIT_TEXT.exit, button: 'Start a new session', note: '' }
     : { title: 'Your own agent, your own session',
       body: s && s.shared
-        ? 'The team\'s own agent account, signed in once on the hub, in the same read-only sandbox as every '
-          + 'pane: the checkout is read-only, the secrets are masked and a device write has no credential to '
-          + 'use. Use it when you would rather not spend your own quota.'
+        ? 'The team\'s own agent account, signed in once on the hub, with the hub\'s configured NOC '
+          + 'credentials in read scope: it can read devices, tickets and sheets, and post as you. It holds '
+          + 'no device-write flag or exact-device binding, so a device change still needs a personal pane '
+          + 'with that scope. Use it when you would rather not spend your own quota.'
         : 'A private terminal on the hub, running the team\'s agent CLI in a directory only you can see. '
           + 'Nothing it shows is stored on the hub and no other tech can attach to it.',
       button: 'Open ' + name, note: '' };
@@ -1438,7 +1802,7 @@ function paneBuildTabs() {
       'data-agent': agent.id,
       'data-tone': paneTone(session),
       title: agent.shared
-        ? 'The team account, signed in once on the hub. Runs in the read-only sandbox: no secrets, no device writes.'
+        ? 'The team account, signed in once on the hub. Uses the hub\'s read-only NOC credentials in the sandbox: no device writes.'
         : undefined,
       onclick: () => paneSelect(agent.id, { connect: true }),
     }, ...children));
@@ -1946,12 +2310,22 @@ function boardSelectedRoles(box) {
     .map((input) => input.value);
 }
 
-function boardClose() {
+function boardStreamStop() {
   const stream = state.board.stream;
   state.board.stream = null;
   if (stream) {
     try { stream.close(); } catch (_) { /* already closed */ }
   }
+}
+
+function boardClose() {
+  boardStreamStop();
+  if (window.BoardCanvas) BoardCanvas.destroy();
+  state.board.board = null;
+  state.board.inspector = null;
+  state.board.people = [];
+  state.board.busy = false;
+  state.board.pendingRefresh = false;
 }
 
 async function renderBoard(boardId) {
@@ -1961,6 +2335,8 @@ async function renderBoard(boardId) {
     const data = await api('/api/v1/boards');
     state.board.list = data.boards || [];
     state.board.roles = data.roles || [];
+    state.board.actions = data.actions || [];
+    state.board.templates = data.templates || [];
     if (!state.board.createRolesReady) {
       // The create form's audience boxes are built once, from the roles this hub knows about.
       const scope = $('board-scope');
@@ -1988,6 +2364,9 @@ async function boardLoad() {
   try {
     const data = await api('/api/v1/boards/' + encodeURIComponent(state.board.id));
     state.board.board = data.board || null;
+    if (state.board.inspector && !(state.board.board && state.board.board.nodes.some((node) => node.id === state.board.inspector))) {
+      state.board.inspector = null;
+    }
   } catch (err) {
     if (err.message === 'unauthorized' || err.message === 'not_registered') return;
     if (err.message === 'not_found' || err.message === 'unknown_board') {
@@ -1997,27 +2376,32 @@ async function boardLoad() {
   }
 }
 
-/** One event stream per board: anyone's change refetches the board, so two people see one truth. */
+/** One event stream per board: anyone's change refetches, so two people see one truth. */
 function boardStream() {
-  boardClose();
+  boardStreamStop();
   if (!state.board.id || typeof EventSource === 'undefined') return;
   const stream = new EventSource('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/stream');
   state.board.stream = stream;
   stream.addEventListener('board', async () => {
-    if (state.board.editing) { state.board.pending = true; return; }
+    if (state.board.busy) { state.board.pendingRefresh = true; return; }
     await boardLoad();
     paintBoardList();
     paintBoard();
+  });
+  stream.addEventListener('presence', (message) => {
+    let payload = null;
+    try { payload = JSON.parse(message.data); } catch (_) { return; }
+    const list = payload && Array.isArray(payload.people) ? payload.people : [];
+    state.board.people = list;
+    if (window.BoardCanvas) BoardCanvas.setPresence(list, state.who.handle);
   });
   stream.addEventListener('error', () => { /* the browser reconnects on its own */ });
 }
 
 async function boardSelect(id) {
   if (state.board.id === id) return;
-  state.board.id = id;
-  state.board.editing = null;
-  state.board.pending = false;
   boardClose();
+  state.board.id = id;
   await boardLoad();
   paintBoardList();
   paintBoard();
@@ -2028,16 +2412,20 @@ function paintBoardList() {
   const list = $('board-list');
   if (!list) return;
   clear(list);
-  show($('board-count'), false);
   const count = $('board-count');
-  if (count) { count.textContent = state.board.list.length ? state.board.list.length + ' board' + (state.board.list.length === 1 ? '' : 's') : ''; show(count, state.board.list.length > 0); }
+  const total = state.board.list.length;
+  if (count) {
+    count.textContent = total ? total + ' board' + (total === 1 ? '' : 's') : '';
+    show(count, total > 0);
+  }
   for (const item of state.board.list) {
     list.append(el('button', {
       type: 'button',
       class: 'board-item' + (item.id === state.board.id ? ' active' : ''),
       onclick: () => boardSelect(item.id),
     }, el('span', { class: 'board-item-title', text: item.title }),
-      el('span', { class: 'muted small', text: (item.scope === 'restricted' ? 'Private · ' : '') + (item.site ? item.site + ' · ' : '') + item.cards + (item.cards === 1 ? ' card' : ' cards') + ' · ' + timeAgo(item.updated_at) })));
+      el('span', { class: 'muted small', text: (item.scope === 'restricted' ? 'Private · ' : '')
+        + (item.site ? item.site + ' · ' : '') + (item.items !== undefined ? item.items : item.cards) + ' items · ' + timeAgo(item.updated_at) })));
   }
   // Only a tech or lead has a pane to hand the plan to.
   show($('board-handoff-box'), !!state.board.board && !!state.who && (state.who.role === 'tech' || state.who.role === 'lead'));
@@ -2045,90 +2433,234 @@ function paintBoardList() {
 
 function paintBoard() {
   const board = state.board.board;
-  const columns = $('board-columns');
-  if (!columns) return;
-  clear(columns);
+  const host = $('board-canvas-host');
   show($('board-empty'), !state.board.list.length && !board);
+  show(host, !!board);
   if (!board) {
     $('board-name').textContent = 'No board yet';
     $('board-meta').textContent = 'Pick a board, or make one for the ticket you are working.';
     show($('board-vis'), false);
     show($('board-vis-edit'), false);
     show($('board-vis-panel'), false);
+    show($('board-inspector'), false);
     return;
   }
   $('board-name').textContent = board.title;
   $('board-meta').textContent = (board.site ? board.site + ' · ' : '') + 'started by ' + board.created_by + ' · edited ' + timeAgo(board.updated_at) + ' ago';
-  const badge = $('board-vis');
-  if (badge) {
-    badge.textContent = boardAudienceText(board);
-    badge.className = 'board-badge' + (board.scope === 'restricted' ? ' locked' : '');
-    show(badge, true);
+  const label = $('board-vis');
+  if (label) {
+    label.textContent = boardAudienceText(board);
+    label.className = 'board-badge' + (board.scope === 'restricted' ? ' locked' : '');
+    show(label, true);
   }
   const visEdit = $('board-vis-edit');
   if (visEdit) show(visEdit, !!(board.access && board.access.manage));
-  show($('board-handoff-box'), true);
+  show($('board-handoff-box'), !!state.who && (state.who.role === 'tech' || state.who.role === 'lead'));
 
-  for (const column of board.columns) {
-    const cards = board.cards.filter((card) => card.column === column.id);
-    const list = el('div', { class: 'board-cards' },
-      cards.length ? cards.map((card) => boardCard(card)) : el('p', { class: 'muted small board-none', text: 'Nothing here yet.' }));
-    const box = el('div', { class: 'board-column' },
-      el('div', { class: 'card-head' }, el('h3', null, column.name), el('span', { class: 'muted small', text: String(cards.length) })),
-      list);
-    if (boardCanWrite()) {
-      const input = el('textarea', { class: 'board-input', rows: '2', maxlength: '2000', placeholder: 'Add to "' + column.name.toLowerCase() + '"' });
-      const add = async () => {
-        const text = input.value.trim();
-        if (!text) return;
-        input.value = '';
-        await boardAddCard(column.id, text);
-      };
-      input.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); add(); }
-      });
-      box.append(el('div', { class: 'board-add' }, input, el('button', { type: 'button', class: 'button small', onclick: add }, 'Add')));
+  if (window.BoardCanvas && host) {
+    BoardCanvas.mount(host, {
+      me: state.who.handle,
+      canWrite: boardCanWrite(),
+      actions: state.board.actions,
+      ticketUrl: sonarTicketUrl,
+      onSelect: boardSelectNode,
+      onAdd: boardAddNode,
+      onPatch: boardPatchNode,
+      onConnect: boardConnect,
+      onRun: boardRunNode,
+      onPresence: boardSendPresence,
+      onView: boardSaveView,
+      onBusy: (value) => { state.board.busy = Boolean(value); },
+    });
+    BoardCanvas.setBoard(board, {
+      canWrite: boardCanWrite(),
+      people: state.board.people,
+      editingId: state.board.inspector,
+    });
+  }
+  paintInspector();
+}
+
+/** The right-hand inspector: the one place a node's text, data and action are edited. */
+function paintInspector() {
+  const panel = $('board-inspector');
+  if (!panel) return;
+  const board = state.board.board;
+  const node = board && state.board.inspector ? board.nodes.find((entry) => entry.id === state.board.inspector) : null;
+  if (!board || !node) {
+    panel.hidden = true;
+    panel.replaceChildren();
+    return;
+  }
+  const write = boardCanWrite();
+  const draft = state.board.draft && state.board.draft.id === node.id ? state.board.draft : null;
+  const value = (key, fallback) => (draft && draft[key] !== undefined ? draft[key] : (fallback === undefined ? '' : fallback));
+  const typeLabel = { note: 'Note', ticket: 'Ticket', site: 'Site', action: 'Action', group: 'Lane' }[node.type] || node.type;
+  clear(panel);
+  panel.hidden = false;
+
+  const head = el('div', { class: 'card-head board-inspector-head' },
+    el('h2', null, typeLabel),
+    el('button', { type: 'button', class: 'link', text: 'close', onclick: () => boardSelectNode(null) }));
+  panel.appendChild(head);
+  panel.appendChild(el('p', { class: 'muted small board-inspector-meta', text: node.author + ' · revision ' + node.rev }));
+
+  const title = el('input', { type: 'text', maxlength: '120', placeholder: node.type === 'group' ? 'Lane name' : 'Title (optional)', value: value('title', node.title) });
+  const text = el('textarea', { class: 'board-input', rows: '5', maxlength: '2000', placeholder: 'What did you find, suspect, or do next?' });
+  text.value = value('text', node.text);
+
+  const markEditing = () => {
+    state.board.draft = { id: node.id, title: title.value, text: text.value };
+    // A half-typed sentence does not need a refetch; hold the board still until Save or Cancel.
+    state.board.busy = true;
+    if (state.board.inspectorEditing !== node.id) {
+      state.board.inspectorEditing = node.id;
+      if (window.BoardCanvas) BoardCanvas.setEditing(node.id);
     }
-    columns.append(box);
+  };
+  title.addEventListener('input', markEditing);
+  text.addEventListener('input', markEditing);
+
+  const fields = el('div', { class: 'board-fields' }, title, text);
+  let actionSelect = null;
+  let ticketField = null;
+  let siteField = null;
+  let messageField = null;
+  let actionParams = {};
+
+  if (node.type === 'ticket') {
+    ticketField = el('input', { type: 'text', maxlength: '64', placeholder: 'ticket id, e.g. 123456', value: value('ticket', (node.data && node.data.ticket_id) || '') });
+    ticketField.addEventListener('input', markEditing);
+    fields.appendChild(el('label', { class: 'board-field' }, el('span', { class: 'muted small', text: 'Ticket' }), ticketField));
+  }
+  if (node.type === 'site') {
+    siteField = el('input', { type: 'text', maxlength: '60', placeholder: 'tower site', value: value('site', (node.data && node.data.site) || '') });
+    siteField.addEventListener('input', markEditing);
+    fields.appendChild(el('label', { class: 'board-field' }, el('span', { class: 'muted small', text: 'Site' }), siteField));
+  }
+  if (node.type === 'action') {
+    actionSelect = el('select', { 'aria-label': 'Action' });
+    for (const action of state.board.actions || []) {
+      actionSelect.appendChild(el('option', { value: action.id, text: action.label + ' · ' + action.hint }));
+    }
+    actionSelect.value = value('action', (node.data && node.data.action) || (state.board.actions[0] && state.board.actions[0].id) || '');
+    const current = (state.board.actions || []).find((action) => action.id === actionSelect.value);
+    const params = (node.data && node.data.params) || {};
+    actionParams = {};
+    for (const key of (current && current.params) || []) {
+      const draftValue = draft && draft.params && draft.params[key] !== undefined ? draft.params[key] : params[key];
+      const input = el('input', { type: 'text', maxlength: key === 'message' ? '400' : '64', placeholder: key === 'message' ? 'one short line for the NOC Chat' : key, value: draftValue === undefined || draftValue === null ? '' : draftValue });
+      input.addEventListener('input', markEditing);
+      actionParams[key] = input;
+      fields.appendChild(el('label', { class: 'board-field' }, el('span', { class: 'muted small', text: key }), input));
+    }
+    actionSelect.addEventListener('change', () => {
+      // Keep what is already typed, including this form's params, across the re-render.
+      const params = {};
+      for (const [key, input] of Object.entries(actionParams)) params[key] = input.value;
+      state.board.draft = { id: node.id, title: title.value, text: text.value, action: actionSelect.value, params };
+      paintInspector();
+    });
+    fields.appendChild(el('label', { class: 'board-field' }, el('span', { class: 'muted small', text: 'Action' }), actionSelect));
+    if (current && current.role === 'tech') {
+      fields.appendChild(el('p', { class: 'muted small', text: 'A tech confirms this one; it posts to the NOC Chat when you press Run.' }));
+    }
+  }
+  panel.appendChild(fields);
+
+  if (node.result) {
+    const result = el('div', { class: 'board-inspector-result' + (node.result.ok ? '' : ' bad') });
+    result.append(el('strong', null, node.result.title || (node.result.ok ? 'Done' : 'Failed')),
+      el('p', null, node.result.summary || ''),
+      el('span', { class: 'muted small', text: (node.result.by ? 'by ' + node.result.by + ' · ' : '') + timeAgo(node.result.at) + ' ago' }));
+    panel.appendChild(result);
+  }
+
+  const collect = () => {
+    const patch = { title: title.value, text: text.value };
+    if (ticketField) patch.data = { ticket_id: ticketField.value };
+    if (siteField) patch.data = { site: siteField.value };
+    if (actionSelect) {
+      const params = {};
+      for (const [key, input] of Object.entries(actionParams)) params[key] = input.value;
+      patch.data = { action: actionSelect.value, params };
+    }
+    return patch;
+  };
+
+  if (write) {
+    const save = el('button', { type: 'button', class: 'button small', text: 'Save' });
+    save.addEventListener('click', async () => {
+      save.disabled = true;
+      const ok = await boardPatchNode(node, collect());
+      // Either way the held-back stream updates are released and the fresh node is shown.
+      state.board.draft = null;
+      state.board.inspectorEditing = null;
+      if (window.BoardCanvas) BoardCanvas.setEditing(null);
+      boardEndEditing();
+      paintInspector();
+      save.disabled = false;
+    });
+    const actions = el('div', { class: 'board-inspector-actions' }, save);
+
+    if (node.type === 'group') {
+      const copyName = el('input', { type: 'text', maxlength: '120', placeholder: 'New lane name', value: 'Copy of ' + (node.title || 'lane') });
+      const copy = el('button', { type: 'button', class: 'button small ghost', text: 'Duplicate lane' });
+      copy.addEventListener('click', async () => {
+        copy.disabled = true;
+        await boardDuplicateNode(node, copyName.value.trim() || ('Copy of ' + node.title));
+        copy.disabled = false;
+      });
+      actions.appendChild(copy);
+      panel.appendChild(copyName);
+    } else {
+      const duplicate = el('button', { type: 'button', class: 'button small ghost', text: 'Duplicate' });
+      duplicate.addEventListener('click', () => boardDuplicateNode(node, ''));
+      actions.appendChild(duplicate);
+    }
+
+    const remove = el('button', { type: 'button', class: 'button small ghost board-remove', text: node.type === 'group' ? 'Remove lane' : 'Remove' });
+    remove.addEventListener('click', async () => {
+      const message = node.type === 'group' ? 'Remove this lane and every note in it?' : 'Remove this from the board?';
+      if (!confirm(message)) return;
+      remove.disabled = true;
+      await boardDeleteNode(node);
+    });
+    actions.appendChild(remove);
+    panel.appendChild(actions);
+  } else {
+    panel.appendChild(el('p', { class: 'muted small', text: 'You can read this board, but not change it.' }));
+  }
+
+  if (node.type === 'action') {
+    const run = el('button', { type: 'button', class: 'button small', text: 'Run this action' });
+    run.disabled = !write;
+    run.addEventListener('click', () => boardRunNode(node));
+    panel.appendChild(run);
   }
 }
 
-function boardCard(card) {
-  const editing = state.board.editing === card.id;
-  if (editing) {
-    const text = el('textarea', { class: 'board-input', rows: '3', maxlength: '2000' });
-    text.value = card.text;
-    const save = async () => {
-      const value = text.value.trim();
-      state.board.editing = null;
-      if (!value || value === card.text) return boardRefresh();
-      await boardPatch(card, { text: value });
-    };
-    const cancel = () => { state.board.editing = null; boardRefresh(); };
-    text.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); save(); }
-      if (event.key === 'Escape') { event.preventDefault(); cancel(); }
-    });
-    setTimeout(() => text.focus(), 0);
-    return el('div', { class: 'board-card editing' }, text,
-      el('div', { class: 'board-card-actions' },
-        el('button', { type: 'button', class: 'button small', onclick: save }, 'Save'),
-        el('button', { type: 'button', class: 'button small ghost', onclick: cancel }, 'Cancel')));
+function boardSelectNode(node) {
+  const id = node ? node.id : null;
+  if (state.board.inspector !== id) {
+    state.board.draft = null;
+    state.board.inspectorEditing = null;
+    if (window.BoardCanvas) BoardCanvas.setEditing(null);
+    boardEndEditing();
   }
-  const node = el('div', { class: 'board-card' },
-    el('p', { class: 'board-card-text', text: card.text }),
-    el('div', { class: 'board-card-meta' },
-      el('span', { class: 'muted small', text: card.author + ' · ' + timeAgo(card.updated_at) + ' ago' + (card.updated_by !== card.author ? ' · edited by ' + card.updated_by : '') })));
-  if (boardCanWrite()) {
-    node.append(el('div', { class: 'board-card-actions' },
-      el('button', { type: 'button', class: 'button small ghost', onclick: () => { state.board.editing = card.id; paintBoard(); } }, 'Edit'),
-      el('button', { type: 'button', class: 'button small ghost', onclick: () => boardDelete(card) }, 'Remove')));
-  }
-  return node;
+  state.board.inspector = id;
+  paintInspector();
+}
+
+/** After an inspector edit or a drag: let the held-back stream updates through. */
+function boardEndEditing() {
+  state.board.busy = false;
+  const pending = state.board.pendingRefresh;
+  state.board.pendingRefresh = false;
+  if (pending) boardRefresh();
 }
 
 async function boardRefresh() {
-  // The sidebar shows card counts and edit times, so a change has to refresh it too.
   try {
     const data = await api('/api/v1/boards');
     state.board.list = data.boards || [];
@@ -2136,51 +2668,137 @@ async function boardRefresh() {
   await boardLoad();
   paintBoardList();
   paintBoard();
-  if (state.board.pending) {
-    state.board.pending = false;
-    await boardLoad();
-    paintBoard();
-  }
 }
 
-async function boardAddCard(column, text) {
-  try {
-    await api('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/cards', { method: 'POST', body: { column, text } });
-    await boardRefresh();
-  } catch (err) {
-    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
-    toast('Card not saved: ' + err.message);
-    await boardRefresh();
+async function boardAddNode(input) {
+  if (!state.board.id) return;
+  const body = Object.assign({}, input);
+  if (body.type === 'group' && !body.title) body.title = 'New lane';
+  if (body.type === 'ticket') {
+    body.title = body.title || 'Ticket';
+    body.data = { ticket_id: '' };
   }
-}
-
-async function boardPatch(card, body) {
+  if (body.type === 'site') {
+    body.title = body.title || 'Site';
+    body.data = { site: '' };
+  }
+  if (body.type === 'action') {
+    const first = (state.board.actions || [])[0];
+    body.data = { action: first ? first.id : '', params: {} };
+  }
   try {
-    await api('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/cards/' + encodeURIComponent(card.id), {
-      method: 'PATCH',
-      body: Object.assign({ rev: card.rev + 1 }, body),
-    });
-    await boardRefresh();
-  } catch (err) {
-    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
-    if (err.message === 'stale' || err.message === 'claimed') {
-      toast('Someone edited that card first; showing their version');
-    } else {
-      toast('Not saved: ' + err.message);
+    const out = await api('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/nodes', { method: 'POST', body });
+    if (out.node) {
+      state.board.inspector = out.node.id;
+      state.board.draft = null;
+      if (window.BoardCanvas) BoardCanvas.select(out.node.id);
     }
     await boardRefresh();
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    toast(err.message === 'text_required' ? 'Give it a line of text first' : 'Not added: ' + err.message);
   }
 }
 
-async function boardDelete(card) {
+/** One write path for the inspector, a drag, a lane drop and a resize. */
+async function boardPatchNode(node, patch) {
+  if (!node || !state.board.id) return false;
+  const body = Object.assign({ rev: node.rev + 1 }, patch);
   try {
-    await api('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/cards/' + encodeURIComponent(card.id) + '?rev=' + (card.rev + 1), { method: 'DELETE' });
+    await api('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/nodes/' + encodeURIComponent(node.id), { method: 'PATCH', body });
     await boardRefresh();
+    return true;
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return false;
+    if (err.message === 'stale') toast('Someone edited that first; showing their version');
+    else toast('Not saved: ' + err.message);
+    await boardRefresh();
+    return false;
+  }
+}
+
+async function boardDeleteNode(node) {
+  if (!node) return;
+  try {
+    await api('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/nodes/' + encodeURIComponent(node.id) + '?rev=' + (node.rev + 1), { method: 'DELETE' });
+    state.board.inspector = null;
+    state.board.draft = null;
+    await boardRefresh();
+    toast('Removed');
   } catch (err) {
     if (err.message === 'unauthorized' || err.message === 'not_registered') return;
     toast('Not removed: ' + err.message);
     await boardRefresh();
   }
+}
+
+async function boardDuplicateNode(node, title) {
+  if (!node) return;
+  try {
+    const out = await api('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/nodes/' + encodeURIComponent(node.id) + '/duplicate', {
+      method: 'POST',
+      body: title ? { title, dx: 380, dy: 0 } : { dx: 40, dy: 40 },
+    });
+    if (out.node) {
+      state.board.inspector = out.node.id;
+      state.board.draft = null;
+      if (window.BoardCanvas) BoardCanvas.select(out.node.id);
+    }
+    await boardRefresh();
+    toast(Array.isArray(out.copied) && out.copied.length ? 'Lane copied with ' + out.copied.length + ' notes' : 'Copied');
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    toast('Not copied: ' + err.message);
+  }
+}
+
+async function boardConnect(from, to) {
+  if (!from || !to || from.id === to.id) return;
+  try {
+    await api('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/edges', { method: 'POST', body: { from: from.id, to: to.id } });
+    await boardRefresh();
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    toast(err.message === 'edge_exists' ? 'Those two are already linked' : 'Not linked: ' + err.message);
+  }
+}
+
+async function boardRunNode(node) {
+  if (!node || !state.board.id) return;
+  try {
+    const out = await api('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/nodes/' + encodeURIComponent(node.id) + '/run', { method: 'POST' });
+    if (out.node) {
+      const current = state.board.board && state.board.board.nodes.find((entry) => entry.id === node.id);
+      if (current) current.result = out.node.result;
+    }
+    paintInspector();
+    toast(out.result && out.result.summary ? out.result.summary : 'Action ran');
+    await boardRefresh();
+  } catch (err) {
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    toast('Could not run: ' + err.message);
+  }
+}
+
+let boardPresenceBusy = false;
+function boardSendPresence(payload) {
+  if (!state.board.id || boardPresenceBusy) return;
+  boardPresenceBusy = true;
+  api('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/presence', { method: 'POST', body: payload })
+    .then((out) => {
+      if (out && Array.isArray(out.people)) {
+        state.board.people = out.people;
+        if (window.BoardCanvas) BoardCanvas.setPresence(out.people, state.who.handle);
+      }
+    })
+    .catch(() => { /* a dropped cursor frame is not worth a toast */ })
+    .finally(() => { boardPresenceBusy = false; });
+}
+
+function boardSaveView(view) {
+  if (!state.board.id) return;
+  api('/api/v1/boards/' + encodeURIComponent(state.board.id) + '/view', { method: 'PATCH', body: view })
+    .catch(() => { /* the next pan will try again */ });
 }
 
 /** The plan file goes into this person's own pane workspace; the agent reads it from there. */
@@ -2212,14 +2830,25 @@ async function boardHandoff(copyOnly) {
 }
 
 // ---------------------------------------------------------------------------
-// Arcade: three canvas games in the page, one leaderboard per game on the hub
+// Arcade: four canvas games in the page, one ladder per game on the hub
 // ---------------------------------------------------------------------------
 
 async function renderArcade() {
   if (typeof Arcade === 'undefined') return;
-  Arcade.start($('view-arcade'), arcadeSubmit);
+  Arcade.start($('view-arcade'), arcadeSubmit, api, toast);
+  bindArcadeHall();
   if (!state.arcade) await loadArcade();
   paintArcade();
+}
+
+/** The arcade and the Hall of Fame are two rooms off the same payload; each jumps to the other. */
+function bindArcadeHall() {
+  for (const id of ['arcade-hall-link', 'arcade-hall-open']) {
+    const button = $(id);
+    if (!button || button.dataset.bound === '1') continue;
+    button.dataset.bound = '1';
+    button.addEventListener('click', () => setView('leaderboard'));
+  }
 }
 
 async function loadArcade() {
@@ -2250,29 +2879,243 @@ async function arcadeSubmit(game, score) {
   }
 }
 
+function arcadeNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n.toLocaleString('en-US') : '—';
+}
+
+function arcadeInitial(handle) {
+  const clean = String(handle || '?').replace(/[^A-Za-z0-9]/g, '');
+  return (clean.slice(0, 2) || '??').toUpperCase();
+}
+
 function paintArcade() {
   const data = state.arcade;
   if (!data) return;
-  const me = (state.who && state.who.handle) || '';
-  // The pane owns its tabs, header and bests; the console only draws the shared leaderboard.
+  // The pane owns its tabs and header bests; the console draws the teaser that leads to the Hall.
   if (window.Arcade) Arcade.board(data);
-  const boards = $('arcade-boards');
-  if (!boards) return;
-  clear(boards);
-  let any = false;
-  for (const game of data.games) {
-    if (!game.leaderboard || !game.leaderboard.length) continue;
-    any = true;
-    boards.append(el('h3', null, game.name));
-    boards.append(el('table', { class: 'table arcade-table' },
-      el('thead', null, el('tr', null, el('th', null, '#'), el('th', null, 'Who'), el('th', null, 'Best'), el('th', null, 'Runs'))),
-      el('tbody', null, game.leaderboard.map((row, index) => el('tr', { class: row.handle === me ? 'mine' : null },
-        el('td', null, String(index + 1)),
-        el('td', null, row.handle),
-        el('td', null, String(row.best)),
-        el('td', null, String(row.plays)))))));
+  paintArcadeTeaser(data);
+}
+
+function paintArcadeTeaser(data) {
+  const me = (state.who && state.who.handle) || '';
+  const ladder = data.duel && Array.isArray(data.duel.ladder) ? data.duel.ladder : [];
+  const title = $('arcade-hall-title');
+  const copy = $('arcade-hall-text');
+  if (title) {
+    title.textContent = ladder.length
+      ? ladder[0].handle + ' leads the Packet Duel ladder'
+      : 'The board is empty';
   }
-  show($('arcade-empty'), !any);
+  if (copy) {
+    copy.textContent = ladder.length
+      ? 'Best runs, duel records and every recent finish live one room over.'
+      : 'Play something and the first name goes up. The Hall has every ladder and every recent run.';
+  }
+  const box = $('arcade-hall-top');
+  if (!box) return;
+  clear(box);
+  for (const [index, row] of ladder.slice(0, 3).entries()) {
+    box.append(el('div', { class: 'arcade-hall-row' + (row.handle === me ? ' mine' : '') },
+      el('span', { class: 'arcade-rank' + (index === 0 ? ' top' : ''), text: '#' + (index + 1) }),
+      el('span', { class: 'arcade-avatar', text: arcadeInitial(row.handle) }),
+      el('span', { class: 'arcade-who' },
+        el('strong', { text: row.handle }),
+        el('span', { class: 'muted small', text: row.wins + '-' + row.losses + '-' + row.draws + ' · best streak ' + row.best_streak })),
+      el('span', { class: 'arcade-score', text: row.wins + 'W' })));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Hall of Fame: the arcade's scoreboard as its own room
+// ---------------------------------------------------------------------------
+
+function hallGame(id) {
+  const data = state.arcade || {};
+  if (id === 'duel') {
+    const duel = data.duel || {};
+    return {
+      id: 'duel', name: 'Packet Duel', kind: 'duel', unit: 'wins',
+      rows: Array.isArray(duel.ladder) ? duel.ladder : [],
+      mine: duel.mine || null,
+      matches: Number(duel.matches) || 0,
+      players: Number(duel.players) || (Array.isArray(duel.ladder) ? duel.ladder.length : 0),
+    };
+  }
+  const game = (Array.isArray(data.games) ? data.games : []).find((entry) => entry.id === id) || {};
+  return {
+    id, name: game.name || id, kind: 'solo', unit: game.unit || 'points',
+    rows: Array.isArray(game.leaderboard) ? game.leaderboard : [],
+    mine: { best: game.my_best === undefined ? null : game.my_best, plays: Number(game.my_plays) || 0 },
+    players: Number(game.players) || 0,
+    runs: Number(game.runs) || 0,
+  };
+}
+
+async function renderLeaderboard() {
+  bindHallTabs();
+  // A duel just finished elsewhere may have moved the ladder: read it fresh on every visit.
+  await loadArcade();
+  paintHall();
+}
+
+function bindHallTabs() {
+  for (const tab of document.querySelectorAll('[data-hall-game]')) {
+    if (tab.dataset.bound === '1') continue;
+    tab.dataset.bound = '1';
+    tab.addEventListener('click', () => {
+      state.hall = tab.dataset.hallGame;
+      paintHall();
+    });
+  }
+}
+
+function paintHall() {
+  const data = state.arcade;
+  if (!data) return;
+  const stats = data.stats || {};
+  const statsBox = $('hall-stats');
+  if (statsBox) {
+    clear(statsBox);
+    for (const [label, value] of [
+      ['Players', stats.players], ['Runs', stats.runs], ['Duels', stats.duels], ['Games', (data.games || []).length],
+    ]) {
+      statsBox.append(el('div', { class: 'hall-stat' },
+        el('b', { text: arcadeNumber(Number(value) || 0) }), el('span', { text: label })));
+    }
+  }
+  paintHallYou(data);
+  paintHallRecent(data);
+
+  const game = hallGame(state.hall);
+  for (const tab of document.querySelectorAll('[data-hall-game]')) {
+    tab.setAttribute('aria-selected', tab.dataset.hallGame === game.id ? 'true' : 'false');
+  }
+  const me = (state.who && state.who.handle) || '';
+  const title = $('hall-board-title');
+  const note = $('hall-board-note');
+  if (title) title.textContent = game.kind === 'duel' ? 'Packet Duel · ladder' : game.name + ' · best runs';
+  if (note) {
+    note.textContent = game.kind === 'duel'
+      ? game.players + ' players · ' + game.matches + ' matches'
+      : game.players + ' players · ' + game.runs + ' runs';
+  }
+
+  const podium = $('hall-podium');
+  const board = $('hall-board');
+  const empty = $('hall-empty');
+  if (!podium || !board) return;
+  clear(podium);
+  clear(board);
+  if (!game.rows.length) {
+    show(podium, false);
+    show(board, false);
+    show(empty, true);
+    return;
+  }
+  show(empty, false);
+  show(podium, true);
+  for (const [index, row] of game.rows.slice(0, 3).entries()) {
+    podium.append(el('div', { class: 'hall-step rank-' + (index + 1) + (row.handle === me ? ' mine' : '') },
+      el('span', { class: 'hall-step-rank', text: '#' + (index + 1) }),
+      el('span', { class: 'hall-step-avatar', text: arcadeInitial(row.handle) }),
+      el('strong', { class: 'hall-step-name', text: row.handle }),
+      el('b', { class: 'hall-step-value', text: game.kind === 'duel' ? row.wins + ' wins' : arcadeNumber(row.best) }),
+      el('span', { class: 'hall-step-meta', text: game.kind === 'duel'
+        ? row.wins + '–' + row.losses + '–' + row.draws + ' · streak ' + row.best_streak
+        : row.plays + (row.plays === 1 ? ' run' : ' runs') })));
+  }
+
+  const rest = game.rows.slice(3);
+  const mineInRows = game.rows.some((row) => row.handle === me);
+  if (rest.length) {
+    show(board, true);
+    board.append(hallTable(rest, me, game.kind, 4));
+  } else {
+    show(board, false);
+  }
+  if (!mineInRows && me) {
+    const mine = game.mine;
+    const played = game.kind === 'duel'
+      ? mine && (mine.wins + mine.losses + mine.draws) > 0
+      : mine && mine.best !== null && mine.best !== undefined;
+    if (played) {
+      board.append(el('p', { class: 'hall-mine' },
+        el('span', { text: 'Your line: ' }),
+        game.kind === 'duel'
+          ? mine.wins + 'W · ' + mine.losses + 'L · ' + mine.draws + 'D · best streak ' + mine.best_streak
+          : 'best ' + arcadeNumber(mine.best) + ' ' + game.unit + ' · ' + mine.plays + ' runs',
+        el('span', { class: 'muted small', text: ' — outside the top rows here.' })));
+      show(board, true);
+    }
+  }
+}
+
+function hallTable(rows, me, kind, startRank) {
+  const table = el('table', { class: 'hall-table' });
+  const head = el('tr');
+  const columns = kind === 'duel'
+    ? ['#', 'Player', 'Wins', 'W–L–D', 'Streak', 'Last match']
+    : ['#', 'Player', 'Best', 'Runs', 'Last run'];
+  for (const column of columns) head.append(el('th', null, column));
+  table.append(el('thead', null, head));
+  const body = el('tbody');
+  rows.forEach((row, index) => {
+    const tr = el('tr', { class: row.handle === me ? 'mine' : null });
+    tr.append(el('td', { class: 'hall-table-rank', text: '#' + (startRank + index) }));
+    tr.append(el('td', null, el('span', { class: 'hall-table-who' },
+      el('span', { class: 'arcade-avatar', text: arcadeInitial(row.handle) }),
+      el('strong', { text: row.handle }))));
+    if (kind === 'duel') {
+      tr.append(el('td', { class: 'num', text: String(row.wins) }));
+      tr.append(el('td', { class: 'mono', text: row.wins + '–' + row.losses + '–' + row.draws }));
+      tr.append(el('td', { class: 'mono', text: row.streak + ' / ' + row.best_streak }));
+    } else {
+      tr.append(el('td', { class: 'num', text: arcadeNumber(row.best) }));
+      tr.append(el('td', { class: 'mono', text: String(row.plays) }));
+    }
+    tr.append(el('td', { class: 'muted small', text: row.last ? timeAgo(row.last) + ' ago' : '—' }));
+    body.append(tr);
+  });
+  table.append(body);
+  return table;
+}
+
+function paintHallYou(data) {
+  const box = $('hall-you');
+  if (!box) return;
+  clear(box);
+  box.append(el('h3', null, 'Your line'));
+  const rows = (data.games || []).filter((game) => game.id !== 'duel').map((game) => [game.name,
+    game.my_best === null || game.my_best === undefined ? '—' : arcadeNumber(game.my_best),
+    game.my_plays ? game.my_plays + ' runs' : 'not played']);
+  const duel = data.duel && data.duel.mine ? data.duel.mine : null;
+  rows.push(['Packet Duel',
+    duel && duel.wins + duel.losses + duel.draws > 0 ? duel.wins + 'W · ' + duel.losses + 'L' : '—',
+    duel && duel.best_streak ? 'best streak ' + duel.best_streak : 'not played']);
+  for (const [name, value, meta] of rows) {
+    box.append(el('div', { class: 'hall-you-row' },
+      el('span', { class: 'hall-you-name', text: name }),
+      el('b', { text: value }),
+      el('span', { class: 'muted small', text: meta })));
+  }
+}
+
+function paintHallRecent(data) {
+  const list = $('hall-recent');
+  if (!list) return;
+  clear(list);
+  const recent = Array.isArray(data.recent) ? data.recent : [];
+  const names = new Map((data.games || []).map((game) => [game.id, game.name]));
+  for (const run of recent) {
+    list.append(el('li', { class: 'hall-recent-row' },
+      el('span', { class: 'arcade-avatar', text: arcadeInitial(run.handle) }),
+      el('span', { class: 'hall-recent-who' }, el('strong', { text: run.handle }),
+        el('span', { class: 'muted small', text: names.get(run.game) || run.game })),
+      el('b', { class: 'hall-recent-score', text: arcadeNumber(run.score) }),
+      el('span', { class: 'hall-recent-when', text: timeAgo(run.at) })));
+  }
+  show($('hall-recent-empty'), recent.length === 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -2295,6 +3138,7 @@ function startToken(value) {
       email: payload.email || '',
       service: payload.service,
       service_ok: payload.service_ok,
+      sonar_base_url: payload.sonar_base_url || '',
     };
     showApp();
     setView('overview');
@@ -2431,6 +3275,14 @@ document.addEventListener('DOMContentLoaded', () => {
   $('claim-ticket').addEventListener('keydown', (event) => { if (event.key === 'Enter') claim(); });
   $('handoff-button').addEventListener('click', handoff);
   $('token-button').addEventListener('click', issueToken);
+  $('sonar-save').addEventListener('click', connectSonar);
+  $('sonar-token').addEventListener('keydown', (event) => { if (event.key === 'Enter') connectSonar(); });
+  $('sonar-disconnect').addEventListener('click', disconnectSonar);
+  $('mymate-save').addEventListener('click', connectMyMate);
+  $('mymate-password').addEventListener('keydown', (event) => { if (event.key === 'Enter') connectMyMate(); });
+  $('mymate-disconnect').addEventListener('click', disconnectMyMate);
+  $('google-connect').addEventListener('click', connectGoogle);
+  $('google-disconnect').addEventListener('click', disconnectGoogle);
   $('member-add').addEventListener('click', addMember);
   $('member-name').addEventListener('keydown', (event) => { if (event.key === 'Enter') addMember(); });
   $('token-handle').addEventListener('keydown', (event) => { if (event.key === 'Enter') issueToken(); });

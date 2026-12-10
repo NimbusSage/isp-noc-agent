@@ -813,10 +813,10 @@ test('batch skill allow list = the AGENTS.md ticket-workflow skills plus the ski
   const allowed = new Set(rules.slice(1).map((r) => r.resource));
   const project = new Set(fs.readdirSync(path.join(repo, '.opencode', 'skills')).filter((n) => fs.existsSync(path.join(repo, '.opencode', 'skills', n, 'SKILL.md'))));
   const named = (text) => new Set([...text.matchAll(/`([a-z0-9-]+)`/g)].map((m) => m[1]).filter((n) => project.has(n)));
-  const agentsMd = fs.readFileSync(path.join(repo, 'AGENTS.md'), 'utf8');
-  const workflow = agentsMd.slice(agentsMd.indexOf('## Ticket Processing Workflow'), agentsMd.indexOf('## Network device access'));
-  const want = new Set(named(workflow));
-  assert.ok(want.size >= 10, 'the workflow section was found');
+  // The procedure moved out of AGENTS.md into this skill; the allow list follows the skill.
+  const workflow = fs.readFileSync(path.join(repo, '.opencode', 'skills', 'ticket-processing', 'SKILL.md'), 'utf8');
+  const want = new Set(['ticket-processing', ...named(workflow)]);
+  assert.ok(want.size >= 10, 'the ticket-processing skill was found');
   for (const s of [...want]) for (const n of named(fs.readFileSync(path.join(repo, '.opencode', 'skills', s, 'SKILL.md'), 'utf8'))) want.add(n);
   assert.deepEqual([...allowed].sort(), [...want].sort());
 });
@@ -1068,7 +1068,7 @@ fs.writeFileSync(out, JSON.stringify({ prompt, batch: JSON.parse(fs.readFileSync
     assert.equal(/Ticket facts: before this run the server fetched/.test(seen.prompt), expectFacts, script);
     assert.equal(Boolean(seen.batch[0].facts), expectFacts);
     assert.equal(seen.batch[0].ticket_id, '424242');
-    assert.match(seen.prompt, /load it once with the skill tool/);
+    assert.match(seen.prompt, /load it once with your harness's skill loader/);
     assert.match(fs.readFileSync(path.join(s.logs, 'webhook.log'), 'utf8'), expectFacts ? /Ticket facts added/ : /Ticket facts unavailable/);
   }
 });
@@ -2204,7 +2204,8 @@ test('the arcade takes scores from any signed-in role and refuses nonsense', asy
   const empty = await api(s, 'GET', '/api/v1/arcade', { token: tokens.vic.token });
   assert.equal(empty.status, 200);
   const view = await empty.json();
-  assert.equal(view.games.length, 3, 'the three games');
+  assert.equal(view.games.length, 4, 'the four games');
+  assert.ok(view.games.some((game) => game.id === 'duel'), 'Packet Duel is listed');
   for (const game of view.games) assert.ok(Array.isArray(game.leaderboard));
 
   const send = (token, body) => api(s, 'POST', '/api/v1/arcade/score', { token, body });
@@ -2289,4 +2290,324 @@ test('a board is shared, the newer revision wins, and the plan lands in the pane
 
   assert.equal((await asTech('GET', '/api/v1/boards/doesnotexist')).status, 404);
   assert.equal((await asTech('POST', '/api/v1/boards/nope/handoff')).status, 404);
+});
+
+test('settings: a member connects a verified Sonar token, and offboarding removes it', async () => {
+  const { d, pack, tokens } = teamCase();
+  // The settings path binds the token to the roster email, so these members need one.
+  fs.writeFileSync(path.join(pack, 'team.json'), JSON.stringify({
+    version: 1,
+    members: {
+      ada: { name: 'Ada Lead', role: 'lead', active: true, email: 'ada@example.com' },
+      tom: { name: 'Tom Tech', role: 'tech', active: true, email: 'tom@example.com' },
+      vic: { name: 'Vic Viewer', role: 'viewer', active: true, email: 'vic@example.com' },
+      gone: { name: 'Gone Away', role: 'tech', active: false, email: 'gone@example.com' },
+    },
+    pools: {},
+  }));
+
+  const TOM = 'sonar_tom_' + 'a'.repeat(30);
+  const ADA = 'sonar_ada_' + 'b'.repeat(30);
+  const seen = [];
+  const sonar = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      seen.push({ auth: req.headers.authorization, body });
+      const auth = String(req.headers.authorization || '');
+      let me = null;
+      if (auth === 'Bearer ' + TOM) me = { id: 7, name: 'Tom Tech', username: 'tom', email_address: 'tom@example.com' };
+      if (auth === 'Bearer ' + ADA) me = { id: 1, name: 'Ada Lead', username: 'ada', email_address: 'ada@example.com' };
+      if (!me) { res.writeHead(401); res.end('{}'); return; }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: { me } }));
+    });
+  });
+  await new Promise((resolve) => sonar.listen(0, '127.0.0.1', resolve));
+  const sonarPort = sonar.address().port;
+  const s = await startServer({
+    NOC_SITE_PACK_DIR: pack,
+    SONAR_BASE_URL: `http://127.0.0.1:${sonarPort}`,
+    NOC_MCP_PASSPHRASE: 'test-member-passphrase',
+    NOC_MEMBER_SECRETS_ENC: path.join(d.dir, 'member-secrets.enc'),
+  }, { d });
+
+  try {
+    const before = await (await api(s, 'GET', '/api/v1/settings', { token: tokens.tom.token })).json();
+    assert.equal(before.handle, 'tom');
+    assert.equal(before.email, 'tom@example.com');
+    assert.equal(before.store.ready, true);
+    assert.equal(before.sonar.connected, false);
+    assert.equal(before.sonar_base_url, `http://127.0.0.1:${sonarPort}`);
+    assert.equal(before.shared.some((item) => item.key === 'devices'), true, 'the page lists hub-provided services');
+
+    assert.equal((await api(s, 'POST', '/api/v1/settings/sonar', { token: tokens.vic.token, body: { token: TOM } })).status, 403,  // secret-scan:allow(fake token fixture for an offline test)
+      'a viewer cannot connect a working token');
+    assert.equal((await api(s, 'POST', '/api/v1/settings/sonar', { token: tokens.tom.token, body: { token: 'short' } })).status, 400);  // secret-scan:allow(invalid token fixture for an offline test)
+
+    const mismatch = await api(s, 'POST', '/api/v1/settings/sonar', { token: tokens.tom.token, body: { token: ADA } });
+    assert.equal(mismatch.status, 403);
+    assert.equal((await mismatch.json()).error, 'token_email_mismatch', 'a colleague\'s token is refused');
+
+    const saved = await api(s, 'POST', '/api/v1/settings/sonar', { token: tokens.tom.token, body: { token: TOM } });
+    assert.equal(saved.status, 200);
+    const savedBody = await saved.json();
+    assert.equal(savedBody.sonar.connected, true);
+    assert.equal(savedBody.sonar.email, 'tom@example.com');
+    assert.equal(JSON.stringify(savedBody).includes(TOM), false, 'the response never echoes the token');
+    assert.equal(s.stdout().includes(TOM) || s.stderr().includes(TOM), false, 'the token never reaches a log');
+
+    const file = path.join(d.dir, 'member-secrets.enc');
+    assert.equal(fs.existsSync(file), true);
+    assert.equal(fs.readFileSync(file, 'utf8').includes(TOM), false, 'the store is encrypted at rest');
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+
+    const members = await (await api(s, 'GET', '/api/v1/members', { token: tokens.ada.token })).json();
+    assert.equal(members.members.find((member) => member.handle === 'tom').sonar_connected, true);
+    assert.equal(JSON.stringify(members).includes(TOM), false, 'a lead sees presence, not the token');
+
+    assert.equal((await api(s, 'DELETE', '/api/v1/members/tom/connections/sonar', { token: tokens.tom.token })).status, 403,
+      'only a lead disconnects someone else');
+    assert.equal((await api(s, 'DELETE', '/api/v1/members/tom/connections/sonar', { token: tokens.ada.token })).status, 200);
+    const after = await (await api(s, 'GET', '/api/v1/settings', { token: tokens.tom.token })).json();
+    assert.equal(after.sonar.connected, false, 'the lead removed the hub copy');
+  } finally {
+    await s.stop();
+    await new Promise((resolve) => sonar.close(resolve));
+    fs.rmSync(d.dir, { recursive: true, force: true });
+  }
+});
+
+test('settings: MyMate credentials are verified by a real login and scoped to that member', async () => {
+  const { d, pack, tokens } = teamCase();
+  fs.writeFileSync(path.join(pack, 'team.json'), JSON.stringify({
+    version: 1,
+    members: {
+      ada: { name: 'Ada Lead', role: 'lead', active: true, email: 'ada@example.com' },
+      tom: { name: 'Tom Tech', role: 'tech', active: true, email: 'tom@example.com' },
+      vic: { name: 'Vic Viewer', role: 'viewer', active: true, email: 'vic@example.com' },
+    },
+    pools: {},
+  }));
+  const mymate = http.createServer((req, res) => {
+    if (req.url === '/sanctum/csrf-cookie') {
+      res.writeHead(200, { 'set-cookie': ['XSRF-TOKEN=abc; Path=/'], 'content-type': 'application/json' });
+      res.end('{}');
+      return;
+    }
+    if (req.url === '/login') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        let input = {};
+        try { input = JSON.parse(body || '{}'); } catch (_) { /* bad body */ }
+        if (input.email === 'tom@example.com' && input.password === 'good-mymate-pass') {
+          res.writeHead(200, { 'set-cookie': ['laravel_session=s1; Path=/'], 'content-type': 'application/json' });
+          res.end('{"id":7}');
+        } else {
+          res.writeHead(422, { 'content-type': 'application/json' });
+          res.end('{"message":"bad credentials"}');
+        }
+      });
+      return;
+    }
+    if (req.url === '/api/system-status') {
+      const ok = String(req.headers.cookie || '').includes('laravel_session=s1');
+      res.writeHead(ok ? 200 : 401, { 'content-type': 'application/json' });
+      res.end(ok ? '[]' : '{}');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mymate.listen(0, '127.0.0.1', resolve));
+  const mymatePort = mymate.address().port;
+  const s = await startServer({
+    NOC_SITE_PACK_DIR: pack,
+    MYMATE_URL: `http://127.0.0.1:${mymatePort}`,
+    NOC_MCP_PASSPHRASE: 'test-member-passphrase',
+    NOC_MEMBER_SECRETS_ENC: path.join(d.dir, 'member-secrets.enc'),
+  }, { d });
+
+  try {
+    const before = await (await api(s, 'GET', '/api/v1/settings', { token: tokens.tom.token })).json();
+    assert.equal(before.mymate.connected, false);
+
+    const wrong = await api(s, 'POST', '/api/v1/settings/mymate', {
+      token: tokens.tom.token, body: { user: 'tom@example.com', password: 'wrong' }, // secret-scan:allow(fake wrong-password fixture for an offline test)
+    });
+    assert.equal(wrong.status, 400);
+
+    const someoneElse = await api(s, 'POST', '/api/v1/settings/mymate', {
+      token: tokens.tom.token, body: { user: 'ada@example.com', password: 'good-mymate-pass' }, // secret-scan:allow(fake credential fixture for an offline test)
+    });
+    assert.equal(someoneElse.status, 403, 'a tech cannot attach another person\'s MyMate account');
+
+    const saved = await api(s, 'POST', '/api/v1/settings/mymate', {
+      token: tokens.tom.token, body: { user: 'tom@example.com', password: 'good-mymate-pass' }, // secret-scan:allow(fake credential fixture for an offline test)
+    });
+    assert.equal(saved.status, 200);
+    const savedBody = await saved.json();
+    assert.equal(savedBody.mymate.connected, true);
+    assert.equal(savedBody.mymate.user, 'tom@example.com');
+    assert.equal(JSON.stringify(savedBody).includes('good-mymate-pass'), false, 'the password is never returned');
+    assert.equal(s.stdout().includes('good-mymate-pass') || s.stderr().includes('good-mymate-pass'), false, 'never logged');
+
+    const after = await (await api(s, 'GET', '/api/v1/settings', { token: tokens.tom.token })).json();
+    assert.equal(after.mymate.connected, true);
+    const members = await (await api(s, 'GET', '/api/v1/members', { token: tokens.ada.token })).json();
+    assert.equal(members.members.find((member) => member.handle === 'tom').mymate_connected, true);
+
+    const asViewer = await api(s, 'POST', '/api/v1/settings/mymate', {
+      token: tokens.vic.token, body: { user: 'tom@example.com', password: 'good-mymate-pass' }, // secret-scan:allow(fake credential fixture for an offline test)
+    });
+    assert.equal(asViewer.status, 403);
+
+    assert.equal((await api(s, 'DELETE', '/api/v1/members/tom/connections/mymate', { token: tokens.ada.token })).status, 200);
+    const cleared = await (await api(s, 'GET', '/api/v1/settings', { token: tokens.tom.token })).json();
+    assert.equal(cleared.mymate.connected, false);
+  } finally {
+    await s.stop();
+    await new Promise((resolve) => mymate.close(resolve));
+    fs.rmSync(d.dir, { recursive: true, force: true });
+  }
+});
+
+test('settings: Google consent stores the member refresh token and can be revoked', async () => {
+  const { d, pack, tokens } = teamCase();
+  fs.writeFileSync(path.join(pack, 'team.json'), JSON.stringify({
+    version: 1,
+    members: {
+      ada: { name: 'Ada Lead', role: 'lead', active: true, email: 'ada@example.com' },
+      tom: { name: 'Tom Tech', role: 'tech', active: true, email: 'tom@example.com' },
+      vic: { name: 'Vic Viewer', role: 'viewer', active: true, email: 'vic@example.com' },
+    },
+    pools: {},
+  }));
+  const CLIENT = 'test-client-id';
+  const SESSION_SECRET = 'session-secret-' + 's'.repeat(40);
+  let tokenHits = 0;
+  const google = http.createServer((req, res) => {
+    if (req.url === '/token') {
+      tokenHits += 1;
+      const now = Math.floor(Date.now() / 1000);
+      const payload = {
+        iss: 'https://accounts.google.com', aud: CLIENT, exp: now + 3600,
+        email: 'tom@example.com', email_verified: true, hd: 'example.com',
+      };
+      const idToken = 'x.' + Buffer.from(JSON.stringify(payload)).toString('base64url') + '.y';
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        id_token: idToken,
+        refresh_token: 'google-refresh-token-value',
+        scope: 'openid email https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/drive.readonly',
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => google.listen(0, '127.0.0.1', resolve));
+  const googlePort = google.address().port;
+  const file = path.join(d.dir, 'member-secrets.enc');
+  const s = await startServer({
+    NOC_SITE_PACK_DIR: pack,
+    HUB_OAUTH_CLIENT_ID: CLIENT,
+    HUB_OAUTH_CLIENT_SECRET: 'test-client-secret',
+    HUB_OAUTH_ALLOWED_DOMAIN: 'example.com',
+    HUB_SESSION_SECRET: SESSION_SECRET,
+    HUB_PUBLIC_URL: 'https://hub.test',
+    HUB_OAUTH_AUTHORIZE_URL: `http://127.0.0.1:${googlePort}/authorize`,
+    HUB_OAUTH_TOKEN_URL: `http://127.0.0.1:${googlePort}/token`,
+    NOC_MCP_PASSPHRASE: 'test-member-passphrase',
+    NOC_MEMBER_SECRETS_ENC: file,
+  }, { d });
+
+  const session = (() => {
+    const body = Buffer.from(JSON.stringify({ e: 'tom@example.com', exp: Date.now() + 3600000 })).toString('base64')
+      .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const mac = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64')
+      .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    return '__Host-noc_session=v1.' + body + '.' + mac;
+  })();
+
+  try {
+    const start = await fetch(`${s.base}/auth/google/connect`, { headers: { cookie: session }, redirect: 'manual' });
+    assert.equal(start.status, 302);
+    const location = new URL(start.headers.get('location'));
+    assert.equal(location.searchParams.get('access_type'), 'offline');
+    assert.equal(location.searchParams.get('prompt'), 'consent');
+    assert.equal(location.searchParams.get('login_hint'), 'tom@example.com');
+    assert.match(location.searchParams.get('scope'), /calendar\.events/);
+    assert.match(location.searchParams.get('scope'), /spreadsheets/);
+    const state = location.searchParams.get('state');
+    const cookie = String(start.headers.get('set-cookie') || '').split(';')[0];
+    assert.match(cookie, /^__Host-noc_oauth=/);
+
+    const callback = await fetch(`${s.base}/auth/callback?state=${encodeURIComponent(state)}&code=abc`, {
+      headers: { cookie }, redirect: 'manual',
+    });
+    assert.equal(callback.status, 302);
+    assert.equal(callback.headers.get('location'), '/ui/#settings');
+    assert.equal(tokenHits, 1, 'the hub exchanged the code exactly once');
+
+    const settings = await (await api(s, 'GET', '/api/v1/settings', { token: tokens.tom.token })).json();
+    assert.equal(settings.google.connected, true);
+    assert.equal(settings.google.email, 'tom@example.com');
+    assert.equal(JSON.stringify(settings).includes('google-refresh-token-value'), false, 'no refresh token in an API response');
+
+    const { readStore } = await import('../scripts/cred_store.mjs');
+    const stored = readStore(file, 'test-member-passphrase').data;
+    assert.equal(stored.members.tom.google.refresh_token, 'google-refresh-token-value');
+    assert.equal(s.stdout().includes('google-refresh-token-value') || s.stderr().includes('google-refresh-token-value'), false);
+
+    const members = await (await api(s, 'GET', '/api/v1/members', { token: tokens.ada.token })).json();
+    assert.equal(members.members.find((member) => member.handle === 'tom').google_connected, true);
+    assert.equal((await api(s, 'DELETE', '/api/v1/members/tom/connections/google', { token: tokens.ada.token })).status, 200);
+    const after = await (await api(s, 'GET', '/api/v1/settings', { token: tokens.tom.token })).json();
+    assert.equal(after.google.connected, false);
+  } finally {
+    await s.stop();
+    await new Promise((resolve) => google.close(resolve));
+    fs.rmSync(d.dir, { recursive: true, force: true });
+  }
+});
+
+test('a personal Google file is owner-only, outside the checkout, and removed with the connection', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'noc-google-file-'));
+  const repo = path.join(root, 'repo');
+  const dir = path.join(root, 'panes', 'alice', '.noc');
+  fs.mkdirSync(repo);
+  fs.mkdirSync(dir, { recursive: true });
+  try {
+    const env = srv.writeMemberGoogleFile({
+      dir, visibleDir: '/srv/poc/mnt/home/.noc', repoRoot: repo,
+      google: { refresh_token: 'refresh-value' }, clientId: 'client-id', clientSecret: 'client-secret',
+    });
+    const file = path.join(dir, 'google-oauth.json');
+    assert.deepEqual(env, {
+      CALENDAR_OAUTH_FILE: '/srv/poc/mnt/home/.noc/google-oauth.json',
+      TRACKER_OAUTH_FILE: '/srv/poc/mnt/home/.noc/google-oauth.json',
+    });
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), {
+      client_id: 'client-id', client_secret: 'client-secret', refresh_token: 'refresh-value',
+    });
+
+    const inside = path.join(repo, 'logs', 'pane', '.noc');
+    fs.mkdirSync(inside, { recursive: true });
+    assert.deepEqual(srv.writeMemberGoogleFile({
+      dir: inside, visibleDir: '/srv/poc/mnt/home/.noc', repoRoot: repo,
+      google: { refresh_token: 'refresh-value' }, clientId: 'client-id', clientSecret: 'client-secret',
+    }), {});
+    assert.equal(fs.existsSync(path.join(inside, 'google-oauth.json')), false, 'never writes a secret into the checkout');
+
+    assert.deepEqual(srv.writeMemberGoogleFile({
+      dir, visibleDir: '/srv/poc/mnt/home/.noc', repoRoot: repo,
+      google: null, clientId: 'client-id', clientSecret: 'client-secret',
+    }), {});
+    assert.equal(fs.existsSync(file), false, 'disconnecting removes a stale file');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

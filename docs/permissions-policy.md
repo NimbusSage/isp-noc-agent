@@ -17,11 +17,11 @@ Deterministic guardrails still apply (thresholds, anti-loop, breaker).
 | Read tickets/comments from Sonar | read-only queries | — |
 | Categorize tickets (add categories, preserve existing) | must fetch-then-merge ids | prompt + review |
 | Duplicate detection + informational comments | confidence thresholds env (`DUPLICATE_*`) | prompt |
-| Auto-close passthroughs (OOO, PBS success, Maintenance) | exact subject/body matchers in AGENTS.md Step 0 | prompt |
+| Auto-close passthroughs (OOO, PBS success, Maintenance) | exact subject/body matchers in `ticket-processing` Step 0 | prompt |
 | Post analysis comments | `scripts/sonar_comment.py --verify` (escaping + verify guards) | code |
 | IHN / correlated auto-bounce to CS L2 | `scripts/sonar_bounce.py`: breaker + kill switch + anti-loop | code |
 | Queue night/peak tickets for peak window | anti-loop markers, single retest | prompt + markers |
-| Send Google Chat notifications | notification rules AGENTS.md Step 4 | prompt |
+| Send Google Chat notifications | notification rules `ticket-processing` Step 4 | prompt |
 | Temporary-site recovery execution | An explicit `Temp connect <site>` request authorizes only the temporary infrastructure-radio role/config changes, temporary addressing, and OSPF changes needed to restore service; standing authorization includes a temporary customer interruption on the selected donor infrastructure AP. Exact targets, before-state, address conflicts, bounded sequence, verification, rollback, and audit are mandatory. Sheet/IPAM may be skipped for operator-curated addresses, but must not be represented as checked/reserved | Executor implemented and gated: `temp-radio-apply`/`rollback`, `temp-ospf-apply`/`rollback`/`remove`. All writes require execute flag + `TEMP_SITE_WRITE_ENABLED` + transport-verified flag + host allowlist + exact-device binding. No raw SSH/config writes |
 | Inspect Temp OSPF sheet schema | `scripts/temp_ospf_sheet.mjs inspect`, bounded ranges, read-only OAuth scope | deterministic helper; requires service-account config |
 | Site rename planning + operator-led execution (`rename-site`) | An explicit `Rename site <OLD> to <NEW>` (or SSID-only) request covers only the confirmed rename table; backhaul /29-gateway move verified before any SSID drop; CPEs-before-AP order; snapshots + readback after each step; CPE logins via `customer-airos`/`customer-mt` pools only | prompt + markers; no typed rename executor — operator applies, agent verifies |
@@ -75,7 +75,8 @@ ceiling; the pane scope is only ever a narrowing or a delegated grant within it.
   tagged for another person is never in it. Lowering a scope takes effect on that pane's next session.
 - A stored scope above the role is clamped at session start, and a role change drops a stored scope the
   new role cannot carry (`team.py` refuses to write one in the first place).
-- The shared team-account tab and any pane with `PANE_ORG_CONTEXT=0` are always read-only.
+- The shared team-account tab is always `read`: the hub's read credentials, never `NOC_WRITE_*` or
+  exact-device bindings. Any pane with `PANE_ORG_CONTEXT=0` holds no credential at all.
 - Roster edits are a lead action, through `team.py` or the Team page; a pane editing its clone's
   `team.json` changes only that clone until the change is reviewed, merged and deployed.
 - `PANE_ORG_WRITE=0` is an install-wide kill switch for pane writes; `PANE_ORG_WRITE=1` is an

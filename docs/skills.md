@@ -8,6 +8,7 @@ Skills are the agent's knowledge modules. Each lives in `.opencode/skills/<name>
 
 | Skill | Purpose |
 |-------|---------|
+| [`ticket-processing`](../.opencode/skills/ticket-processing/SKILL.md) | The full ticket procedure `AGENTS.md` points to: Steps 0-5, auto-close passthroughs, duplicate scoring, categorization, path analysis, correlation, bounce gates, notification rules and the return contract |
 | [`path-analyzer`](../.opencode/skills/path-analyzer/SKILL.md) | Live router path triage — traceroute, btest to fiber hop-by-hop, /30 direct, variance + true multipath |
 | [`wireless-health`](../.opencode/skills/wireless-health/SKILL.md) | Investigate a flagged wireless link (signal/CCQ/jitter/loss) — returns data to append to same path-analyzer comment |
 | [`wave-gui`](../.opencode/skills/wave-gui/SKILL.md) | Live WaveOS gen3 radio data: link state, signal (dBm), MCS, capacity, backup and carrier-drop state, and built-in speed test |

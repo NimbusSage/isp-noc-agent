@@ -32,6 +32,8 @@ server/node_modules/
 mcp-server/config/credentials.json
 mcp-server/config/credentials.enc
 mcp-server/config/credentials.enc.bak-*
+mcp-server/config/member-secrets.enc
+mcp-server/config/member-secrets.enc.bak-*
 mcp-server/config/*.enc.bak
 mcp-server/config/server.local.json
 
