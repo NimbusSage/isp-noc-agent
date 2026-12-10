@@ -301,7 +301,7 @@ silently.
 After the row sends and the Sonar `Ticket #` comes back (`wait-for-ticket --row <n>`), finish the job in Sonar and MyMate. Full procedure, exact formats and worked examples: `references/post-filing-links.md`. Gates in short:
 
 1. Link the Sonar ticket to the site (site-wide issue) or to the problem device's InventoryItem (single-device issue); exact normalized name match only, ambiguous = ask. Ticket rows only.
-2. MyMate device note on the direct problem device (every down device for site-wide power), idempotent (`GET /api/devices/{id}/notes` first). Format `{M/D/YYYY} {issue-short}, {contact-note}, ticket #{n} -NOC_Agent`; every agent-written note ends with ` -NOC_Agent`.
+2. MyMate device note on the direct problem device (every down device for site-wide power), idempotent (`GET /api/devices/{id}/notes` first). Format `{M/D/YYYY} {issue-short}, {contact-note}, ticket #{n} -<agent name>`; every agent-written note ends with ` -<agent name>`, where `<agent name>` is this install's `AGENT_NAME` (default `NOC Agent`, e.g. `-Ethans Agent`) — never a hard-coded literal, so a hub's agent and a tech's own agent stay distinguishable.
 3. Link the Sonar ticket in MyMate exactly ONCE. Full-link tickets link the ST-side device, never the AP side (unless the AP side is dead/red, then link the AP device and say so in the report).
 
 Alert-only rows skip steps 1 and 3, including duplicate alert-only rows that carry an existing Ticket # (§11 rule 2). Alert-only GRID OUTAGE rows still get the step 2 notes on every down device, in the form `{M/D/YYYY} grid outage, alert only — no ticket, ticket # —` plus the suffix. Other alert-only rows have no standing note rule: ask the operator.
