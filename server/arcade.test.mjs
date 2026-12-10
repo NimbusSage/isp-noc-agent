@@ -20,7 +20,7 @@ function makeArcade() {
 test('an empty board still answers with every game', () => {
   const { arcade, dir } = makeArcade();
   const view = arcade.view('ada');
-  assert.equal(view.games.length, 3);
+  assert.equal(view.games.length, 4);
   for (const game of view.games) {
     assert.deepEqual(game.leaderboard, []);
     assert.equal(game.my_best, null);
@@ -75,6 +75,23 @@ test('only a known game, a real handle and an integer score are accepted', () =>
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('Packet Duel is scored by the hub: a browser submission is refused and a match result is kept', () => {
+  const { arcade, dir } = makeArcade();
+  assert.equal(arcade.submit('ada', 'duel', 999).error, 'server_recorded');
+  assert.equal(arcade.recordDuel('ada', 'win').ok, true);
+  assert.equal(arcade.recordDuel('ada', 'win').ok, true);
+  assert.equal(arcade.recordDuel('ada', 'loss').ok, true);
+  const view = arcade.view('ada');
+  assert.equal(view.duel.mine.wins, 2);
+  assert.equal(view.duel.mine.losses, 1);
+  assert.equal(view.duel.mine.best_streak, 2);
+  assert.equal(view.duel.ladder[0].handle, 'ada');
+  assert.equal(arcade.recordScore('ada', 'duel', 68).ok, true);
+  assert.equal(arcade.view('ada').games.find((game) => game.id === 'duel').my_best, 68);
+  assert.equal(arcade.view('ada').recent.length, 1, 'the duel score run is the recent feed');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('a burst of submissions is throttled instead of filling the file', () => {
   const { arcade, dir } = makeArcade();
   let last = null;
@@ -93,17 +110,22 @@ test('the board survives a restart and a corrupt file does not take the service 
 
   fs.writeFileSync(file, '{not json');
   const broken = createArcade({ file, log: () => {} });
-  assert.deepEqual(broken.view('ada').games.map((game) => game.my_best), [null, null, null]);
+  assert.deepEqual(broken.view('ada').games.map((game) => game.my_best), [null, null, null, null]);
   assert.equal(broken.submit('ada', 'fade', 10).ok, true, 'it can still record a score');
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('a leaderboard keeps its top ten and the file is private', () => {
+test('a leaderboard keeps its top rows, totals its players and keeps the file private', () => {
   const { arcade, file, dir } = makeArcade();
   for (let i = 0; i < LEADERBOARD_LEN + 4; i += 1) arcade.submit('player' + i, 'splicer', 10 + i);
-  const board = arcade.view('player0').games.find((game) => game.id === 'splicer').leaderboard;
-  assert.equal(board.length, LEADERBOARD_LEN);
-  assert.equal(board[0].best, 23, 'the highest score leads');
+  const view = arcade.view('player0');
+  const splicer = view.games.find((game) => game.id === 'splicer');
+  assert.equal(splicer.leaderboard.length, LEADERBOARD_LEN);
+  assert.equal(splicer.leaderboard[0].best, 10 + LEADERBOARD_LEN + 3, 'the highest score leads');
+  assert.equal(splicer.players, LEADERBOARD_LEN + 4, 'the table counts every player, not just the top rows');
+  assert.equal(splicer.runs, LEADERBOARD_LEN + 4);
+  assert.equal(view.stats.players, LEADERBOARD_LEN + 4);
+  assert.equal(view.stats.runs, LEADERBOARD_LEN + 4);
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   fs.rmSync(dir, { recursive: true, force: true });
 });

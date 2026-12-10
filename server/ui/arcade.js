@@ -1,12 +1,14 @@
-/* NOC Agent arcade: three full-size canvas games, no assets and no dependencies.
+/* NOC Agent arcade: three canvas games plus Packet Duel, with generated art and no external dependencies.
  *
- * The page's CSP allows only this origin's scripts and styles, so everything here is code and drawing:
- * no images, no fonts, no audio files. Sound is synthesised with WebAudio on the first Play click.
- * Scores go to the hub (`POST /api/v1/arcade/score`) and the leaderboard is one best run per person.
+ * The page's CSP allows only this origin's scripts, styles and images, so the games are drawn in code
+ * and the duel's art is served from art/ under this folder: no fonts or audio files. Effects and an
+ * original cyberpunk music loop are synthesised with WebAudio after the first user gesture.
+ * Scores go to the hub (`POST /api/v1/arcade/score`) and each ladder keeps one best run per person;
+ * the duel is drawn by server/ui/duel.js from a match the hub owns.
  *
- * app.js calls Arcade.start(root, submit) when the view opens and Arcade.stop() when it leaves, so a
- * game never keeps running, or keeps a tab awake, behind another view. One game is in front at a time;
- * the tab bar switches panes without leaving the arcade.
+ * app.js calls Arcade.start(root, submit, api, toast) when the view opens and Arcade.stop() when it
+ * leaves, so a game never keeps running, or keeps a tab awake, behind another view. One game is in
+ * front at a time; the tab bar switches panes without leaving the arcade.
  */
 (function () {
   'use strict';
@@ -27,18 +29,63 @@
       blurb: 'Time the splice on three live strands. Perfect timing builds a combo; a missed strand costs a jaw, and holding a key on an empty lane burns the head.',
       keys: '1 2 3 splice · click or tap a lane · hold = burn',
       duration: '60-second shift',
+      brief: {
+        goal: 'Splice three live strands before they fall past the head. A clean splice scores; a strand that slips out costs one of your three jaws.',
+        controls: ['1 / 2 / 3 — close the jaw on that lane', 'Click or tap a lane — the same as its key', 'A held key on an empty lane burns the head, so tap, do not lean'],
+        score: ['Perfect timing near the slit scores 18; a normal splice scores 11', 'Every splice raises the combo, up to ×9; a miss resets it', 'A broken strand is −8 and one jaw. Three jaws gone ends the shift'],
+        tip: 'Watch the white pulse travelling down a strand: it reaches the slit a beat before the connector does.',
+        input: 'keys 1-3 · pointer',
+      },
     },
     tuner: {
       name: 'Spectrum Tuner',
       blurb: 'Fly the carrier through the locked bands. Every gate is a clean lock; clipping a mask or the noise floor drops a packet.',
       keys: 'Space / ↑ / W / click to lift · stay in the band',
-      duration: '3 packets',
+      duration: 'until the signal dies',
+      brief: {
+        goal: 'Fly the carrier through the locked bands. Clipping a mask or the noise floor drops a packet and costs a life.',
+        controls: ['Space / ↑ / W / Enter — lift the carrier', 'Click or tap the screen — lift', 'Stay inside each band as it slides toward you'],
+        score: ['A gate scores 12; threading its middle scores 22', 'Every gate raises the combo, up to ×9', 'Three lost packets end the run. Speed rises and the bands narrow'],
+        tip: 'Short taps give control. Aim for the centre of the band, not its edge.',
+        input: 'space · pointer',
+      },
     },
     fade: {
       name: 'Rain Fade Defender',
       blurb: 'A storm cell is falling on the towers. Launch evaporation bursts from the ground stations, hold the sites, and keep the links up.',
       keys: 'Click to fire · 1 2 3 pick a battery · arrows aim · Space fires',
       duration: 'until the last site falls',
+      brief: {
+        goal: 'A storm cell is falling on the towers. Fire evaporation bursts from the ground stations and keep every link alive.',
+        controls: ['Click / tap — fire at the pointer', '1 / 2 / 3 — pick a battery', 'Arrow keys aim · Space fires'],
+        score: ['Every intercepted drop scores; a cleared wave pays a bonus', 'A hit on a site costs link integrity', 'Losing every site ends the run'],
+        tip: 'Batteries share the sky. Switch to the fullest one between waves, not during one.',
+        input: 'pointer · keys',
+      },
+    },
+    duel: {
+      name: 'Packet Duel',
+      blurb: 'Keep your signal alive and break the other side’s. Play cards, then end your turn.',
+      keys: 'click a card to play it · End turn when you are done · F fullscreen',
+      duration: 'one game · about 3 minutes',
+      brief: {
+        goal: 'Your signal starts at 20. Play cards to hit the other side and protect your signal. If a signal reaches 0, that side loses.',
+        controls: [
+          'Click a card to play it. Each card costs energy.',
+          'You get 3 energy each turn. Cards cost 0, 1 or 2.',
+          'Press End turn to draw 2 cards and refill your energy.',
+          'Play the bot, or share a 4-letter code to play a friend.',
+        ],
+        score: [
+          '1 point for each damage you deal.',
+          '4 points for each signal you have left.',
+          'Win the game for 50 more points.',
+          'Shield blocks damage, then drops by 3 at the start of your turn.',
+          'After 24 turns, the higher signal wins.',
+        ],
+        tip: 'TRACE goes through shield. THROTTLE gives 5 shield. FLOOD hits hard but hurts you too.',
+        input: '1 or 2 players',
+      },
     },
   };
   const LANES = [
@@ -62,11 +109,44 @@
   const $ = (id) => document.getElementById(id);
 
   // ---------------------------------------------------------------- sound
-  const SOUND_KEY = 'noc.arcade.sound';
+  const SFX_KEY = 'noc.arcade.sfx';
+  const MUSIC_KEY = 'noc.arcade.music';
+  const LEGACY_SOUND_KEY = 'noc.arcade.sound';
+
+  // Everything audible here is synthesized in the browser: oscillators, filtered noise and envelopes.
+  // No recordings, samples or third-party tracks are loaded, so the arcade's soundtrack is original
+  // and ships under the same licence as this file. Music and effects have separate buses and switches.
+  const MUSIC_MOODS = {
+    lobby: { bpm: 88, cutoff: 1200, arp: 0.7 },
+    splicer: { bpm: 102, cutoff: 1600, arp: 1 },
+    tuner: { bpm: 112, cutoff: 1900, arp: 1.15 },
+    fade: { bpm: 96, cutoff: 1400, arp: 0.9 },
+    duel: { bpm: 92, cutoff: 1300, arp: 0.85 },
+    hall: { bpm: 84, cutoff: 1000, arp: 0.6 },
+  };
+  // A four-bar D-minor turn: sustained pads, a walking sub and a delayed arpeggio. Original composition,
+  // deliberately sparse enough to sit under the effects rather than compete with them.
+  const PROGRESSION = [
+    { bass: 38, notes: [62, 65, 69] }, // Dm
+    { bass: 34, notes: [58, 62, 65] }, // Bb
+    { bass: 31, notes: [55, 58, 62] }, // Gm
+    { bass: 33, notes: [57, 61, 64] }, // A
+  ];
+  const ARP_PATTERN = [0, -1, 1, -1, 2, 1, -1, 2, 0, -1, 2, 1, -1, 2, -1, 1];
+  const noteHz = (midi) => 440 * Math.pow(2, (midi - 69) / 12);
+
   const Sound = {
     ac: null,
     master: null,
-    on: true,
+    sfxBus: null,
+    musicBus: null,
+    sfxOn: true,
+    musicOn: true,
+    mood: 'lobby',
+    musicStep: 0,
+    musicNext: 0,
+    musicTimer: null,
+    musicWanted: false,
     init() {
       if (this.ac) {
         if (this.ac.state === 'suspended') this.ac.resume().catch(() => {});
@@ -77,12 +157,26 @@
       try {
         this.ac = new AC();
         this.master = this.ac.createGain();
-        this.master.gain.value = 0.22;
+        this.master.gain.value = 0.26;
         this.master.connect(this.ac.destination);
+        this.sfxBus = this.ac.createGain();
+        this.sfxBus.gain.value = 1;
+        this.sfxBus.connect(this.master);
+        this.musicBus = this.ac.createGain();
+        this.musicBus.gain.value = 0.0001;
+        this.musicBus.connect(this.master);
       } catch (_) { this.ac = null; }
     },
+    resume() {
+      if (this.ac && this.ac.state === 'suspended') this.ac.resume().catch(() => {});
+    },
+    unlock() {
+      this.init();
+      this.resume();
+      if (this.musicOn) this.startMusic();
+    },
     tone(from, to, dur, { type = 'sine', vol = 0.5, delay = 0 } = {}) {
-      if (!this.on || !this.ac || !this.master) return;
+      if (!this.sfxOn || !this.ac || !this.sfxBus) return;
       const ac = this.ac;
       const t0 = ac.currentTime + delay;
       const osc = ac.createOscillator();
@@ -94,12 +188,12 @@
       gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol), t0 + Math.min(0.02, dur / 3));
       gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
       osc.connect(gain);
-      gain.connect(this.master);
+      gain.connect(this.sfxBus);
       osc.start(t0);
       osc.stop(t0 + dur + 0.02);
     },
     noise(dur, { vol = 0.4, cutoff = 900, delay = 0, type = 'lowpass' } = {}) {
-      if (!this.on || !this.ac || !this.master) return;
+      if (!this.sfxOn || !this.ac || !this.sfxBus) return;
       const ac = this.ac;
       const t0 = ac.currentTime + delay;
       const frames = Math.max(1, Math.floor(ac.sampleRate * dur));
@@ -117,7 +211,7 @@
       gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
       src.connect(filter);
       filter.connect(gain);
-      gain.connect(this.master);
+      gain.connect(this.sfxBus);
       src.start(t0);
     },
     splice() { this.tone(620, 1180, 0.12, { type: 'triangle', vol: 0.35 }); this.noise(0.08, { vol: 0.10, cutoff: 3800, type: 'highpass' }); },
@@ -131,6 +225,177 @@
     alarm() { this.tone(560, 440, 0.22, { type: 'square', vol: 0.14 }); this.tone(440, 560, 0.24, { type: 'square', vol: 0.12, delay: 0.26 }); },
     wave() { [523, 659, 784, 1047].forEach((f, i) => this.tone(f, f, 0.12, { type: 'triangle', vol: 0.18, delay: i * 0.07 })); },
     over() { [392, 330, 262, 196].forEach((f, i) => this.tone(f, f * 0.9, 0.24, { type: 'sawtooth', vol: 0.16, delay: i * 0.13 })); },
+    duelOpen() { [330, 440, 660].forEach((f, i) => this.tone(f, f, 0.16, { type: 'triangle', vol: 0.16, delay: i * 0.08 })); },
+    duelJoin() { [440, 554, 660, 880].forEach((f, i) => this.tone(f, f, 0.11, { type: 'triangle', vol: 0.15, delay: i * 0.07 })); },
+    duelCard() { this.tone(520, 760, 0.07, { type: 'triangle', vol: 0.16 }); },
+    duelHit() { this.tone(180, 60, 0.16, { type: 'square', vol: 0.2 }); this.noise(0.12, { vol: 0.14, cutoff: 2400, type: 'highpass' }); },
+    duelHurt() { this.tone(120, 40, 0.26, { type: 'sawtooth', vol: 0.22 }); this.noise(0.26, { vol: 0.18, cutoff: 600 }); },
+    duelShield() { this.tone(300, 900, 0.12, { type: 'sine', vol: 0.16 }); },
+    duelTurn() { this.tone(620, 620, 0.08, { type: 'triangle', vol: 0.11 }); this.tone(820, 820, 0.09, { type: 'triangle', vol: 0.09, delay: 0.09 }); },
+    duelWin() { [523, 659, 784, 1047].forEach((f, i) => this.tone(f, f, 0.14, { type: 'triangle', vol: 0.2, delay: i * 0.1 })); },
+    duelLose() { [392, 330, 262, 196].forEach((f, i) => this.tone(f, f * 0.95, 0.2, { type: 'sawtooth', vol: 0.15, delay: i * 0.12 })); },
+    duelBotThink() { this.tone(196, 220, 0.06, { type: 'square', vol: 0.05 }); this.tone(294, 330, 0.05, { type: 'square', vol: 0.04, delay: 0.12 }); },
+    duelAck() { this.tone(660, 990, 0.09, { type: 'triangle', vol: 0.16 }); this.tone(1320, 1320, 0.06, { type: 'sine', vol: 0.08, delay: 0.08 }); },
+    duelNak() { this.tone(220, 90, 0.16, { type: 'square', vol: 0.16 }); this.noise(0.1, { vol: 0.1, cutoff: 3200, type: 'highpass' }); },
+    duelReroute() { [392, 523, 659, 880].forEach((f, i) => this.tone(f, f * 1.02, 0.08, { type: 'sine', vol: 0.1, delay: i * 0.05 })); },
+    duelPing() { this.tone(1180, 1480, 0.05, { type: 'sine', vol: 0.13 }); },
+    duelFlood() { this.noise(0.42, { vol: 0.18, cutoff: 900 }); this.tone(120, 46, 0.34, { type: 'sawtooth', vol: 0.16 }); },
+    duelTrace() { this.tone(1800, 320, 0.2, { type: 'sawtooth', vol: 0.13 }); this.tone(880, 440, 0.18, { type: 'sine', vol: 0.08, delay: 0.03 }); },
+
+    // ------------------------------------------------------------ music
+    setMood(id) {
+      if (MUSIC_MOODS[id]) this.mood = id;
+    },
+    /** Start the loop after a user gesture; safe to call on every tab click. */
+    startMusic() {
+      this.init();
+      if (!this.ac || !this.musicOn) return;
+      this.musicWanted = true;
+      if (this.musicTimer) { this.resume(); return; }
+      const begin = () => {
+        if (!this.musicWanted || !this.musicOn || !this.ac || this.musicTimer) return;
+        this.musicStep = 0;
+        this.musicNext = this.ac.currentTime + 0.08;
+        const now = this.ac.currentTime;
+        this.musicBus.gain.cancelScheduledValues(now);
+        this.musicBus.gain.setValueAtTime(0.0001, now);
+        this.musicBus.gain.exponentialRampToValueAtTime(0.55, now + 0.7);
+        this.musicTimer = setInterval(() => this.scheduleMusic(), 25);
+        this.scheduleMusic();
+      };
+      if (this.ac.state === 'suspended') this.ac.resume().then(begin).catch(() => {});
+      else begin();
+    },
+    stopMusic() {
+      this.musicWanted = false;
+      if (this.musicTimer) {
+        clearInterval(this.musicTimer);
+        this.musicTimer = null;
+      }
+      if (!this.ac || !this.musicBus) return;
+      const now = this.ac.currentTime;
+      this.musicBus.gain.cancelScheduledValues(now);
+      this.musicBus.gain.setValueAtTime(Math.max(0.0001, this.musicBus.gain.value), now);
+      this.musicBus.gain.exponentialRampToValueAtTime(0.0001, now + 0.35);
+    },
+    scheduleMusic() {
+      if (!this.ac || !this.musicOn || !this.musicTimer) return;
+      const mood = MUSIC_MOODS[this.mood] || MUSIC_MOODS.lobby;
+      const stepSeconds = 60 / mood.bpm / 4;
+      while (this.musicNext < this.ac.currentTime + 0.14) {
+        this.musicStepAt(this.musicStep, this.musicNext);
+        this.musicStep = (this.musicStep + 1) % 64;
+        this.musicNext += stepSeconds;
+      }
+    },
+    /** One 16th-note slice of the four-bar loop, scheduled a fraction ahead of the clock. */
+    musicStepAt(step, when) {
+      if (!this.musicOn || !this.ac || !this.musicBus) return;
+      const mood = MUSIC_MOODS[this.mood] || MUSIC_MOODS.lobby;
+      const bar = Math.floor(step / 16) % 4;
+      const beat = step % 16;
+      const chord = PROGRESSION[bar];
+      const stepSeconds = 60 / mood.bpm / 4;
+
+      if (beat % 4 === 0) {
+        this.musicDrop(130, 42, 0.16, { vol: 0.24, when });
+        this.musicNoise(0.03, { vol: 0.022, cutoff: 2600, type: 'highpass', when });
+      }
+      if (beat === 4 || beat === 12) {
+        this.musicNoise(0.12, { vol: 0.055, cutoff: 1700, type: 'bandpass', when });
+      }
+      if (beat % 2 === 1) {
+        this.musicNoise(0.03, { vol: 0.016, cutoff: 7200, type: 'highpass', when });
+      }
+      if (beat % 2 === 0) {
+        const lift = beat === 6 || beat === 14 ? 7 : beat === 10 ? 12 : 0;
+        this.musicVoice(noteHz(chord.bass + lift), 0.2, {
+          type: 'sawtooth', vol: 0.052, cutoff: 420, when,
+        });
+      }
+      if (beat === 0) {
+        chord.notes.forEach((midi, index) => {
+          this.musicVoice(noteHz(midi), stepSeconds * 15, {
+            type: 'triangle', vol: 0.021, cutoff: mood.cutoff, attack: 0.45,
+            detune: index % 2 ? 4 : -4, when,
+          });
+        });
+      }
+      const arp = ARP_PATTERN[beat];
+      if (arp >= 0 && mood.arp > 0.55) {
+        this.musicVoice(noteHz(chord.notes[arp] + 12), 0.13, {
+          type: 'triangle', vol: 0.027 * mood.arp, cutoff: 2600, when,
+        });
+      }
+      if (beat === 8 && bar % 2 === 1) {
+        this.musicVoice(noteHz(chord.notes[2] + 12), 0.65, {
+          type: 'sine', vol: 0.024, cutoff: 4200, when,
+        });
+      }
+      if (step === 56) {
+        this.musicNoise(1.7, { vol: 0.026, cutoff: 300, sweep: 4200, when });
+      }
+    },
+    musicVoice(from, dur, { type = 'sawtooth', vol = 0.05, when = 0, cutoff = 1200, attack = 0.012, detune = 0 } = {}) {
+      if (!this.musicOn || !this.ac || !this.musicBus) return;
+      const ac = this.ac;
+      const t0 = when || ac.currentTime;
+      const osc = ac.createOscillator();
+      const filter = ac.createBiquadFilter();
+      const gain = ac.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(Math.max(20, from), t0);
+      if (detune) osc.detune.setValueAtTime(detune, t0);
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(cutoff, t0);
+      filter.Q.value = 0.7;
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol), t0 + attack);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.musicBus);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.03);
+    },
+    musicDrop(from, to, dur, { vol = 0.2, when = 0 } = {}) {
+      if (!this.musicOn || !this.ac || !this.musicBus) return;
+      const ac = this.ac;
+      const t0 = when || ac.currentTime;
+      const osc = ac.createOscillator();
+      const gain = ac.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(Math.max(20, from), t0);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, to), t0 + dur);
+      gain.gain.setValueAtTime(Math.max(0.0002, vol), t0);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      osc.connect(gain);
+      gain.connect(this.musicBus);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.02);
+    },
+    musicNoise(dur, { vol = 0.02, cutoff = 1000, sweep = 0, type = 'lowpass', when = 0 } = {}) {
+      if (!this.musicOn || !this.ac || !this.musicBus) return;
+      const ac = this.ac;
+      const t0 = when || ac.currentTime;
+      const frames = Math.max(1, Math.floor(ac.sampleRate * dur));
+      const buffer = ac.createBuffer(1, frames, ac.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < frames; i += 1) data[i] = (Math.random() * 2 - 1) * (1 - i / frames);
+      const src = ac.createBufferSource();
+      src.buffer = buffer;
+      const filter = ac.createBiquadFilter();
+      filter.type = type;
+      filter.frequency.setValueAtTime(cutoff, t0);
+      if (sweep) filter.frequency.exponentialRampToValueAtTime(sweep, t0 + dur);
+      const gain = ac.createGain();
+      gain.gain.setValueAtTime(vol, t0);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.musicBus);
+      src.start(t0);
+    },
   };
 
   // ---------------------------------------------------------------- helpers
@@ -1315,7 +1580,9 @@
   }
 
   function startGame() {
-    Sound.init();
+    if (active === 'duel') return;
+    Sound.setMood(active);
+    Sound.unlock();
     stopLoop();
     hideOverlay();
     const maker = { splicer: createSplicer, tuner: createTuner, fade: createFade }[active];
@@ -1356,14 +1623,162 @@
       tab.setAttribute('aria-selected', tab.dataset.arcadeGame === id ? 'true' : 'false');
     }
     const info = GAME_INFO[id];
+    const duel = id === 'duel';
     $('arcade-title').textContent = info.name;
     $('arcade-blurb').textContent = info.blurb;
     $('arcade-keys').textContent = info.keys;
+    if ($('arcade-over-keys')) $('arcade-over-keys').textContent = info.keys;
+    $('arcade-duration').textContent = info.duration;
+    $('arcade-input').textContent = info.brief.input;
+    $('arcade-play').hidden = duel;
+    $('arcade-screen').hidden = duel;
+    if (window.Duel) {
+      if (duel) Duel.show();
+      else Duel.hide();
+    }
+    paintBrief(id);
     updateHeaderBest();
+    Sound.setMood(id);
+    if (root && !root.hidden && !document.hidden) Sound.unlock();
+    syncFullscreen();
+    if (duel) {
+      $('arcade-status').textContent = 'Rooms are made on the spot; nothing is stored but the score.';
+      return;
+    }
     drawIdle(id);
     showOverlay('NOC ARCADE', info.name, info.blurb, 'Play');
     $('arcade-play').textContent = 'Play';
     $('arcade-status').textContent = info.duration;
+  }
+
+  // ---------------------------------------------------------------- briefing
+  // The how-to sits beside the playfield rather than under it: the same pane the game runs in, with the
+  // goal, the keys and the scoring in one glance. Packet Duel's card glossary comes from the hub.
+  function briefSection(title, lines, kind) {
+    const wrap = document.createElement('section');
+    wrap.className = 'brief-section';
+    const head = document.createElement('h4');
+    head.textContent = title;
+    wrap.appendChild(head);
+    const list = document.createElement(kind === 'keys' ? 'div' : 'ul');
+    list.className = kind === 'keys' ? 'brief-keys' : 'brief-list';
+    for (const line of lines) {
+      if (kind === 'keys') {
+        const item = document.createElement('span');
+        item.className = 'brief-key';
+        item.textContent = line;
+        list.appendChild(item);
+      } else {
+        const item = document.createElement('li');
+        item.textContent = line;
+        list.appendChild(item);
+      }
+    }
+    wrap.appendChild(list);
+    return wrap;
+  }
+
+  function paintBrief(id) {
+    const box = $('arcade-how');
+    if (!box) return;
+    const info = GAME_INFO[id];
+    box.replaceChildren();
+    const goal = document.createElement('p');
+    goal.className = 'brief-goal';
+    goal.textContent = info.brief.goal;
+    box.appendChild(goal);
+    box.appendChild(briefSection('Controls', info.brief.controls, 'keys'));
+    box.appendChild(briefSection('Points', info.brief.score, 'list'));
+    const tip = document.createElement('p');
+    tip.className = 'brief-tip';
+    tip.textContent = info.brief.tip;
+    box.appendChild(tip);
+    const tag = $('arcade-brief-tag');
+    if (tag) tag.textContent = id === 'duel' ? '1 or 2 players' : 'solo';
+    if (id === 'duel') box.appendChild(duelGlossary());
+  }
+
+  function duelGlossary() {
+    const wrap = document.createElement('section');
+    wrap.className = 'brief-section';
+    const head = document.createElement('h4');
+    head.textContent = 'Cards';
+    wrap.appendChild(head);
+    const list = document.createElement('div');
+    list.className = 'brief-cards';
+    const known = window.Duel && typeof Duel.glossary === 'function' ? Duel.glossary() : [];
+    if (!known.length) {
+      const waiting = document.createElement('p');
+      waiting.className = 'muted small';
+      waiting.textContent = 'The card list loads with the table.';
+      list.appendChild(waiting);
+      wrap.dataset.empty = '1';
+    } else {
+      for (const card of known) {
+        const row = document.createElement('div');
+        row.className = 'brief-card';
+        const name = document.createElement('span');
+        name.className = 'brief-card-name';
+        name.textContent = card.name;
+        const cost = document.createElement('span');
+        cost.className = 'brief-card-cost';
+        cost.textContent = card.cost + '⚡';
+        const text = document.createElement('span');
+        text.className = 'brief-card-text';
+        text.textContent = card.text;
+        row.append(name, cost, text);
+        list.appendChild(row);
+      }
+    }
+    wrap.appendChild(list);
+    return wrap;
+  }
+
+  // ---------------------------------------------------------------- fullscreen
+  // Fullscreen means the game window, not the room around it: the canvas for a solo game, the table
+  // for Packet Duel. The briefing, tabs and boards stay on the page they belong to.
+  function gameSurface() {
+    return active === 'duel' ? $('duel-panel') : $('arcade-screen');
+  }
+
+  function isSurfaceFull(surface) {
+    return Boolean(surface) && (document.fullscreenElement === surface || surface.classList.contains('arcade-immersive'));
+  }
+
+  function syncFullscreen() {
+    const button = $('arcade-full');
+    const on = isSurfaceFull(gameSurface());
+    if (button) {
+      button.textContent = on ? 'Exit fullscreen' : 'Fullscreen';
+      button.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+  }
+
+  function toggleFullscreen() {
+    const surface = gameSurface();
+    if (!surface) return;
+    // The fallback (a browser or phone without the API) leaves with the same button and key.
+    if (isSurfaceFull(surface)) {
+      surface.classList.remove('arcade-immersive');
+      if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
+      syncFullscreen();
+      return;
+    }
+    if (document.fullscreenElement) {
+      (document.exitFullscreen ? document.exitFullscreen() : Promise.reject(new Error('no fullscreen')))
+        .catch(() => {});
+      return;
+    }
+    if (surface.requestFullscreen) {
+      surface.requestFullscreen().catch(() => {
+        // A browser that refuses the API (or a phone) still gets the whole screen.
+        surface.classList.add('arcade-immersive');
+        syncFullscreen();
+      });
+    } else {
+      surface.classList.add('arcade-immersive');
+      syncFullscreen();
+    }
   }
 
   function boardEntry(id) {
@@ -1388,18 +1803,32 @@
     updateHeaderBest();
   }
 
-  function updateSoundButton() {
-    const button = $('arcade-sound');
-    if (!button) return;
-    button.textContent = Sound.on ? 'Sound on' : 'Sound off';
-    button.setAttribute('aria-pressed', Sound.on ? 'true' : 'false');
+  function updateAudioButtons() {
+    const music = $('arcade-music');
+    if (music) {
+      music.textContent = Sound.musicOn ? 'Music on' : 'Music off';
+      music.setAttribute('aria-pressed', Sound.musicOn ? 'true' : 'false');
+    }
+    const sfx = $('arcade-sound');
+    if (sfx) {
+      sfx.textContent = Sound.sfxOn ? 'Effects on' : 'Effects off';
+      sfx.setAttribute('aria-pressed', Sound.sfxOn ? 'true' : 'false');
+    }
   }
 
-  function toggleSound() {
-    Sound.on = !Sound.on;
-    try { localStorage.setItem(SOUND_KEY, Sound.on ? '1' : '0'); } catch (_) { /* private mode */ }
-    if (Sound.on) { Sound.init(); Sound.lock(); }
-    updateSoundButton();
+  function toggleMusic() {
+    Sound.musicOn = !Sound.musicOn;
+    try { localStorage.setItem(MUSIC_KEY, Sound.musicOn ? '1' : '0'); } catch (_) { /* private mode */ }
+    if (Sound.musicOn) Sound.unlock();
+    else Sound.stopMusic();
+    updateAudioButtons();
+  }
+
+  function toggleSfx() {
+    Sound.sfxOn = !Sound.sfxOn;
+    try { localStorage.setItem(SFX_KEY, Sound.sfxOn ? '1' : '0'); } catch (_) { /* private mode */ }
+    if (Sound.sfxOn) { Sound.init(); Sound.tone(620, 920, 0.1, { type: 'triangle', vol: 0.12 }); }
+    updateAudioButtons();
   }
 
   function pointerPos(event) {
@@ -1439,15 +1868,39 @@
     }
     $('arcade-play').addEventListener('click', startGame);
     $('arcade-over-button').addEventListener('click', startGame);
-    $('arcade-sound').addEventListener('click', toggleSound);
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden && game) stopGame();
+    $('arcade-music').addEventListener('click', toggleMusic);
+    $('arcade-sound').addEventListener('click', toggleSfx);
+    // Browsers only allow audio after a gesture. The first click or key in the arcade starts the
+    // soundtrack; the separate switches decide whether music and effects join it.
+    const unlockAudio = () => { if (root && !root.hidden) Sound.unlock(); };
+    document.addEventListener('pointerdown', unlockAudio, { passive: true });
+    document.addEventListener('keydown', unlockAudio);
+    if ($('arcade-full')) $('arcade-full').addEventListener('click', toggleFullscreen);
+    if ($('arcade-exit')) $('arcade-exit').addEventListener('click', toggleFullscreen);
+    document.addEventListener('fullscreenchange', syncFullscreen);
+    window.addEventListener('keydown', (event) => {
+      if (!root || root.hidden) return;
+      const tag = event.target && event.target.tagName ? String(event.target.tagName).toUpperCase() : '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (String(event.key || '').toLowerCase() === 'f' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        toggleFullscreen();
+      }
     });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (game) stopGame();
+        Sound.stopMusic();
+      } else if (root && !root.hidden) {
+        Sound.unlock();
+      }
+    });
+    // The hub is the source of the card list; repaint the briefing when it arrives.
+    window.addEventListener('noc-duel-cards', () => { if (active === 'duel') paintBrief('duel'); });
   }
 
   window.Arcade = {
     /** Called by app.js when the view opens; `submit` posts a finished score. Bound once per page. */
-    start(rootEl, submit) {
+    start(rootEl, submit, apiCall, notifyFn) {
       root = rootEl;
       canvas = $('arcade-canvas');
       overlay = $('arcade-overlay');
@@ -1455,9 +1908,23 @@
       ctx = canvas.getContext('2d');
       if (!ctx) return;
       submitScore = submit || null;
-      Sound.on = (() => { try { return localStorage.getItem(SOUND_KEY) !== '0'; } catch (_) { return true; } })();
+      if (window.Duel && typeof Duel.start === 'function') Duel.start(apiCall, notifyFn);
+      syncFullscreen();
+      const pref = (key, fallback) => {
+        try {
+          const value = localStorage.getItem(key);
+          return value === null ? fallback : value !== '0';
+        } catch (_) { return fallback; }
+      };
+      const legacyMute = (() => {
+        try { return localStorage.getItem(LEGACY_SOUND_KEY) === '0'; } catch (_) { return false; }
+      })();
+      Sound.sfxOn = pref(SFX_KEY, !legacyMute);
+      Sound.musicOn = pref(MUSIC_KEY, !legacyMute);
+      Sound.setMood(active);
+      Sound.init();
       bind();
-      updateSoundButton();
+      updateAudioButtons();
       let saved = null;
       try { saved = localStorage.getItem('noc.arcade.game'); } catch (_) { saved = null; }
       if (saved && GAME_INFO[saved] && saved !== active) selectGame(saved);
@@ -1469,7 +1936,21 @@
     stop() {
       if (game) stopGame();
       stopLoop();
+      Sound.stopMusic();
+      if (window.Duel && typeof Duel.stop === 'function') Duel.stop();
+      for (const surface of [$('arcade-screen'), $('duel-panel')]) {
+        if (surface) surface.classList.remove('arcade-immersive');
+      }
+      if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
+      syncFullscreen();
     },
+
+    /** The game's own exit control asks the page to re-read which surface is full. */
+    syncFullscreen,
+
+    /** The synthesised sound bank, shared so the duel table is part of the same mute switch. */
+    sound: Sound,
+
 
     /** app.js hands over the last payload so the pane and tabs can show this person's best. */
     board(payload) {
@@ -1477,6 +1958,7 @@
       if (root) paintTabBests();
       return boardData;
     },
+
 
     active() { return active; },
   };

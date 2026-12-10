@@ -77,7 +77,7 @@ For Claude Code specifically, `--harness claude --write` also creates the `.clau
 
 **Why the `.claude/skills` symlink is not in git.** OpenCode also reads `.claude/skills`. If that symlink were committed, OpenCode would list every skill twice. Running `--harness claude --write` creates it on your machine, and `.gitignore` covers it. The symlink never reaches the repo.
 
-**Codex and document size.** Codex reads at most 32 KiB of `AGENTS.md` by default. `AGENTS.md` in this repo is about 20 KB, so it fits within that limit.
+**Codex and document size.** Codex reads at most 32 KiB of `AGENTS.md` by default. `AGENTS.md` in this repo is about 14 KB, so it fits within that limit; the ticket procedure loads on demand from `.opencode/skills/ticket-processing/SKILL.md`.
 
 **Freebuff and `mcp.json`.** Freebuff reads a `mcp.json` from an `.agents/` directory — the checkout root, its parent, or your home directory — with one top-level `mcpServers` object. Each entry is a strict object: `{type, command, args, env}` for a local server, `{type: "http"|"sse", url, params, headers}` for a remote one. One key outside that shape (a `cwd`, say) makes Freebuff skip the whole file, and so does a `$NAME` environment value whose name is unset, which is why the generated entry passes no environment at all and lets the launcher read the repo `.env`. Everything under `.agents/` is in `.gitignore`, so the file the script writes is machine-local: start Freebuff in the repository root and accept its trust prompt once, or pass `--trust-agents` (that is what the flag is for). Skills come from `.agents/skills`, or from `.claude/skills` if you already made that link.
 

@@ -52,6 +52,47 @@ can still force the question install-wide: `1` gives every personal pane at leas
 writes off for all of them, unset lets the roster decide. A roster change is audited in the hub log and
 takes effect on that person's next pane.
 
+## Connect your own accounts (dashboard)
+
+With the hub's Google sign-in on, each tech or lead connects their own accounts once from **Settings**.
+A viewer sees the status but cannot connect.
+
+**Sonar.** Open the **Sonar** card, follow the link to your Sonar profile, choose **Personal Access
+Tokens**, **Create Personal Access Token**, and name it (the card suggests `NOC hub - <handle>`). Copy
+the token, paste it, and press **Connect Sonar**. The hub asks Sonar who the token belongs to and refuses
+it when the address behind it is not the roster email on your handle.
+
+**MyMate.** Enter the email and password you use for MyMate and press **Connect MyMate**. The hub checks
+that the email is the one on your roster handle, signs in with it, and only stores it after MyMate
+accepts the login. When you later change a monitor or add a note, MyMate records your account, not a
+shared NOC login; MyMate's own permissions for that account apply.
+
+**Google.** Press **Connect Google** and approve the consent screen with the same work account you use
+for the hub. Dashboard sign-in proves who you are; it does not let the hub call Google APIs for you, so
+this second consent is what lets Calendar and Sheets work run as you. It requests Calendar events and
+read access, Sheets, and read-only Drive, and asks for offline access so the hub can refresh it later.
+Revoke it any time with **Disconnect**, or at `myaccount.google.com/permissions`.
+
+After that your own agent panes use your connections from their next start (a pane that is already open
+keeps what it started with; reopen it). Sonar comments, categories and bounces carry your name and
+Sonar's permissions; MyMate changes show your account; Calendar and tracker writes use your Google
+grant through an owner-only OAuth file in that pane's `home/.noc`. Batch runs and the shared account tab
+keep the team connections, which is why the shared tab posts as the team account rather than as the
+person who opened it. No value is ever returned by the API or shown on any page: a card shows the
+address or login that was verified, when it was connected, and a **Disconnect** button.
+
+A lead can see **Sonar**, **MyMate** and **Google** status on the Team page and disconnect a member
+there during offboarding; that removes the hub's copy only. A Sonar token still exists in Sonar until
+the member or a Sonar admin revokes it there, MyMate keeps its own sessions, and a Google grant is
+revoked at `myaccount.google.com/permissions`. The copies live in
+`mcp-server/config/member-secrets.enc` (0600, NOCENC2, keyed by `NOC_MCP_PASSPHRASE`), beside — never
+inside — the device credential store, and the hub's `.env` and that file are masked from the pane
+sandbox.
+
+LibreNMS, UISP and HetrixTools are team services: the hub holds one read-mostly account for each and
+every pane uses it, so there is nothing personal to connect. The Settings page lists which of them this
+hub has configured, without showing a value.
+
 ## Where to host the pack
 
 The pack is your organization's operating knowledge, so treat it as confidential: it holds service addresses, the device table, network topology, naming conventions, calendar names and the roster, and it can hold a golden eval set, which is built from real tickets (subjects and short snippets from your ticketing system) and may contain customer details.
@@ -205,7 +246,7 @@ python3 scripts/claims.py list
 - One holder per ticket. A second claim exits 1 and prints who holds it and until when.
 - A claim expires on its own (`CLAIM_TTL_MINUTES`, default 120 minutes), so a crashed run cannot block a ticket for ever. Claiming again renews.
 - Only the holder releases it. A lead can force a release; nobody else can.
-- `AGENTS.md` Step 0.5 makes the agent check before it starts, and the webhook server drops a claimed ticket before it starts a batch. A dropped ticket is recorded as `needs_human` with `escalation_reason` `claimed_by`, and no Chat alert fires: a colleague working a ticket is not a NOC event.
+- `ticket-processing` Step 0.5 makes the agent check before it starts, and the webhook server drops a claimed ticket before it starts a batch. A dropped ticket is recorded as `needs_human` with `escalation_reason` `claimed_by`, and no Chat alert fires: a colleague working a ticket is not a NOC event.
 - A claim never changes Sonar. The ticket's status is still the truth for the outside world.
 
 On the hub the record is one shared file (`<state dir>/claims.json`); on a laptop it is that machine's file unless `NOC_BROKER_URL` points at the hub, in which case `claims.py` talks to `/api/v1/claims` there. `scripts/claims.py` is the only way in either way.
@@ -347,11 +388,11 @@ The hub serves a console at `/ui/` (the bare host name redirects to it): Overvie
 - **The inbox follows the NOC queue.** **Open in NOC** (the default) asks Sonar for `OPEN` and `PENDING_INTERNAL` tickets in the NOC group, caches the answer for 60 seconds, and hides every ticket no longer there: a bounce, a close or a reassignment is handled, so there is nothing left to claim. If Sonar cannot be reached, the page says the queue check failed and shows all history instead of hiding work; **All history** is always available for a post-mortem.
 - **The feed is a stream, not a poll.** `/api/v1/stream` is server-sent events; the server rebuilds the feed from the log every 8 seconds and pushes only what is new, so the browser never reads a file. If the stream drops, the page still refreshes on its own.
 - **Links carry the selection.** `#inbox/<ticket>`, `#sites/<site>` and `#security/<ticket>` open that item, so a tech can paste a link to a colleague instead of describing it.
-- **Your own agent (the pane).** With `PANE_ENABLED=1` a tech or lead gets **Agent** in the rail: a real terminal on the hub running the team's agent CLI, with its own login in its own home, read-only in the checkout and writable only in a directory of their own (`<state dir>/pane/<handle>/`, 0700, with its own `HOME`), so their conversation, session files and credentials never cross with anyone else's. `PANE_AGENTS` adds a tab per agent (for example `freebuff,opencode`); each tab is its own pty and home, so switching tabs does not end the other one. The terminal keeps a TUI's mouse mode, so **Shift+drag** selects and **Ctrl+Shift+C** copies, while **Copy**, **Paste** and **Copy link** are buttons and a link in the terminal opens on click; the TUI's own OSC 52 copy (freebuff's `c` on its sign-in screen) reaches the system clipboard too. Walking into the view opens a session; a reload inside two minutes reattaches the same one and replays the screen. `NOC_WRITE_*` and the credential passphrase are never in a pane's environment, so no device change can be planned from inside one; the hub records when a session opened, who opened it and why it closed (`pane_audit.jsonl`), never what was typed. Closing the tab is not ending the session, so **End session** is the button that stops it; idle sessions close themselves after 20 minutes and every session after 3 hours. It is the one thing on this hub that spends model quota, and it spends the person's own.
-- **Board: one incident, one whiteboard.** **Board** in the rail holds shared boards, each three columns: what we learned, what we suspect, what we do next. Every card carries a revision and a write only lands if its revision is newer than the card's, so two people typing at once end with the later save and the first sees the winner instead of losing it silently. The hub keeps boards in `<state dir>/boards.json` (`BOARDS_FILE`), one file, written through a rename.
+- **Your own agent (the pane).** With `PANE_ENABLED=1` a tech or lead gets **Agent** in the rail: a real terminal on the hub running the team's agent CLI, with its own login in its own home, read-only in the checkout and writable only in a directory of their own (`<state dir>/pane/<handle>/`, 0700, with its own `HOME`), so their conversation, session files and credentials never cross with anyone else's. `PANE_AGENTS` adds a tab per agent (for example `freebuff,opencode`); each tab is its own pty and home, so switching tabs does not end the other one. The terminal keeps a TUI's mouse mode, so **Shift+drag** selects and **Ctrl+Shift+C** copies, while **Copy**, **Paste** and **Copy link** are buttons and a link in the terminal opens on click; the TUI's own OSC 52 copy (freebuff's `c` on its sign-in screen) reaches the system clipboard too. Walking into the view opens a session; a reload inside two minutes reattaches the same one and replays the screen. `NOC_WRITE_*` and the exact-device bindings reach only a pane whose scope allows writes, so no device change can be planned from a read pane; a read pane holds the passphrase for its own filtered copy of the store, which is how `scripts/` and the MCP tools work; the hub records when a session opened, who opened it and why it closed (`pane_audit.jsonl`), never what was typed. Closing the tab is not ending the session, so **End session** is the button that stops it; idle sessions close themselves after 20 minutes and every session after 3 hours. It is the one thing on this hub that spends model quota, and it spends the person's own.
+- **Board: one incident, one shared canvas.** **Board** in the rail holds nodes on an infinite canvas: the three starting lanes (what we learned, what we suspect, what we do next) are ordinary group nodes, so you can rename, drag, resize or duplicate a lane and its notes come along. Freestanding notes, ticket and site cards, links, live name tags and a small action catalog sit on the same surface. Every node carries a revision and a write only lands if its revision is newer, so two people typing at once end with the later save and the first sees the winner instead of losing it silently. **Run** on an action is always a person pressing it, and the catalog is closed (`site.summary`, `ticket.summary`, `chat.alert`), role-gated on the server; it cannot fetch an arbitrary URL or change a device. The hub keeps boards in `<state dir>/boards.json` (`BOARDS_FILE`), one file, written through a rename.
 - **Who sees a board.** A board is **community** (everyone signed in reads and writes, viewer included) or **restricted** to the roles its audience names — a NOC board is `tech` + `lead`, and a role added to the hub's policy appears as an option without a code change. A board outside your audience is absent from your list and answers 404, not 403, so it does not confirm it exists; leads always see every board. The creator or a lead changes visibility. Sharing between departments is a restricted board whose audience names both. Who may create, edit and hand off is decided on the server for every request; the page only hides what you could not use.
 - **Handing a board to your agent.** **Hand to my agent** writes the board as a markdown plan into *your own* pane workspace (`work/plan-<board>.md`), opens **Agent** and pre-fills the prompt with that file's path; press Send and your agent reads it. The hub never types into a pane by itself and never sees another tech's board or session. With the pane off, the button copies the plan instead.
-- **The arcade is a break room.** Every role gets **Arcade** in the rail: three full-size games (Fiber Splicer, Spectrum Tuner, Rain Fade Defender), one per tab on a 16:9 canvas, no accounts and no assets. A finished round posts its score to `/api/v1/arcade/score`, and the hub keeps one best run per person per game in `<state dir>/arcade.json` (`ARCADE_FILE`). Nothing there is operational: it reads no ticket, device or agent state, and a score never leaves that file.
+- **The arcade is a break room, with a Hall of Fame next door.** Every role gets **Arcade** in the rail: three solo canvas games (Fiber Splicer, Spectrum Tuner, Rain Fade Defender) and **Packet Duel**, a two-player card match against the router bot or another signed-in person, one per tab. The duel has its own data-center arena, illustrated server-room cards, a talking router bot whose turns you can watch, and **Fullscreen** covers the game surface only. **Hall of Fame** is its own view: podium, full ladder, per-game bests, your own line and recent runs. The hub owns a duel room and every move; the browser only sends a card index. A finished round posts its score to `/api/v1/arcade/score`, and the hub keeps one best run per person per game plus a duel W/L/streak ladder in `<state dir>/arcade.json` (`ARCADE_FILE`). Nothing there is operational: it reads no ticket, device or agent state, and a score never leaves that file. Music and effects have separate switches; every note, sweep and impact is synthesized in the browser from oscillators and noise, with no recordings, samples or third-party tracks.
 - **Security detail is tech and above.** The Security view and `/api/v1/security` answer 403 below `tech`, and a viewer's activity feed and stream carry no `device` or `security` events (which host, which write, which operator, who posted what), filtered on the server rather than hidden in the page. A viewer sees what the NOC decided, not the infrastructure it was decided about.
 - **A suspected injection is traceable.** When the agent declines an instruction found in ticket text it records `escalation_reason: suspected_prompt_injection`; the Security view joins that verdict to the delivery that carried it — posting address, `X-Forwarded-For` / `X-Real-IP` when the poster sends them, user agent, webhook source, job id, byte count, payload hash and the subject. Every webhook delivery leaves one line in `<state>/inbound.jsonl` for exactly this. The ticket body is never stored there (see below), so the panel shows the facts plus whatever the agent quoted in its evidence, and **Copy incident** turns one attempt into plain text for whoever owns security.
 

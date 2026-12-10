@@ -11,7 +11,7 @@ the agent's behavior stays coherent and the safety gates cannot drift.
 The path spec is intentionally tight — renames inside a directory are caught
 too:
 
-* `AGENTS.md` — the ticket workflow, thresholds, gates, and output contract
+* `AGENTS.md` — the rules every task follows, plus the skills index; the ticket workflow itself is the `ticket-processing` skill
 * `server/batch_prompt_template.md` — the agent prompt/output contract
 * `scripts/sonar_bounce.py` — bounce gate (breaker + kill switch + anti-loop)
 * `scripts/circuit_breaker.py` — governance breaker

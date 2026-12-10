@@ -230,3 +230,148 @@ test('visibility moves a board both ways, and only its creator or a lead may mov
   assert.equal(bad.error, 'audience_required');
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('a new board opens with the three lanes as ordinary groups, and a lane can be duplicated', () => {
+  const { boards, dir } = makeBoards();
+  const { board } = boards.create('tom', 'tech', { title: 'Canvas' });
+  assert.equal(board.groups.length, 3);
+  assert.deepEqual(board.groups.map((group) => group.title), ['What we learned', 'What we suspect', 'Next step']);
+  assert.deepEqual(board.cards, [], 'the lanes start empty');
+  assert.ok(board.view && board.view.zoom === 1);
+
+  const note = boards.addNode('tom', 'tech', board.id, {
+    type: 'note', group: board.groups[0].id, text: 'the fiber btest is clean',
+  });
+  assert.equal(note.ok, true);
+  assert.equal(note.node.column, 'learned');
+  assert.equal(boards.get(board.id, 'tech', 'tom').cards.length, 1);
+
+  const copy = boards.duplicateNode('tom', 'tech', board.id, board.groups[0].id, { title: 'Vendor questions', dx: 400 });
+  assert.equal(copy.ok, true);
+  assert.equal(copy.node.title, 'Vendor questions');
+  assert.notEqual(copy.node.lane, 'learned', 'a copied lane is its own lane');
+  assert.equal(copy.copied.length, 1, 'its notes came with it');
+  const after = boards.get(board.id, 'tech', 'tom');
+  assert.equal(after.groups.length, 4);
+  assert.equal(after.cards.length, 2);
+  assert.match(boards.planText('tom', 'tech', board.id), /## Vendor questions\n- the fiber btest is clean/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('a node write follows the revision, and dragging a lane takes its notes along', () => {
+  const { boards, dir } = makeBoards();
+  const { board } = boards.create('tom', 'tech', { title: 'Move' });
+  const lane = board.groups[0];
+  const note = boards.addNode('tom', 'tech', board.id, { type: 'note', group: lane.id, text: 'inside the lane' }).node;
+  const moved = boards.putNode('dana', 'tech', board.id, lane.id, { rev: 2, x: lane.x + 120, y: lane.y + 40 });
+  assert.equal(moved.ok, true);
+  const board2 = boards.get(board.id, 'tech', 'tom');
+  const child = board2.nodes.find((node) => node.id === note.id);
+  assert.equal(child.x, note.x + 120);
+  assert.equal(child.y, note.y + 40);
+  const stale = boards.putNode('tom', 'tech', board.id, lane.id, { rev: 2, title: 'late' });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.error, 'stale');
+  assert.equal(stale.node.title, lane.title);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('an edge joins two live nodes, refuses a duplicate, and disappears with a node', () => {
+  const { boards, dir } = makeBoards();
+  const { board } = boards.create('tom', 'tech', { title: 'Links' });
+  const a = boards.addNode('tom', 'tech', board.id, { type: 'note', text: 'suspect the sector' }).node;
+  const b = boards.addNode('tom', 'tech', board.id, { type: 'note', text: 'test at night' }).node;
+  const edge = boards.addEdge('tom', 'tech', board.id, { from: a.id, to: b.id, label: 'next' });
+  assert.equal(edge.ok, true);
+  assert.equal(boards.addEdge('tom', 'tech', board.id, { from: a.id, to: b.id }).error, 'edge_exists');
+  assert.equal(boards.addEdge('tom', 'tech', board.id, { from: a.id, to: a.id }).error, 'bad_edge');
+  assert.equal(boards.get(board.id, 'tech', 'tom').edges.length, 1);
+  assert.equal(boards.removeNode('tom', 'tech', board.id, b.id, 2).ok, true);
+  assert.deepEqual(boards.get(board.id, 'tech', 'tom').edges, []);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('a version-1 board file opens as a canvas with the same cards in the same lanes', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'boards-v1-'));
+  const file = path.join(dir, 'boards.json');
+  const at = '2026-01-01T00:00:00.000Z';
+  fs.writeFileSync(file, JSON.stringify({
+    version: 1,
+    boards: {
+      old123: {
+        id: 'old123', title: 'Old board', site: 'TWR-1', scope: 'community', audience: [],
+        created_by: 'tom', created_at: at, updated_at: at,
+        cards: {
+          c1: { id: 'c1', column: 'learned', text: 'a fact', author: 'tom', created_at: at, updated_at: at, updated_by: 'tom', rev: 1, deleted: false },
+          c2: { id: 'c2', column: 'next', text: 'a step', author: 'dana', created_at: at, updated_at: at, updated_by: 'dana', rev: 1, deleted: false },
+        },
+      },
+    },
+  }));
+  const boards = createBoards({ file, log: () => {} });
+  const board = boards.get('old123', 'tech', 'tom');
+  assert.equal(board.groups.length, 3);
+  assert.deepEqual(board.cards.map((card) => [card.id, card.column, card.text]),
+    [['c1', 'learned', 'a fact'], ['c2', 'next', 'a step']]);
+  const text = boards.planText('tom', 'tech', 'old123');
+  assert.match(text, /## What we learned\n- a fact {2}\(tom\)/);
+  assert.match(text, /## Next step\n- a step {2}\(dana\)/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('presence names where a person is working, is throttled, and fades on its own', () => {
+  let clock = 1000000;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'boards-presence-'));
+  const boards = createBoards({ file: path.join(dir, 'b.json'), log: () => {}, now: () => clock });
+  const { board } = boards.create('tom', 'tech', { title: 'Live' });
+  const note = boards.addNode('tom', 'tech', board.id, { type: 'note', text: 'here' }).node;
+  const one = boards.touchPresence('dana', 'tech', board.id, { x: 12, y: 34, node_id: note.id, editing: true });
+  assert.equal(one.ok, true);
+  assert.equal(one.people.length, 1);
+  assert.equal(one.people[0].handle, 'dana');
+  assert.equal(one.people[0].editing, true);
+  clock += 10;
+  assert.equal(boards.touchPresence('dana', 'tech', board.id, { x: 20 }).throttled, true, 'a cursor cannot write 60 times a second');
+  clock += 100;
+  const two = boards.touchPresence('vic', 'viewer', board.id, { x: 1, y: 2 });
+  assert.equal(two.people.length, 2);
+  clock += 30000;
+  assert.deepEqual(boards.presence(board.id, 'tech', 'tom'), []);
+  assert.equal(boards.presence('no-such-board', 'tech', 'tom'), null, 'an unknown board has no presence');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('an action node only names a real action, and only the hub writes its result', () => {
+  const { boards, dir } = makeBoards();
+  const { board } = boards.create('tom', 'tech', { title: 'Actions' });
+  assert.equal(boards.addNode('tom', 'tech', board.id, { type: 'action', data: { action: 'shell.run' } }).error, 'unknown_action');
+  assert.equal(boards.addNode('tom', 'tech', board.id, { type: 'action', data: { action: 'chat.alert', params: {} } }).error, 'unknown_action');
+  const made = boards.addNode('tom', 'tech', board.id, {
+    type: 'action', title: 'Check the site', data: { action: 'site.summary', params: { site: 'TWR-012' } },
+  });
+  assert.equal(made.ok, true);
+  assert.equal(made.node.result, null);
+  const saved = boards.recordResult('tom', 'tech', board.id, made.node.id, { ok: true, title: 'Site · TWR-012', summary: '4 records' });
+  assert.equal(saved.ok, true);
+  assert.equal(saved.node.result.summary, '4 records');
+  const hidden = boards.create('tom', 'tech', { title: 'Techs only', scope: 'restricted', audience: ['tech'] }).board;
+  assert.equal(boards.recordResult('vic', 'viewer', hidden.id, made.node.id, { ok: true }).status, 404,
+    'a viewer outside the audience cannot even write to it');
+  const changed = boards.putNode('tom', 'tech', board.id, made.node.id, {
+    rev: 2, data: { action: 'site.summary', params: { site: 'TWR-999' } },
+  });
+  assert.equal(changed.ok, true);
+  assert.equal(changed.node.result, null, 'a changed action forgets the old answer');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('the shared camera is clamped to something usable', () => {
+  const { boards, dir } = makeBoards();
+  const { board } = boards.create('tom', 'tech', { title: 'View' });
+  const out = boards.setView('vic', 'viewer', board.id, { x: -400, y: 250, zoom: 99 });
+  assert.equal(out.ok, true);
+  assert.equal(out.view.zoom, 2.5);
+  assert.equal(out.view.x, -400);
+  assert.equal(boards.setView('vic', 'viewer', board.id, { zoom: 0.01 }).view.zoom, 0.25);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

@@ -11,6 +11,8 @@
 <script src="vendor/xterm.js" defer></script>
 <script src="vendor/addon-canvas.js" defer></script>
 <script src="vendor/addon-fit.js" defer></script>
+<script src="board.js" defer></script>
+<script src="duel.js" defer></script>
 <script src="arcade.js" defer></script>
 <script src="app.js" defer></script>
 </head>
@@ -368,30 +370,40 @@
                 <button id="board-vis-cancel" type="button" class="button small ghost">Cancel</button>
               </div>
             </div>
-            <div class="board-columns" id="board-columns"></div>
-            <p class="muted empty" id="board-empty" hidden>No boards yet. A board is a whiteboard for one incident: what you learned, what you suspect, what you do next.</p>
+            <div class="board-stage">
+              <div class="board-canvas" id="board-canvas-host"></div>
+              <aside class="card board-inspector" id="board-inspector" hidden></aside>
+            </div>
+            <p class="muted empty" id="board-empty" hidden>No boards yet. A board is a shared canvas for one incident: notes, a ticket, a site and a few simple actions, with three lanes to start from.</p>
           </div>
         </div>
       </section>
 
-      <!-- Three games, each in its own full-size pane. Nothing here is operational; the only thing
-           that leaves the page is a score, and a leaderboard keeps one best run per person. -->
+      <!-- Four games, each in its own full-size pane. Nothing here is operational; the only thing
+           that leaves the page is a score, and a ladder keeps one best run per person. Packet Duel is
+           server-owned: the hub decides every move and records the result. -->
       <section id="view-arcade" class="view" hidden>
         <div class="arcade-tabs" id="arcade-tabs" role="tablist" aria-label="Games">
           <button type="button" class="arcade-tab" role="tab" data-arcade-game="splicer">
-            <span>Fiber Splicer</span><span class="arcade-tab-best" data-best="splicer">no best</span>
+            <span class="arcade-tab-name">Fiber Splicer</span><span class="arcade-tab-best" data-best="splicer">no best</span>
           </button>
           <button type="button" class="arcade-tab" role="tab" data-arcade-game="tuner">
-            <span>Spectrum Tuner</span><span class="arcade-tab-best" data-best="tuner">no best</span>
+            <span class="arcade-tab-name">Spectrum Tuner</span><span class="arcade-tab-best" data-best="tuner">no best</span>
           </button>
           <button type="button" class="arcade-tab" role="tab" data-arcade-game="fade">
-            <span>Rain Fade Defender</span><span class="arcade-tab-best" data-best="fade">no best</span>
+            <span class="arcade-tab-name">Rain Fade Defender</span><span class="arcade-tab-best" data-best="fade">no best</span>
           </button>
+          <button type="button" class="arcade-tab" role="tab" data-arcade-game="duel">
+            <span class="arcade-tab-name">Packet Duel</span><span class="arcade-tab-best" data-best="duel">no best</span>
+            <span class="arcade-tab-new">2P</span>
+          </button>
+          <button type="button" class="arcade-hall-link" id="arcade-hall-link">Hall of Fame <span aria-hidden="true">→</span></button>
         </div>
 
-        <article class="arcade-pane">
+        <article class="arcade-pane" id="arcade-pane">
           <div class="arcade-head">
-            <div>
+            <div class="arcade-heading">
+              <p class="arcade-eyebrow" id="arcade-kicker">NOC arcade</p>
               <h2 id="arcade-title">Fiber Splicer</h2>
               <p id="arcade-blurb" class="muted small"></p>
             </div>
@@ -399,45 +411,360 @@
               <span class="muted small">Your best</span>
               <strong id="arcade-best">—</strong>
               <span class="muted small" id="arcade-plays"></span>
+              <div class="arcade-pills">
+                <span class="arcade-pill" id="arcade-duration"></span>
+                <span class="arcade-pill" id="arcade-input"></span>
+              </div>
             </div>
           </div>
-          <div class="arcade-screen" id="arcade-screen">
-            <canvas id="arcade-canvas" width="1280" height="720" tabindex="0"
-                    aria-label="Arcade game"></canvas>
-            <div class="arcade-overlay" id="arcade-overlay">
-              <p class="arcade-eyebrow" id="arcade-over-eyebrow">NOC ARCADE</p>
-              <h2 id="arcade-over-title">Fiber Splicer</h2>
-              <p id="arcade-over-text" class="muted"></p>
-              <button type="button" class="button" id="arcade-over-button">Play</button>
+
+          <div class="arcade-stage">
+            <div class="arcade-playfield">
+              <div class="arcade-screen" id="arcade-screen">
+                <canvas id="arcade-canvas" width="1280" height="720" tabindex="0"
+                        aria-label="Arcade game"></canvas>
+                <div class="arcade-fx" aria-hidden="true"></div>
+                <div class="arcade-overlay" id="arcade-overlay">
+                  <p class="arcade-eyebrow" id="arcade-over-eyebrow">NOC ARCADE</p>
+                  <h2 id="arcade-over-title">Fiber Splicer</h2>
+                  <p id="arcade-over-text" class="muted"></p>
+                  <p class="arcade-over-keys" id="arcade-over-keys"></p>
+                  <button type="button" class="button" id="arcade-over-button">Play</button>
+                </div>
+                <button type="button" class="arcade-exit" id="arcade-exit">Exit fullscreen</button>
+              </div>
+
+              <!-- Packet Duel: a card table, not a canvas. The hub owns the match; this is its face. -->
+              <div class="duel" id="duel-panel" hidden>
+                <div class="duel-bar">
+                  <div class="duel-room" id="duel-room">
+                    <strong>Packet Duel</strong>
+                    <span>Keep your signal up. Get theirs to 0.</span>
+                  </div>
+                  <div class="duel-actions">
+                    <button type="button" class="button small" id="duel-bot">Play the bot</button>
+                    <button type="button" class="button small ghost" id="duel-create">Play with a friend</button>
+                    <form class="duel-join" id="duel-join" autocomplete="off">
+                      <input id="duel-code" type="text" maxlength="4" placeholder="CODE" aria-label="Room code" spellcheck="false">
+                      <button type="submit" class="button small ghost">Join</button>
+                    </form>
+                    <button type="button" class="button small ghost" id="duel-leave" hidden>Leave game</button>
+                  </div>
+                </div>
+
+                <div class="duel-lobby" id="duel-lobby" hidden>
+                  <div class="duel-lobby-main">
+                    <p class="arcade-eyebrow" id="duel-code-label">Room open. Waiting for a friend.</p>
+                    <div class="duel-lobby-code" id="duel-code-value">—</div>
+                    <p class="muted small">Send this code to a friend. The game starts when they join.</p>
+                    <div class="duel-lobby-actions">
+                      <button type="button" class="button" id="duel-copy">Copy code</button>
+                      <button type="button" class="button ghost" id="duel-lobby-bot">Play the bot instead</button>
+                    </div>
+                    <p class="duel-lobby-wait"><span class="duel-pulse" aria-hidden="true"></span><span id="duel-lobby-note">Waiting for a friend…</span></p>
+                  </div>
+                  <div class="duel-lobby-art" aria-hidden="true"><img src="art/bot.webp" alt=""></div>
+                </div>
+
+                <div class="duel-table" id="duel-table" hidden>
+                  <div class="duel-arena" id="duel-arena">
+                    <div class="duel-arena-art" aria-hidden="true"></div>
+                    <div class="duel-arena-glow" aria-hidden="true"></div>
+                    <div class="duel-fx" id="duel-fx" aria-hidden="true"></div>
+                    <div class="duel-fighter them" id="duel-them">
+                      <div class="duel-portrait bot" id="duel-them-portrait">
+                        <img id="duel-them-img" src="art/bot.webp" alt="" draggable="false">
+                        <span class="duel-initials" id="duel-them-initials">RB</span>
+                      </div>
+                      <div class="duel-thought" id="duel-thought" hidden>
+                        <span class="duel-thought-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                        <span id="duel-thought-text">picking a card</span>
+                      </div>
+                      <div class="duel-fighter-name" id="duel-them-name">Bot</div>
+                      <div class="duel-integrity"><b id="duel-them-link">20</b><span>/ 20 signal</span></div>
+                      <div class="duel-meter"><div class="duel-meter-fill them" id="duel-them-link-fill"></div></div>
+                      <div class="duel-tags">
+                        <span class="duel-tag shield" id="duel-them-shield">0 shield</span>
+                        <span class="duel-tag duel-hand-tag"><span class="duel-cardbacks" id="duel-them-back" aria-hidden="true"></span><span id="duel-them-hand">—</span></span>
+                      </div>
+                      <div class="duel-delta" id="duel-them-delta" aria-hidden="true"></div>
+                    </div>
+
+                    <div class="duel-wire" aria-hidden="true">
+                      <span class="duel-wire-node"></span>
+                      <span class="duel-wire-run"><span class="duel-wire-packets" id="duel-packets"></span></span>
+                      <span class="duel-wire-node"></span>
+                      <span class="duel-wire-label">the wire</span>
+                    </div>
+
+                    <div class="duel-fighter you" id="duel-you">
+                      <div class="duel-portrait human" id="duel-you-portrait">
+                        <span class="duel-initials" id="duel-you-initials">—</span>
+                      </div>
+                      <div class="duel-fighter-name" id="duel-you-name">You</div>
+                      <div class="duel-integrity"><b id="duel-you-link">20</b><span>/ 20 signal</span></div>
+                      <div class="duel-meter"><div class="duel-meter-fill you" id="duel-you-link-fill"></div></div>
+                      <div class="duel-tags">
+                        <span class="duel-tag shield" id="duel-you-shield">0 shield</span>
+                        <span class="duel-tag" id="duel-you-hand">—</span>
+                      </div>
+                      <div class="duel-delta" id="duel-you-delta" aria-hidden="true"></div>
+                    </div>
+
+                    <div class="duel-callout" id="duel-callout" hidden><span id="duel-callout-text">Your turn</span></div>
+                    <div class="duel-reveal" id="duel-reveal" hidden data-side="them">
+                      <p class="duel-reveal-label" id="duel-reveal-label">Bot plays</p>
+                      <div class="duel-reveal-card">
+                        <div class="duel-reveal-inner">
+                          <div class="duel-reveal-face">
+                            <img id="duel-reveal-art" alt="">
+                            <span class="duel-reveal-cost" id="duel-reveal-cost">1</span>
+                            <span class="duel-reveal-name" id="duel-reveal-name">ACK</span>
+                          </div>
+                          <div class="duel-reveal-back"><img src="art/cardback.webp" alt=""></div>
+                        </div>
+                      </div>
+                      <p class="duel-reveal-text" id="duel-reveal-text">Hit for 3.</p>
+                    </div>
+                  </div>
+
+                  <div class="duel-bottom">
+                    <aside class="duel-feed" aria-label="Game log">
+                      <div class="duel-feed-head"><span>Log</span><span class="duel-feed-live" aria-hidden="true"></span></div>
+                      <ol class="duel-log" id="duel-log"></ol>
+                    </aside>
+                    <div class="duel-play">
+                      <div class="duel-play-head">
+                        <span class="duel-turnline" id="duel-turnline">Waiting for a second player…</span>
+                        <span class="duel-energy" id="duel-energy" aria-label="Energy"></span>
+                      </div>
+                      <div class="duel-hand" id="duel-hand"></div>
+                      <div class="duel-foot">
+                        <span class="muted small" id="duel-hint">The number on a card is its energy cost. You get 3 each turn.</span>
+                        <button type="button" class="button small ghost" id="duel-pass" hidden>End turn</button>
+                        <button type="button" class="button small" id="duel-again-foot" hidden>Play another duel</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="duel-over" id="duel-over" hidden>
+                  <p class="arcade-eyebrow" id="duel-over-eyebrow">GAME OVER</p>
+                  <h3 id="duel-over-title">Game over</h3>
+                  <p id="duel-over-text" class="muted small"></p>
+                  <div class="duel-over-stats" id="duel-over-stats"></div>
+                  <div class="duel-over-actions">
+                    <button type="button" class="button" id="duel-again">Play another duel</button>
+                    <button type="button" class="button ghost" id="duel-dismiss">See the final board</button>
+                  </div>
+                </div>
+                <button type="button" class="arcade-exit" id="duel-exit">Exit fullscreen</button>
+              </div>
+
+              <div class="arcade-controls">
+                <button type="button" class="button" id="arcade-play">Play</button>
+                <button type="button" class="button ghost small" id="arcade-music" aria-pressed="true" aria-label="Background music">Music on</button>
+                <button type="button" class="button ghost small" id="arcade-sound" aria-pressed="true" aria-label="Sound effects">Effects on</button>
+                <button type="button" class="button ghost small" id="arcade-full">Fullscreen</button>
+                <span id="arcade-status" class="muted small"></span>
+                <span id="arcade-keys" class="muted small arcade-keys"></span>
+              </div>
             </div>
-          </div>
-          <div class="arcade-controls">
-            <span id="arcade-keys" class="muted small"></span>
-            <button type="button" class="button" id="arcade-play">Play</button>
-            <button type="button" class="button ghost small" id="arcade-sound" aria-pressed="true">Sound on</button>
-            <span id="arcade-status" class="muted small"></span>
+
+            <aside class="arcade-brief" aria-label="How to play">
+              <div class="brief-head">
+                <h3>How to play</h3>
+                <span class="muted small" id="arcade-brief-tag">solo</span>
+              </div>
+              <div id="arcade-how" class="brief-body"></div>
+            </aside>
           </div>
         </article>
 
-        <div class="split">
-          <article class="card">
-            <div class="card-head">
-              <h2>Leaderboard</h2>
-              <span class="muted small">best run per person, per game</span>
+        <div class="arcade-lower">
+          <article class="card arcade-hall-teaser">
+            <div class="arcade-hall-teaser-art" aria-hidden="true"><img src="art/trophy.webp" alt=""></div>
+            <div class="arcade-hall-teaser-copy">
+              <p class="arcade-eyebrow">Hall of Fame</p>
+              <h2 id="arcade-hall-title">The board is empty</h2>
+              <p class="muted small" id="arcade-hall-text">Every run lands against your handle. Open the Hall for the full ladders, duel records and recent runs.</p>
+              <div class="arcade-hall-top" id="arcade-hall-top"></div>
+              <button type="button" class="button small" id="arcade-hall-open">Open the Hall of Fame</button>
             </div>
-            <div id="arcade-boards" class="arcade-boards"></div>
-            <p id="arcade-empty" class="muted empty" hidden>No scores yet. Play something.</p>
           </article>
           <article class="card">
             <div class="card-head"><h2>House rules</h2></div>
             <ul class="muted small arcade-rules">
-              <li>Scores are yours: one best run per game is kept against your handle.</li>
-              <li>Fiber Splicer is a 60-second shift; Spectrum Tuner and Rain Fade Defender run until the signal dies.</li>
+              <li>Scores are yours: one best run per game is kept against your handle, and only the hub can record a duel.</li>
+              <li>Fiber Splicer is a 60-second shift; Spectrum Tuner runs until the signal dies; Rain Fade Defender until the last site falls.</li>
+              <li>Packet Duel is for you and the bot, or you and a friend. A 4-letter code is the invite.</li>
               <li>Nothing here touches tickets, devices or the agent. It is a break room.</li>
-              <li>Keyboard first: every game plays without a mouse. Sound can be muted.</li>
+              <li>Keyboard first: every game plays without a mouse. F fullscreens the game itself, and music and effects can be turned off separately.</li>
             </ul>
           </article>
         </div>
+      </section>
+
+      <!-- The Hall of Fame: the arcade's scoreboard as its own room. It reads the same
+           /api/v1/arcade payload the arcade does, and writes nothing. -->
+      <section id="view-leaderboard" class="view" hidden>
+        <div class="hall-hero">
+          <div class="hall-hero-art" aria-hidden="true"><img src="art/trophy.webp" alt=""></div>
+          <div class="hall-hero-copy">
+            <p class="arcade-eyebrow">Hall of Fame</p>
+            <h2>Bragging rights, with receipts</h2>
+            <p class="muted">One best run per person per game, a duel ladder kept by wins and streaks, and
+every recent run on the board. Scores are self-reported except Packet Duel, where the hub counts
+its own matches.</p>
+            <div class="hall-stats" id="hall-stats"></div>
+          </div>
+        </div>
+
+        <div class="hall-tabs" id="hall-tabs" role="tablist" aria-label="Leaderboards">
+          <button type="button" class="hall-tab" role="tab" data-hall-game="duel">Packet Duel</button>
+          <button type="button" class="hall-tab" role="tab" data-hall-game="splicer">Fiber Splicer</button>
+          <button type="button" class="hall-tab" role="tab" data-hall-game="tuner">Spectrum Tuner</button>
+          <button type="button" class="hall-tab" role="tab" data-hall-game="fade">Rain Fade Defender</button>
+        </div>
+
+        <div class="hall-grid">
+          <article class="card hall-main">
+            <div class="card-head">
+              <h2 id="hall-board-title">Packet Duel · ladder</h2>
+              <span class="muted small" id="hall-board-note"></span>
+            </div>
+            <div class="hall-podium" id="hall-podium"></div>
+            <div class="hall-board" id="hall-board"></div>
+            <p id="hall-empty" class="muted empty" hidden>No one has played this one yet. Be the first name on it.</p>
+          </article>
+          <aside class="card hall-side">
+            <div class="hall-you" id="hall-you"></div>
+            <div class="card-head">
+              <h2>Recent runs</h2>
+              <span class="muted small">newest first</span>
+            </div>
+            <ol class="hall-recent" id="hall-recent"></ol>
+            <p id="hall-recent-empty" class="muted empty" hidden>Nothing on the wire yet.</p>
+            <p class="muted small hall-side-foot">A run is a single game finished. A duel is a whole match, so a win is worth more than a lucky score.</p>
+          </aside>
+        </div>
+      </section>
+
+      <section id="view-settings" class="view" hidden>
+        <div class="cols">
+          <article class="card">
+            <div class="card-head">
+              <h2>Your setup</h2>
+              <span class="muted small">one time, then your agent is ready</span>
+            </div>
+            <ol id="setup-steps" class="setup-steps"></ol>
+            <p class="muted small">These connections belong to you. Batch runs and the shared account
+              tab keep using the team's credentials.</p>
+          </article>
+          <article class="card">
+            <div class="card-head"><h2>You</h2></div>
+            <dl id="settings-who" class="facts"></dl>
+            <p id="settings-agent-note" class="muted small"></p>
+            <button type="button" class="button ghost small" data-goto="agent">Open your agent</button>
+          </article>
+        </div>
+
+        <article class="card" id="sonar-connect-card">
+          <div class="card-head">
+            <h2>Sonar</h2>
+            <span id="sonar-status" class="muted small"></span>
+          </div>
+          <p class="muted small">Connect your own Sonar personal access token so comments, categories
+            and bounces post as you. The hub asks Sonar who the token belongs to and checks that address
+            against your roster entry before it saves anything.</p>
+          <p id="sonar-store-note" class="notice" hidden></p>
+          <div id="sonar-connected" hidden>
+            <dl id="sonar-facts" class="facts"></dl>
+            <p class="muted small">Your own agent panes use this token from their next start; a pane
+              that is already open keeps what it started with. The team token still handles batch runs
+              and the shared account tab.</p>
+            <button id="sonar-disconnect" type="button" class="button ghost small">Disconnect</button>
+            <p id="sonar-disconnect-error" class="error" role="alert" hidden></p>
+          </div>
+          <div id="sonar-form">
+            <h3>Get a token from Sonar</h3>
+            <ol class="setup-instructions">
+              <li>Open <a id="sonar-link" href="#" target="_blank" rel="noopener noreferrer">your Sonar profile</a>.</li>
+              <li>Choose <strong>Personal Access Tokens</strong>, then <strong>Create Personal Access Token</strong>.</li>
+              <li>Name it something like <code id="sonar-token-name">NOC hub</code>, then create it.</li>
+              <li>Copy the token (Sonar shows it once) and paste it here.</li>
+            </ol>
+            <div class="row">
+              <input id="sonar-token" type="password" autocomplete="off" spellcheck="false"
+                     placeholder="paste your Sonar token" aria-label="Sonar personal access token" size="48">
+              <button id="sonar-save" type="button" class="button">Connect Sonar</button>
+            </div>
+            <p id="sonar-error" class="error" role="alert" hidden></p>
+          </div>
+        </article>
+
+        <article class="card" id="mymate-connect-card">
+          <div class="card-head">
+            <h2>MyMate</h2>
+            <span id="mymate-status" class="muted small"></span>
+          </div>
+          <p class="muted small">Connect your own MyMate login so a monitor change or note is made as your
+            account. The hub logs in with it before saving anything.</p>
+          <p id="mymate-store-note" class="notice" hidden></p>
+          <div id="mymate-connected" hidden>
+            <dl id="mymate-facts" class="facts"></dl>
+            <p class="muted small">Your own agent panes use this account from their next start. The shared
+              read-only account still serves batch runs and the shared account tab.</p>
+            <button id="mymate-disconnect" type="button" class="button ghost small">Disconnect</button>
+            <p id="mymate-disconnect-error" class="error" role="alert" hidden></p>
+          </div>
+          <div id="mymate-form">
+            <div class="row">
+              <input id="mymate-user" type="email" autocomplete="username" spellcheck="false"
+                     placeholder="MyMate email" aria-label="MyMate email" size="28">
+              <input id="mymate-password" type="password" autocomplete="current-password"
+                     placeholder="MyMate password" aria-label="MyMate password" size="24">
+              <button id="mymate-save" type="button" class="button">Connect MyMate</button>
+            </div>
+            <p id="mymate-error" class="error" role="alert" hidden></p>
+          </div>
+        </article>
+
+        <article class="card" id="google-connect-card">
+          <div class="card-head">
+            <h2>Google</h2>
+            <span id="google-status" class="muted small"></span>
+          </div>
+          <p class="muted small">Calendar and Sheets work runs as you when your pane has your own Google
+            consent. This is separate from dashboard sign-in: it lets the hub's NOC app act for you for
+            those services, and you can revoke it at any time.</p>
+          <p id="google-note" class="notice" hidden></p>
+          <div id="google-connected" hidden>
+            <dl id="google-facts" class="facts"></dl>
+            <p class="muted small">Your own agent panes get a private OAuth file from their next start.
+              The shared account tab and batch runs keep the team's Google file.</p>
+            <button id="google-disconnect" type="button" class="button ghost small">Disconnect</button>
+            <p id="google-disconnect-error" class="error" role="alert" hidden></p>
+          </div>
+          <div id="google-form">
+            <button id="google-connect" type="button" class="button">Connect Google</button>
+            <p class="muted small">You will see Google's consent screen for Calendar and Sheets. Choose
+              the same work account you use for the hub.</p>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h2>Provided by the hub</h2>
+            <span class="muted small">no setup for you</span>
+          </div>
+          <p class="muted small">Shared services the hub already holds for the team. Your pane reaches
+            them automatically, and their values are never shown here.</p>
+          <table class="table" id="shared-services">
+            <thead><tr><th>Service</th><th>Used for</th><th>Status</th><th>Note</th></tr></thead>
+            <tbody id="shared-body"></tbody>
+          </table>
+        </article>
       </section>
 
       <section id="view-roster" class="view" hidden>
@@ -450,9 +777,12 @@
             a role; a member without one is only a guest. <strong>Pane</strong> is that person's agent
             pane on this hub: <em>read</em> holds the organization's read credentials, <em>write</em>
             adds the device-write flags, and <em>admin</em> also gets a writable checkout for repo and
-            site-pack work. <em>default</em> follows the role (viewer and tech read, lead admin).</p>
+            site-pack work. <em>default</em> follows the role (viewer and tech read, lead admin).
+            <strong>Sonar</strong>, <strong>MyMate</strong> and <strong>Google</strong> are the
+            connections that person made for their own panes; disconnecting one only removes this
+            hub's copy.</p>
           <table class="table" id="members">
-            <thead><tr><th>Handle</th><th>Name</th><th>Role</th><th>Pane</th><th>Email</th><th>Active</th><th></th></tr></thead>
+            <thead><tr><th>Handle</th><th>Name</th><th>Role</th><th>Pane</th><th>Email</th><th>Sonar</th><th>MyMate</th><th>Google</th><th>Active</th><th></th></tr></thead>
             <tbody id="members-body"></tbody>
           </table>
           <p id="members-error" class="error" role="alert" hidden></p>
