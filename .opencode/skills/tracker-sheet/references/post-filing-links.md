@@ -13,18 +13,30 @@ so the map shows what is broken and which ticket owns it.
 
 1. **Link the Sonar ticket** (ticket rows only — alert-only rows have no
    ticket to link):
-   - Site-wide issue (whole site down): link to the site —
+   - Site-wide issue (whole site down): make the site the ticket's PARENT —
+     `updateTicket(id: <ticket_id>, input: { ticketable_type: NetworkSite,
+     ticketable_id: <site_id> })` — then verify `ticketable_type` /
+     `ticketable_id` read back as `NetworkSite` / `<site_id>`. This is the
+     field Sonar's UI, MyMate's Sonar refresh job and every other consumer
+     reads as "the ticket's site". The `network_sites` connection is a
+     SEPARATE field and is empty on essentially every ticket in the tenant,
+     so a connection-only link leaves the ticket looking site-less
+     everywhere else. (Operator-found bug, fixed 2026-12-11: this step used
+     to write only the connection; `updateTicket` with the parent was then
+     proven end-to-end on ticket 118271.) Posting `linkEntityToTicket(...)`
+     as well is harmless and keeps the connection in sync — but never
+     INSTEAD of the parent.
+     Resolve the site by EXACT normalized name (`network_sites` search +
+     post-filter; `Alpha` ≠ `North Alpha`). Ambiguous → ask, never guess.
+     Tickets linked before this fix carry only the connection: if you touch
+     one, set its parent too.
+   - Single-device issue: link to the problem device's InventoryItem —
      `linkEntityToTicket(id: <ticket_id>, input: { linked_entityable_type:
-     NetworkSite, linked_entityable_id: <site_id> })`. Resolve the site by
-     EXACT normalized name (`network_sites` search + post-filter; `Alpha`
-     ≠ `North Alpha`). Ambiguous → ask, never guess. Verify with the
-     ticket's `network_sites` connection. (Live-proven: ticket ↔ site link
-     verified end-to-end once.) `ticketable_*` stays null — the link lives on
-     the connection, not the ticketable fields.)
-   - Single-device issue: link to the problem device's InventoryItem the same
-     way (`linked_entityable_type: InventoryItem`) after an exact `NAME`
-     inventory match per `sonar-api`. No exact single match → attach to the
-     device's site instead and say so.
+     InventoryItem, linked_entityable_id: <device_id> })` — after an exact
+     `NAME` inventory match per `sonar-api`. This stays on the connection
+     deliberately: `ticketable_type` accepts only `NetworkSite` or
+     `Account`, so a device cannot be a ticket parent (not a gap). No exact
+     single match → attach to the device's site instead and say so.
 2. **Note the problem device(s) in MyMate — EVERY ticket row** (geomaps is
    canonical — odd diffs vs regular maps exist, but the notes API is
    map-agnostic). Target rule (operator SOP):
