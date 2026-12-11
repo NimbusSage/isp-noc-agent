@@ -18,12 +18,13 @@ so the map shows what is broken and which ticket owns it.
      ticketable_id: <site_id> })` — then verify `ticketable_type` /
      `ticketable_id` read back as `NetworkSite` / `<site_id>`. This is the
      field Sonar's UI, MyMate's Sonar refresh job and every other consumer
-     reads as "the ticket's site". The `network_sites` connection is a
-     SEPARATE field and is empty on essentially every ticket in the tenant,
-     so a connection-only link leaves the ticket looking site-less
-     everywhere else. (Operator-found bug, fixed 2026-12-11: this step used
-     to write only the connection; `updateTicket` with the parent was then
-     proven end-to-end on ticket 118271.) Posting `linkEntityToTicket(...)`
+     reads as "the ticket's site". `network_sites` is a SEPARATE connection:
+     a ticket created in Sonar's own UI carries both, so a connection-only
+     link leaves the ticket looking site-less everywhere else while our own
+     check still looks satisfied. (Operator-found bug, fixed 2026-12-11: this
+     step used to write only the connection; `updateTicket` with the parent
+     was proven end-to-end on 118271, then set on the 22 existing
+     connection-only tickets.) Posting `linkEntityToTicket(...)`
      as well is harmless and keeps the connection in sync — but never
      INSTEAD of the parent.
      Resolve the site by EXACT normalized name (`network_sites` search +
