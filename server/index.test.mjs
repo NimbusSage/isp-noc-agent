@@ -1553,6 +1553,21 @@ test('a partly configured sign-in refuses to start rather than falling back to t
   assert.match(run.stderr, /HUB_PUBLIC_URL/);
 });
 
+test('HUB_TRUSTED_PROXIES takes proxy addresses and refuses anything else', () => {
+  const d = mkdirs();
+  const ok = srv.collectChecks(baseEnv(d, fakeToken(), { HUB_TRUSTED_PROXIES: '203.0.113.10, 127.0.0.1' }));
+  assert.deepEqual(ok.cfg.trustedProxies, ['203.0.113.10', '127.0.0.1']);
+  assert.ok(!ok.checks.some((c) => c.level === 'FAIL' && c.key === 'HUB_TRUSTED_PROXIES'));
+
+  const none = srv.collectChecks(baseEnv(d, fakeToken()));
+  assert.deepEqual(none.cfg.trustedProxies, [], 'unset must not trust anybody');
+
+  // A range is refused on purpose: only the proxy's own address may name a client, and a CIDR
+  // would let every host in it claim whatever address it likes.
+  const bad = srv.collectChecks(baseEnv(d, fakeToken(), { HUB_TRUSTED_PROXIES: '203.0.113.0/24' }));
+  assert.ok(bad.checks.some((c) => c.level === 'FAIL' && c.key === 'HUB_TRUSTED_PROXIES'));
+});
+
 test('/ui needs a session once sign-in is configured, but its assets stay public', async (t) => {
   const { s } = await signInCase(t);
   for (const route of ['/ui/', '/ui', '/']) {

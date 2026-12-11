@@ -87,9 +87,11 @@ NocAgent/
 │       ├── tracker-sheet/                    # SKILL.md, references/ (3 files)
 │       ├── wave-gui/                         # SKILL.md
 │       └── wireless-health/                  # SKILL.md
-├── deploy/                                   # Systemd templates for the services (webhook, team broker) and the timers
+├── deploy/                                   # Systemd templates for the services and timers, plus the host hardening files (nftables, auditd, sshd)
 │   ├── opencode-batch-home/                  # Empty OpenCode config directory for batch runs, so the operator's global plugins and skills stay out
 │   │   └── opencode.json
+│   ├── audit-nocagent.rules
+│   ├── nftables.conf
 │   ├── noc-agent.protect-tree.conf.template
 │   ├── noc-agent.service.template
 │   ├── noc-backup.service.template
@@ -104,7 +106,8 @@ NocAgent/
 │   ├── noc-treeguard.service.template
 │   ├── noc-treeguard.timer.template
 │   ├── opencode-batch.json
-│   └── pane-sandbox.sh
+│   ├── pane-sandbox.sh
+│   └── sshd-hardening.conf
 ├── docs/                                     # Operator manual pages
 │   ├── n8n/                                  # Importable n8n workflow JSON
 │   │   └── workflow-template.json

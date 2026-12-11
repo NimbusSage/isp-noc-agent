@@ -136,6 +136,21 @@ class Caddy(unittest.TestCase):
                       f"/tmp/hub-tls-test-state/certificates/{HOST}.key", text)
         self.assertIn("reverse_proxy 127.0.0.1:9000", text)
 
+    def test_site_block_logs_every_request_and_sets_the_browser_headers(self):
+        s = hub_tls.settings(dict(BASE))
+        text = hub_tls.caddy_site(s)
+        # An unlogged hub cannot be investigated: the access log is part of the exposure, not a nicety.
+        self.assertIn("\tlog {", text)
+        self.assertIn("output stderr", text)
+        self.assertIn("format json", text)
+        self.assertIn("protocols tls1.2 tls1.3", text)
+        for header in ("Strict-Transport-Security", "X-Content-Type-Options",
+                       "X-Frame-Options", "Referrer-Policy", "-Server"):
+            self.assertIn(header, text)
+        self.assertIn("read_header 20s", text)
+        # The generated file is handed straight to Caddy, so an unbalanced brace is a broken hub.
+        self.assertEqual(text.count("{"), text.count("}"), text)
+
     def test_write_caddy_creates_the_file(self):
         target = Path("/tmp/hub-tls-test-Caddyfile")
         try:

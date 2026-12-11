@@ -1,0 +1,49 @@
+## NocAgent host audit rules - the record of who changed the things that decide who gets in.
+##
+## Without these, the only evidence after an intrusion is a login line: no way to see that an
+## account was added, a key appended, sshd relaxed, or a unit dropped in. Watch the files that
+## grant access, and one signal for what an interactive user ran.
+##
+##   install   install -d -m 0750 /etc/audit/rules.d
+##             install -m 0640 deploy/audit-nocagent.rules /etc/audit/rules.d/nocagent.rules
+##             augenrules --load          (or: systemctl restart auditd)
+##   read      ausearch -k noc-ssh-keys -i     # -k takes one key at a time
+##             aureport -au                  # every authentication event
+##   undo      rm /etc/audit/rules.d/nocagent.rules && augenrules --load
+
+-D
+-b 8192
+--backlog_wait_time 60000
+-f 1
+
+# Accounts and privilege.
+-w /etc/passwd -p wa -k noc-identity
+-w /etc/shadow -p wa -k noc-identity
+-w /etc/group -p wa -k noc-identity
+-w /etc/gshadow -p wa -k noc-identity
+-w /etc/sudoers -p wa -k noc-privilege
+-w /etc/sudoers.d/ -p wa -k noc-privilege
+
+# How someone gets a shell, and what sshd will accept.
+-w /etc/ssh/sshd_config -p wa -k noc-sshd
+-w /etc/ssh/sshd_config.d/ -p wa -k noc-sshd
+-w /root/.ssh/ -p wa -k noc-ssh-keys
+-w /home/ -p wa -k noc-ssh-keys
+
+# The hub's own exposure: the proxy config, the certificate key, and the firewall.
+-w /etc/caddy/ -p wa -k noc-hub-config
+-w /etc/nocagent/ -p wa -k noc-hub-config
+-w /etc/nftables.conf -p wa -k noc-firewall
+-w /etc/audit/ -p wa -k noc-audit
+
+# Persistence that survives a reboot.
+-w /etc/systemd/system/ -p wa -k noc-persistence
+-w /lib/systemd/system/ -p wa -k noc-persistence
+-w /etc/cron.d/ -p wa -k noc-persistence
+-w /etc/crontab -p wa -k noc-persistence
+-w /var/spool/cron/ -p wa -k noc-persistence
+
+# What an interactive account actually ran. Services run with no login uid, so this is about
+# people, not the agent itself; keeping only auid >= 1000 is what stops it becoming a firehose.
+-a always,exit -F arch=b64 -S execve -F auid>=1000 -F auid!=4294967295 -k noc-exec
+-a always,exit -F arch=b32 -S execve -F auid>=1000 -F auid!=4294967295 -k noc-exec

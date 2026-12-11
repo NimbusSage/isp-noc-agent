@@ -67,6 +67,51 @@ sudo systemctl start noc-evals.service     # deterministic golden-set eval
 
 ---
 
+## Host hardening
+
+A hub that answers on the LAN is only as safe as the host under it. Three files in `deploy/`
+carry the host-level controls, and `scripts/install.sh --with-host-hardening` applies all three;
+`--dry-run` prints what would change. Each file starts with its own apply and undo lines, because
+the one thing an operator must never have to guess at is how to put it back.
+
+| File | Installed as | What it does |
+|---|---|---|
+| `deploy/nftables.conf` | `/etc/nftables.conf` | Input policy drop: SSH only from `ADMIN4` (your admin prefix, passed at install time), web, the ticket webhook and the MCP broker from the LAN, everything else counted and dropped |
+| `deploy/audit-nocagent.rules` | `/etc/audit/rules.d/nocagent.rules` | Audit records for accounts, SSH keys, `sshd_config`, the Caddy and certificate files, cron and units |
+| `deploy/sshd-hardening.conf` | `/etc/ssh/sshd_config.d/00-nocagent-hardening.conf` | Keys only: no password login, root by key only, 4 auth tries |
+
+```bash
+sudo bash scripts/install.sh --dry-run --with-host-hardening --admin-nets <cidr>   # print the files, change nothing
+sudo bash scripts/install.sh --with-host-hardening --admin-nets <cidr>            # apply all three
+sshd -T | grep -E '^(passwordauthentication|permitrootlogin)'  # passwordauthentication no
+nft list ruleset | head -40                                    # policy drop on input
+ausearch -k noc-ssh-keys -i | tail                             # key changes since the rules loaded
+```
+
+`ADMIN4` is the only network that may reach SSH, and the file ships with that set to a TEST-NET
+placeholder rather than anyone's real prefix: a tracked file is shared, so the subnet arrives on the
+command line (`--admin-nets <cidr>`, several comma-separated) and install.sh fills it in. Without
+that flag the firewall step is skipped and the sshd and audit changes still apply - say the prefix
+out loud rather than guessing it, because the connection you apply it from survives (`ct state
+established` is accepted) and the *next* one comes from `ADMIN4` or not at all. The file is only
+written when `/etc/nftables.conf` holds no rules of its own; otherwise the ruleset lands in
+`/etc/nftables.d/nocagent.nft` for you to merge.
+
+`WEB_PORTS` in the ruleset is the one line to check against reality: `ss -ltn` is the authority
+on what listens, and a port missing from that set stops working without an error anywhere (ticket
+intake arrives on the webhook port directly, not through Caddy).
+
+`auditd` is a separate package and is not installed by this repository: the rules are installed
+anyway so the record starts the day the daemon arrives (`apt-get install auditd`). It also needs a
+real kernel: inside an LXC container the audit netlink is the host's, so auditd exits and the rules
+never load. On a container, put the same file on the Proxmox host, and treat journald plus the
+Caddy access log as the record you have.
+
+Caddy's own log is not a host control, it is part of the proxy config: `scripts/hub_tls.py
+--write-caddy` renders a JSON access log on stderr into every generated site block, so a hub
+deployed from this repository logs every request to journald from its first start. Read it with
+`journalctl -u caddy -o cat | grep http.log.access`.
+
 ## Monitoring & Troubleshooting
 
 ### Logs
