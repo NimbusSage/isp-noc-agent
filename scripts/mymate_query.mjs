@@ -11,6 +11,8 @@
 //   node scripts/mymate_query.mjs device <device-id>             live status fields
 //   node scripts/mymate_query.mjs ping <device-id> [--hours N]   rtt/loss/jitter summary (default 6 h)
 //   node scripts/mymate_query.mjs links <device-id>              topology links touching the device
+//   node scripts/mymate_query.mjs site-by-sonar-id <site-id>     MyMate site for a Sonar network_sites id (exactly one or none)
+//   node scripts/mymate_query.mjs autolink-skips                 Tower Dispatch auto-linker's unplaced tickets (48 h)
 // Status is MyMate's monitoring state, not proof of reachability. Output never carries credentials.
 import { pathToFileURL } from 'node:url';
 import { loadProjectEnv, login, apiGet, searchDevices } from './mymate_session.mjs';
@@ -37,11 +39,12 @@ function deviceId(raw) {
 
 export async function run(argv) {
   const [cmd, arg] = argv;
-  if (!['site', 'outages', 'device', 'ping', 'links'].includes(cmd)) {
-    throw new Error('usage: mymate_query.mjs site|outages|device|ping|links ... (see the header of this file)');
+  if (!['site', 'outages', 'device', 'ping', 'links', 'site-by-sonar-id', 'autolink-skips'].includes(cmd)) {
+    throw new Error('usage: mymate_query.mjs site|outages|device|ping|links|site-by-sonar-id|autolink-skips ... (see the header of this file)');
   }
   if (['device', 'ping', 'links'].includes(cmd)) deviceId(arg);
   if (cmd === 'site' && (!arg || arg.startsWith('--'))) throw new Error('site needs a name fragment');
+  if (cmd === 'site-by-sonar-id' && !/^\d{1,12}$/.test(String(arg || ''))) throw new Error('sonar site id must be digits');
   const session = await login();
   if (cmd === 'site') {
     const needle = arg.toLowerCase();
@@ -83,12 +86,22 @@ export async function run(argv) {
     return { device_id: Number(arg), hours, samples: samples.length, rtt_ms: stat('rtt_ms'), loss_pct: stat('loss_pct'), jitter_ms: stat('jitter_ms'),
       samples_with_loss: lossy.length, last_ts: samples.length ? samples[samples.length - 1].ts : null };
   }
+  if (cmd === 'site-by-sonar-id') {
+    const sites = rows(await apiGet(session, `/api/sites?sonar_site_id=${arg}`));
+    return { sonar_site_id: Number(arg), total: sites.length,
+      sites: sites.slice(0, 5).map((s) => pick(s, ['id', 'name', 'kind', 'sonar_site_id', 'device_count', 'devices_down'])),
+      note: sites.length === 0 ? 'no MyMate site carries this sonar_site_id — resolve by exact name, or ask' : undefined };
+  }
+  if (cmd === 'autolink-skips') {
+    const list = rows(await apiGet(session, '/api/sonar-tickets/autolink-skips'));
+    return { total: list.length, skips: list.slice(0, 30) };
+  }
   if (cmd === 'links') {
     const id = Number(deviceId(arg));
     const links = rows(await apiGet(session, '/api/links', 120000)).filter((l) => Number(l.a_device_id) === id || Number(l.b_device_id) === id);
     return { device_id: id, total: links.length, links: links.slice(0, 30).map((l) => pick(l, ['id', 'a_device_id', 'b_device_id', 'a_interface', 'b_interface', 'bw_a_mbps', 'bw_b_mbps', 'eff_a_mbps', 'eff_b_mbps', 'status'])) };
   }
-  throw new Error('usage: mymate_query.mjs site|outages|device|ping|links ... (see the header of this file)');
+  throw new Error('usage: mymate_query.mjs site|outages|device|ping|links|site-by-sonar-id|autolink-skips ... (see the header of this file)');
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
