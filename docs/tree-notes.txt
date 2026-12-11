@@ -17,7 +17,7 @@ CONTRIBUTING.md :: Contribution guide: protected files, skill tiers, sign-off, h
 LICENSE :: GPL-3.0
 README.md :: Entry point: two run modes, prerequisites and documentation index
 SECURITY.md :: How to report a vulnerability or a leaked secret
-deploy/ :: systemd templates for the services (webhook, team broker) and the timers
+deploy/ :: systemd templates for the services and timers, plus the host hardening files (nftables, auditd, sshd)
 deploy/opencode-batch-home/ :: Empty OpenCode config directory for batch runs, so the operator's global plugins and skills stay out
 docs/ :: Operator manual pages
 docs/n8n/ :: Importable n8n workflow JSON

@@ -38,6 +38,13 @@ sudo python3 scripts/hub_tls.py --write-caddy          # renders the Caddy site 
 sudo systemctl reload caddy
 ```
 
+The rendered block is where the hub's exposure is hardened, so it is not only a certificate:
+`tls` with a TLS 1.2 floor, a JSON **access log** on stderr, `read_header 20s` so a stalled
+request cannot hold a connection open, and the browser headers
+(`Strict-Transport-Security`, `X-Content-Type-Options: nosniff`,
+`X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: no-referrer`, no `Server`). Never delete the
+`log` block to quiet the journal: without it a request that reached the hub leaves no record.
+
 `HUB_TLS_DNS_PROVIDER=dnsupdate` (default) uses `DNSUPDATE_NAMESERVER`,
 `DNSUPDATE_TSIG_KEY`, `DNSUPDATE_TSIG_SECRET`, `DNSUPDATE_TSIG_ALGORITHM`.
 `HUB_TLS_DNS_PROVIDER=technitium` uses `TECHNITIUM_SERVER_BASE_URL` and
@@ -48,6 +55,7 @@ sudo systemctl reload caddy
 ```bash
 python3 scripts/hub_tls.py --check --json          # ok: true, certificate.not_after set
 systemctl list-timers noc-hub-tls                  # after install.sh --with-hub-tls
+journalctl -u caddy -o cat | grep http.log.access  # one JSON line per request
 ```
 
 Green means: `--check` exits 0, the certificate on disk is the host name asked for, and

@@ -151,6 +151,14 @@ while a TSIG key can be allowed to touch only the challenge record.
    world-readable. Without the directory step the proxy cannot even traverse in: lego
    creates them `0700`, and Caddy fails with a permission error that looks like a
    missing certificate.
+
+   The rendered file also carries the hardening, so a fresh install gets it and not only
+   this one: a TLS 1.2 floor, `read_header 20s`, the browser security headers, and — the
+   part that matters after an incident — a **JSON access log on stderr**. Read it with
+   `journalctl -u caddy -o cat | grep http.log.access`, one line per request with the
+   client address, method, path and status. Caddy redacts `Cookie` and `Authorization`.
+   Do not remove the `log` block to quiet the journal: a request that reached the hub
+   otherwise leaves no record at all, because a reverse proxy logs nothing by default.
 7. **Renewal.** `sudo bash scripts/install.sh --with-hub-tls` installs and enables
    `noc-hub-tls.timer`, which runs `hub_tls.py --renew` daily; lego only replaces the
    certificate inside 30 days and reloads Caddy. Check it with

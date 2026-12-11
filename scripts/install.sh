@@ -9,6 +9,8 @@
 #   sudo bash scripts/install.sh --with-hub-tls   # also install + enable the daily hub certificate timer (needs lego)
 #   sudo bash scripts/install.sh --enable-broker  # also enable + start noc-broker (team MCP tools; needs a token file)
 #   sudo bash scripts/install.sh --no-start       # never start/restart noc-agent, only install + enable it
+#   sudo bash scripts/install.sh --with-host-hardening # also apply deploy/sshd-hardening.conf, deploy/audit-nocagent.rules and deploy/nftables.conf
+#   sudo bash scripts/install.sh --admin-nets CIDR[,CIDR] # with --with-host-hardening: the network(s) allowed to reach SSH (ADMIN4; no default, the firewall is skipped without it)
 #   sudo bash scripts/install.sh --protect-tree   # also make the checkout read-only for the service and its agents (takes effect on restart)
 #   sudo bash scripts/install.sh --unprotect-tree # remove that restriction again
 #   sudo bash scripts/install.sh --node-bin PATH  # node binary baked into the noc-agent unit (default: `node` on PATH, or $NODE_BIN)
@@ -29,9 +31,11 @@ ENABLE_BROKER=0
 NO_START=0
 PROTECT_TREE=0
 UNPROTECT_TREE=0
+WITH_HOST_HARDENING=0
+ADMIN_NETS=""
 NODE_BIN_ARG="${NODE_BIN:-}"
 
-usage() { sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -42,6 +46,8 @@ while [[ $# -gt 0 ]]; do
     --with-hub-tls) WITH_HUB_TLS=1 ;;
     --enable-broker) ENABLE_BROKER=1 ;;
     --no-start) NO_START=1 ;;
+    --with-host-hardening) WITH_HOST_HARDENING=1 ;;
+    --admin-nets) ADMIN_NETS="${2:-}"; shift ;;
     --protect-tree) PROTECT_TREE=1 ;;
     --unprotect-tree) UNPROTECT_TREE=1 ;;
     --node-bin)
@@ -62,6 +68,8 @@ REEXEC_ARGS=()
 [[ $WITH_HUB_TLS -eq 1 ]] && REEXEC_ARGS+=(--with-hub-tls)
 [[ $ENABLE_BROKER -eq 1 ]] && REEXEC_ARGS+=(--enable-broker)
 [[ $NO_START -eq 1 ]] && REEXEC_ARGS+=(--no-start)
+[[ $WITH_HOST_HARDENING -eq 1 ]] && REEXEC_ARGS+=(--with-host-hardening)
+[[ -n "$ADMIN_NETS" ]] && REEXEC_ARGS+=(--admin-nets "$ADMIN_NETS")
 [[ $PROTECT_TREE -eq 1 ]] && REEXEC_ARGS+=(--protect-tree)
 [[ $UNPROTECT_TREE -eq 1 ]] && REEXEC_ARGS+=(--unprotect-tree)
 
@@ -69,6 +77,21 @@ DID=()      # what this run actually changed (printed at the end)
 SKIPPED=()  # things deliberately left alone, with the reason
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
+
+# The firewall ships with ADMIN4 set to a placeholder, because the admin prefix is this
+# organisation's and does not belong in a tracked file. Rendering it here means --dry-run can show
+# exactly the ruleset a real run would install, and the subnet is never typed into the repo.
+render_nftables() {
+  sed "s|^define ADMIN4 = { .* }|define ADMIN4 = { $ADMIN_NETS_FMT }|" "$INSTALL_DIR/deploy/nftables.conf"
+}
+# Validate once, so --dry-run and a real run refuse the same inputs for the same reason.
+ADMIN_NETS_FMT=""
+if [[ -n "$ADMIN_NETS" ]]; then
+  for net in ${ADMIN_NETS//,/ }; do
+    [[ "$net" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]] || fail "--admin-nets takes IPv4 CIDRs (for example 192.0.2.0/24), got: $net"
+  done
+  ADMIN_NETS_FMT="$(printf '%s' "$ADMIN_NETS" | sed 's/, */, /g')"
+fi
 
 # ---- 0. preflight ---------------------------------------------------------------------------------
 # Resolve node (the binary the service will run) and check python3 BEFORE touching anything.
@@ -205,6 +228,18 @@ fi
 if [[ $DRY_RUN -eq 1 ]]; then
   if [[ $CONFIG_OK -eq 1 ]]; then echo "(dry-run: .env passes --check-config; a real run would start noc-agent)";
   else echo "(dry-run: a real run would NOT start noc-agent until .env passes --check-config)"; fi
+  if [[ $WITH_HOST_HARDENING -eq 1 ]]; then
+    echo "----- deploy/sshd-hardening.conf -> /etc/ssh/sshd_config.d/00-nocagent-hardening.conf -----"
+    sed 's/^/  /' "$INSTALL_DIR/deploy/sshd-hardening.conf"
+    echo "----- deploy/audit-nocagent.rules -> /etc/audit/rules.d/nocagent.rules -----"
+    sed 's/^/  /' "$INSTALL_DIR/deploy/audit-nocagent.rules"
+    echo "----- deploy/nftables.conf -> /etc/nftables.conf -----"
+    if [[ -z "$ADMIN_NETS" ]]; then
+      echo "  (a real run would SKIP the firewall: pass --admin-nets <cidr>, the only network allowed to reach SSH)"
+    else
+      render_nftables | sed 's/^/  /'
+    fi
+  fi
   echo "(dry-run — nothing written)"
   exit 0
 fi
@@ -243,6 +278,63 @@ if [[ $WITH_HUB_TLS -eq 1 ]]; then
   DID+=("enabled and started noc-hub-tls.timer (--with-hub-tls): daily certificate renewal for the hub")
 else
   SKIPPED+=("hub certificate renewal timer (pass --with-hub-tls once scripts/hub_tls.py --check is green)")
+fi
+
+# ---- 4b. host hardening (opt-in) ----------------------------------------------------------------------
+if [[ $WITH_HOST_HARDENING -eq 1 ]]; then
+  # sshd: keys only. Debian includes sshd_config.d/*.conf before its own defaults, and the first
+  # value wins, so this file is the effective setting.
+  install -d -m 0755 /etc/ssh/sshd_config.d
+  install -m 0644 "$INSTALL_DIR/deploy/sshd-hardening.conf" /etc/ssh/sshd_config.d/00-nocagent-hardening.conf
+  if sshd -t 2>/dev/null; then
+    if systemctl is-active --quiet ssh.socket; then
+      # Socket-activated sshd: systemd owns the listening socket, so `reload` cannot rebind and
+      # the unit drops to failed ("Address already in use"). Restarting the socket is the correct
+      # move and leaves open sessions alone, because each connection is its own process.
+      systemctl restart ssh.socket 2>/dev/null || true
+    else
+      systemctl reload ssh 2>/dev/null || systemctl restart ssh 2>/dev/null || true
+    fi
+    systemctl reset-failed ssh.service 2>/dev/null || true
+    DID+=("installed /etc/ssh/sshd_config.d/00-nocagent-hardening.conf: password login is off, keys only")
+  else
+    rm -f /etc/ssh/sshd_config.d/00-nocagent-hardening.conf
+    SKIPPED+=("sshd drop-in: 'sshd -t' rejected it, so it was removed again (nothing changed)")
+  fi
+
+  # auditd: the rules ship installed even where the daemon does not, so the record starts on the
+  # day auditd is installed rather than the day someone remembers to copy the file.
+  install -d -m 0750 /etc/audit/rules.d
+  install -m 0640 "$INSTALL_DIR/deploy/audit-nocagent.rules" /etc/audit/rules.d/nocagent.rules
+  if command -v auditctl >/dev/null 2>&1 || command -v augenrules >/dev/null 2>&1; then
+    augenrules --load 2>/dev/null || SKIPPED+=("audit rules installed but 'augenrules --load' failed; check: auditctl -l")
+    DID+=("installed /etc/audit/rules.d/nocagent.rules (account, key, sshd, proxy and persistence files)")
+  else
+    SKIPPED+=("auditd is not installed: rules are in /etc/audit/rules.d/nocagent.rules (apt-get install auditd, then: augenrules --load)")
+  fi
+
+  # firewall: only take over /etc/nftables.conf when nothing else has rules in it. Anything else
+  # would silently replace an existing policy, so the file is left beside it instead. ADMIN4 has no
+  # default on purpose - a ruleset that does not know your admin prefix locks SSH shut.
+  if [[ -z "$ADMIN_NETS" ]]; then
+    SKIPPED+=("firewall: NOT installed because --admin-nets is unset; ADMIN4 is the one network allowed to reach SSH (re-run with --admin-nets <cidr>). sshd and audit changes above are in place either way")
+  else
+    RENDERED_NFT="$(mktemp)"
+    render_nftables > "$RENDERED_NFT"
+    grep -qF "define ADMIN4 = { $ADMIN_NETS_FMT }" "$RENDERED_NFT" || { rm -f "$RENDERED_NFT"; fail "could not fill ADMIN4 into the ruleset; nothing applied"; }
+    nft -c -f "$RENDERED_NFT" || { rm -f "$RENDERED_NFT"; fail "nft rejected the rendered ruleset; nothing applied"; }
+    if [[ -s /etc/nftables.conf ]] && grep -qE 'tcp dport|udp dport|policy drop' /etc/nftables.conf; then
+      install -d -m 0755 /etc/nftables.d
+      install -m 0644 "$RENDERED_NFT" /etc/nftables.d/nocagent.nft
+      SKIPPED+=("firewall: /etc/nftables.conf already carries rules; the NocAgent ruleset is in /etc/nftables.d/nocagent.nft - merge it, then: nft -f /etc/nftables.conf")
+    else
+      install -m 0644 "$RENDERED_NFT" /etc/nftables.conf
+      nft -f /etc/nftables.conf
+      systemctl enable nftables >/dev/null 2>&1 || true
+      DID+=("installed and applied /etc/nftables.conf: SSH only from $ADMIN_NETS_FMT (ADMIN4), web/webhook/MCP from the LAN, everything else dropped - CONFIRM YOU CAN RECONNECT before closing this session")
+    fi
+    rm -f "$RENDERED_NFT"
+  fi
 fi
 
 if [[ $ENABLE_BROKER -eq 1 ]]; then

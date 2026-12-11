@@ -24,6 +24,11 @@ written anywhere except by `lego` itself.
 what to ask for, checks the inputs, and renders the Caddy config. Install it once from
 your package manager or a release binary, then renew with `lego renew` on a timer.
 
+The rendered site block is the exposure, so it is also the place hardening lives: a JSON
+access log on stderr (journald keeps it, and that file is what answers "who reached the
+hub"), the TLS 1.2 floor, and the browser security headers. Every generated install gets
+them; a hub whose proxy is not logged cannot be investigated after the fact.
+
 Exit codes: 0 ok, 2 usage / refused, 3 missing setting or dependency, 4 lego failed.
 """
 
@@ -241,14 +246,58 @@ def cert_info(s: dict) -> dict:
     return info
 
 
+def caddy_options() -> str:
+    """Global options: a stalled request must not be able to hold a connection open.
+
+    Caddy's defaults are already sane; the one gap that matters on a hub with no firewall in
+    front of it is a client that opens a connection and never finishes its headers. Keep the
+    read_header timeout short and leave the idle timeout alone, because the hub streams
+    (`/api/v1/stream`, duel rooms) hold a response open for minutes by design.
+    """
+    return "\n".join([
+        "{",
+        "\tservers {",
+        "\t\ttimeouts {",
+        "\t\t\tread_header 20s",
+        "\t\t}",
+        "\t}",
+        "}",
+        "",
+    ])
+
+
 def caddy_site(s: dict) -> str:
-    """The site block for the hub. Caddy loads the files lego renews; it does not do ACME here."""
+    """The whole Caddyfile for the hub. Caddy loads the files lego renews; it does not do ACME here."""
     crt, key = cert_paths(s)
     return "\n".join([
         "# Managed by scripts/hub_tls.py --write-caddy; edits are overwritten.",
+        caddy_options(),
         f"{s['hostname']} {{",
-        f"\ttls {crt} {key}",
+        "\t# TLS 1.0/1.1 are gone from every current browser; refusing them costs nothing.",
+        f"\ttls {crt} {key} {{",
+        "\t\tprotocols tls1.2 tls1.3",
+        "\t}",
         "\tencode zstd gzip",
+        "",
+        "\t# Every request as one JSON line on stderr, which journald keeps: the client address,",
+        "\t# method, path, status and user agent. Caddy redacts Cookie and Authorization by",
+        "\t# default. Without this a request that reached the hub leaves no trace once the",
+        "\t# connection warning scrolls away, which is the gap an incident review runs into.",
+        "\tlog {",
+        "\t\toutput stderr",
+        "\t\tformat json",
+        "\t}",
+        "",
+        "\t# Headers for a browser on the LAN. HSTS is safe because the certificate is",
+        "\t# already required; SAMEORIGIN rather than DENY keeps the dashboard's own frames",
+        "\t# working while stopping another site from framing it.",
+        "\theader {",
+        "\t\tStrict-Transport-Security \"max-age=31536000\"",
+        "\t\tX-Content-Type-Options \"nosniff\"",
+        "\t\tX-Frame-Options \"SAMEORIGIN\"",
+        "\t\tReferrer-Policy \"no-referrer\"",
+        "\t\t-Server",
+        "\t}",
         "",
         "\t# Everything the hub serves sits behind this one host name. Keep it LAN/VPN-reachable:",
         "\t# the certificate needs no open port, so there is no reason to forward 80 or 443.",

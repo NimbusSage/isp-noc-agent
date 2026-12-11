@@ -451,6 +451,22 @@ function collectChecks(env, opts = {}) {
     try { publicHost = new URL(publicUrl).host || publicUrl; } catch (_) { /* the FAIL above already names it */ }
     if (cfg.oauth.enabled) add('PASS', 'HUB_OAUTH_CLIENT_ID', `set (sign-in for @${oauthDomain} through ${publicHost}, ${Math.round(cfg.oauth.ttlMs / 3600000)}h sessions)`);
   }
+  // -- who may tell us the client address ----------------------------------
+  // Behind the hub's reverse proxy every request arrives from the proxy's own address, so the
+  // audit lines ("Sign-in", "Auth failed") and the rate limiter would all name the proxy and no
+  // one could answer "which address signed in". List that proxy here and the last
+  // X-Forwarded-For hop it appended is used. Unset is the safe default: with no trusted proxy an
+  // X-Forwarded-For header from any client is ignored, so nothing on the LAN can forge its address.
+  const proxyList = (envStr(env, 'HUB_TRUSTED_PROXIES') || '').split(',').map((v) => v.trim()).filter(Boolean);
+  cfg.trustedProxies = [];
+  let badProxy = false;
+  for (const entry of proxyList) {
+    if (net.isIP(entry)) cfg.trustedProxies.push(entry);
+    else { badProxy = true; add('FAIL', 'HUB_TRUSTED_PROXIES', `not an IP address: ${entry.slice(0, 40)} (one address per entry, no CIDR)`); }
+  }
+  if (badProxy) { /* the FAIL lines above already name each bad entry */ }
+  else if (cfg.trustedProxies.length) add('PASS', 'HUB_TRUSTED_PROXIES', `${cfg.trustedProxies.length} address(es) may name the client (audit lines and rate limits use it)`);
+  else add('PASS', 'HUB_TRUSTED_PROXIES', 'not set (audit lines name the connecting peer; correct when nothing proxies the hub)');
   cfg.logMaxBytes = intVar('NOC_LOG_MAX_BYTES', 10 * 1024 * 1024, 1024, 1024 * 1024 * 1024, true);
   cfg.logKeep = intVar('NOC_LOG_KEEP', 5, 1, 100, true);
   cfg.fetchTimeoutMs = intVar('NOC_FETCH_TIMEOUT_MS', 10000, 500, 120000, true);
@@ -2803,8 +2819,18 @@ function checkPendingTrackingOnStartup() {
 // ---------------------------------------------------------------------------
 
 function normalizeRemote(req) {
-  const a = (req.socket && req.socket.remoteAddress) || 'unknown';
-  return a.startsWith('::ffff:') ? a.slice(7) : a;
+  const direct = (req.socket && req.socket.remoteAddress) || 'unknown';
+  const peer = direct.startsWith('::ffff:') ? direct.slice(7) : direct;
+  // Only a configured proxy may name the client. Its own append is the last hop, so a client that
+  // sends its own X-Forwarded-For cannot choose the address we record or rate-limit on.
+  const trusted = (CFG && Array.isArray(CFG.trustedProxies)) ? CFG.trustedProxies : [];
+  if (trusted.length && trusted.includes(peer)) {
+    const hops = String(req.headers['x-forwarded-for'] || '').split(',').map((h) => h.trim()).filter(Boolean);
+    const last = hops.length ? hops[hops.length - 1] : '';
+    const client = last.startsWith('::ffff:') ? last.slice(7) : last;
+    if (net.isIP(client)) return client;
+  }
+  return peer;
 }
 
 function makeRateLimiter({ name, getLimit, getWindowMs }) {
