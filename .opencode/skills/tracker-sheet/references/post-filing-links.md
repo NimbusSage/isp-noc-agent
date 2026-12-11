@@ -36,8 +36,13 @@ so the map shows what is broken and which ticket owns it.
      InventoryItem, linked_entityable_id: <device_id> })` — after an exact
      `NAME` inventory match per `sonar-api`. This stays on the connection
      deliberately: `ticketable_type` accepts only `NetworkSite` or
-     `Account`, so a device cannot be a ticket parent (not a gap). No exact
-     single match → attach to the device's site instead and say so.
+     `Account`, so a device cannot be a ticket parent (not a gap). **Set the
+     ticket's PARENT to that device's site as well** (`ticketable_type:
+     NetworkSite`, `ticketable_id: <site_id>`, verified read-back): MyMate's
+     Tower Dispatch auto-linker resolves tickets by their site, so a device
+     ticket with no parent reads as site-less to it and gets a competing
+     site link (§12.4). No exact single match → attach to the device's site
+     instead and say so.
 2. **Note the problem device(s) in MyMate — EVERY ticket row** (geomaps is
    canonical — odd diffs vs regular maps exist, but the notes API is
    map-agnostic). Target rule (operator SOP):
@@ -115,9 +120,26 @@ so the map shows what is broken and which ticket owns it.
      device instead and flag in the operator report. This does not override
      the ST rule above: it handles a dead-AP case where there is no link
      problem to chase on the ST side.
-   - `GET /api/devices/{id}/sonar-tickets` (or
-     `GET /api/sites/{site_id}/sonar-tickets` for site-wide) first — skip
-     if this ticket is already linked (idempotent).
+   - **Resolve the MyMate site by Sonar id, not by name:**
+     `GET /api/sites?sonar_site_id=<site_id>` (helper: `node
+     scripts/mymate_query.mjs site-by-sonar-id <site_id>`) returns exactly
+     one site or an empty array — no fuzzy match to misread. Use the same
+     site id we set as the ticket's parent in §12.1. Fall back to exact
+     normalized-name matching only when it returns empty (536 sites carried
+     the field on 2026-12-11; older records can have it null). A hit whose
+     `name` disagrees with the tower we filed is a real discrepancy — stop
+     and ask; never resolve it by switching to the name match.
+   - **A link is the lock: GET before POST, never post a second one.** Query
+     the target subject AND the ticket's site (`GET
+     /api/devices/{id}/sonar-tickets` plus `GET
+     /api/sites/{site_id}/sonar-tickets`) — the per-subject check alone
+     cannot see a link the auto-linker placed on the other subject, and the
+     API 409s only a duplicate on the SAME subject, not a site link plus a
+     device link on one ticket. Any hit for this ticket → do not post; report
+     which subject carries it and `linked_by_name`. Move it only if it is ours
+     and on the wrong subject (own mistake, `editable` true): `DELETE
+     /api/sonar-tickets/{linkId}`, then post the correct one. Never delete a
+     link the auto-linker made — that job's link is not ours to rewrite.
    - `POST /api/devices/{id}/sonar-tickets` (or
      `POST /api/sites/{site_id}/sonar-tickets`) `{ "reference": "<ticket#>" }`
      (accepts id, `#id`, or Sonar URL), then re-read the list to verify.
@@ -156,3 +178,33 @@ link for alert-only rows.
 Non-grid alert-only rows (planned/prearranged power events, anything else the
 operator said should just alert) have NO standing note rule — ask the operator
 before writing notes for those.
+
+### 12.4 Interaction with MyMate's Tower Dispatch auto-linker (verified 2026-12-11)
+
+MyMate runs its own linker over Tower Dispatch tickets every 5 minutes. These
+are the operator-confirmed rules it plays by; they decide what §12.1 and §12.3
+must do.
+
+- **It ignores tickets under 10 minutes old**, so a link posted seconds after
+  creation always wins and the job never touches that ticket. Our link is the
+  authority — post it promptly and never lean on "the job will get it". The
+  one real risk is a slow run: past 10 minutes the job may link first, which
+  is why §12.3 checks before posting.
+- **It skips a ticket that already has ANY MyMate link** (site, device or
+  link) — that is its whole notion of "already linked". It does **not** read
+  the Sonar parent, so §12.1's parent write never suppresses it.
+- **It retries**: every pass re-decides every unlinked Tower Dispatch ticket
+  from the last 48 h, resolving MyMate `sonar_site_id` first, then the
+  ticket's `ticketable` / `network_sites`. Consequence: a ticket we filed but
+  failed to link gets picked up by the next pass, so a *failed* link is
+  recoverable — a *wrong* link is not, and is still our mistake to undo.
+- **`GET /api/sonar-tickets/autolink-skips`** lists tickets it could not
+  place (read works with the `nocagent` account; `node
+  scripts/mymate_query.mjs autolink-skips`). Entries clear themselves as soon
+  as anyone links the ticket and age out at 48 h — so it is a **fallback
+  queue to drain**, never a substitute for linking at filing time. Drain it
+  with the sheet row's `Tower1`, which is a stronger key than the subject the
+  job had to guess from.
+- **Ownership**: the job owns site links for tickets we never touched; we own
+  the link for every ticket we file, including device-level ones. A ticket
+  carrying two links is always a defect, never a richer record.

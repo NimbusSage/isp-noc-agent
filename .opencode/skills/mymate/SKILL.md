@@ -151,10 +151,28 @@ curl -s -k -b $JAR "${H[@]}" -X DELETE "$MYMATE_URL/api/sonar-tickets/<link-id>"
 Same shape works for devices and links (`/api/devices/{id}/sonar-tickets`,
 `/api/links/{id}/sonar-tickets`). Always GET-list first and re-read after
 linking. Linking is authorized only when a skill explicitly covers it
-(`tracker-sheet` §11 authorizes the offline-site ticket link); never freelance
+(`tracker-sheet` §12 authorizes the ticket link); never freelance
 links. Guessed routes (`/api/tickets`, `/api/sites/{id}/tickets`,
 `/api/ticket-links`, `/api/linked-tickets`, `/api/sonar-tickets` as a
-collection) all 404 — the subject-scoped path above is the only one.
+collection) all 404.
+
+Two real routes exist beyond the subject-scoped ones (verified live
+2026-12-11):
+
+- **`GET /api/sonar-tickets/autolink-skips`** — the Tower Dispatch
+auto-linker's queue of tickets it could not place (`{"data":[]}` when clear).
+Read-only here; entries clear when anyone links the ticket or age out at 48 h.
+- **Sites carry `sonar_site_id`**, and `GET /api/sites?sonar_site_id=<id>`
+returns exactly one site or `{"data":[]}` — the id mapping to resolve by
+instead of name matching (`node scripts/mymate_query.mjs site-by-sonar-id
+<id>`). Not write-once: staff set and correct it in the site popup
+(`PATCH /api/sites/{id}` with `sonar_site_id`), and the auto-linker never
+overwrites a stored value.
+
+**Auto-linker facts that change how links are posted**: it runs every 5 min
+over Tower Dispatch tickets, ignores tickets under 10 min old, skips any
+ticket that already has any link (site, device or link), and does not read
+the Sonar parent. See `tracker-sheet/references/post-filing-links.md` §12.4.
 
 ### Site rename (keep maps + sites in sync — verified)
 
@@ -210,6 +228,8 @@ itself (same-value PATCH 200s and changes nothing — proven on both
 | `GET /api/alert-events` | Alert log — currently empty |
 | `GET /api/maintenance-windows` | Maintenance windows — currently empty |
 | `GET /api/update-check` | `{current:"1.7.2", latest, update_available}` |
+| `GET /api/sites?sonar_site_id=<id>` | Resolve a MyMate site by its Sonar site id (exactly one or empty) |
+| `GET /api/sonar-tickets/autolink-skips` | Tower Dispatch auto-linker's unplaced tickets (48 h, self-clearing) |
 | `GET /{subjects}/{id}/sonar-tickets` | Linked Sonar tickets (`{subjects}` = `sites`, `devices`, `links`) |
 | `POST /{subjects}/{id}/sonar-tickets` | Link ticket `{reference: "<id|#id|url>"}` — GeoMap symbol while open |
 
