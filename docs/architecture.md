@@ -73,6 +73,7 @@ NocAgent/
 │       ├── peak-scheduler/                   # SKILL.md
 │       ├── program-new-device/               # SKILL.md, references/ (1 files)
 │       ├── rename-site/                      # SKILL.md, references/ (4 files)
+│       ├── repo-auto-update/                 # SKILL.md
 │       ├── reprogram-device/                 # SKILL.md, references/ (4 files)
 │       ├── schedule-field-tech/              # SKILL.md
 │       ├── shift-handoff/                    # SKILL.md
@@ -277,6 +278,7 @@ NocAgent/
 │   ├── rssi_drop_graph.py                    # RSSI drop evidence chart for turned/misaligned wireless links (tracker-sheet SOP)
 │   ├── schedule_dispatch.mjs                 # Field-tech dispatch scheduler — Sonar ticket ➜ Google Calendar appointment
 │   ├── secret_scan.py                        # The one leak/secret scanner (stdlib only, no network)
+│   ├── self_update.py                        # Move this checkout forward to the upstream commit, or stop and say why
 │   ├── skills_lint.baseline.json
 │   ├── skills_lint.py                        # Lint .opencode/skills/*/SKILL.md for portability and hygiene (stdlib only)
 │   ├── sonar_bounce.py                       # Deterministic gate + hardened execution for auto-bounces (IHN / correlated)
@@ -297,7 +299,7 @@ NocAgent/
 │   ├── tree_guard.py                         # Notice when the running checkout stops matching what was reviewed and committed (stdlib + git)
 │   ├── wave_gui.mjs                          # Wave radio web UI driver (puppeteer-core + system Chrome)
 │   ├── wave_rename.py                        # WaveOS rename executor: jq-filter SSID/hostname edits with snapshot/verify/rollback
-│   └── (55 test files)                       # matching *.test.mjs, test_*.py
+│   └── (56 test files)                       # matching *.test.mjs, test_*.py
 ├── server/                                   # Node.js/Express webhook server and its batch prompt template
 │   ├── ui/                                   # Browser dashboard shell (HTML, JS, CSS) the webhook serves at /ui/
 │   │   ├── art/                              # Generated arcade art: card faces, bot moods, arena, card back, hit burst and trophy

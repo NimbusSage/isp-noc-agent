@@ -39,6 +39,33 @@ python3 scripts/tree_guard.py check           # confirms the checkout matches th
 
 `tree_guard.py` also runs every 15 minutes (`noc-treeguard.timer`) and notifies when the checkout drifts. The reasoning and the other safeguards are in [permissions-policy.md](permissions-policy.md).
 
+### Keeping a checkout current (techs and the hub)
+
+Every checkout can move itself to the reviewed commit with one fast-forward:
+
+```bash
+python3 scripts/self_update.py                                    # report only: up to date, or why it is blocked
+python3 scripts/self_update.py --apply                            # the fast-forward itself
+python3 scripts/self_update.py --apply --restart-unit noc-agent   # ... and restart the service
+```
+
+It refuses (exit 3, `needs_human`) rather than guess when a tracked file is edited, HEAD is detached,
+a merge or rebase is open, the checkout is a linked worktree, or local commits split from the remote.
+The only mutation is `git merge --ff-only`, so no update can drop someone's work. Offline is not an
+error: the run reports `unreachable` and the checkout keeps working. `.env`, `site-pack/`, the
+credential store and `backups/` are git-ignored and never touched.
+
+Agents call the check at the start of a run (see `AGENTS.md`), so a push to `master` reaches a tech the
+next time they start the agent. To make the hub update on its own, run it from a timer:
+
+```bash
+# every 15 minutes: apply, then restart so the service uses it
+*/15 * * * * cd /root/NocAgent && python3 scripts/self_update.py --apply --restart-unit noc-agent
+```
+
+A linked worktree is refused on purpose: someone's open work lives there. Update the main checkout,
+then confirm it still matches the committed code with `python3 scripts/tree_guard.py check`.
+
 ### Manual (foreground)
 
 ```bash
