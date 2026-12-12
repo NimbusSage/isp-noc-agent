@@ -24,9 +24,9 @@ afterEach(() => {
 });
 
 describe('host key mode parsing', () => {
-  it('defaults to warn; accepts the four modes; a typo fails closed to strict', () => {
-    expect(hostKeyMode({})).toBe('warn');
-    expect(hostKeyMode({ NOC_SSH_HOSTKEY_MODE: '' })).toBe('warn');
+  it('defaults to tofu; accepts the four modes; a typo fails closed to strict', () => {
+    expect(hostKeyMode({})).toBe('tofu');
+    expect(hostKeyMode({ NOC_SSH_HOSTKEY_MODE: '' })).toBe('tofu');
     for (const m of ['off', 'warn', 'tofu', 'strict']) expect(hostKeyMode({ NOC_SSH_HOSTKEY_MODE: m.toUpperCase() })).toBe(m);
     expect(hostKeyMode({ NOC_SSH_HOSTKEY_MODE: 'stirct' })).toBe('strict');
   });

@@ -71,7 +71,7 @@ The server listens on `127.0.0.1` by default. Set `WEBHOOK_BIND` to bind to anot
 
 The server accepts `Authorization: Basic base64(OCAGENT:<token>)` (the username is ignored) or `Authorization: Bearer <token>`. Every authentication failure returns 401 with a generic body. `TICKET_WEBHOOK_AUTH_TOKEN` must be at least 24 characters and must not look like a placeholder, or the server exits at startup. Run `node server/index.js --check-config` to validate settings without starting the server; it prints no values.
 
-`/health` and `/healthz` require no token and return no sensitive data. All `/governance` routes use `GOVERNANCE_AUTH_TOKEN` if set, otherwise `TICKET_WEBHOOK_AUTH_TOKEN`; the governance rate limit is `WEBHOOK_GOVERNANCE_RATE_LIMIT` (default 10 requests per minute).
+`/health` requires no token and returns only status, timestamp and service name. `/healthz` requires no token for `{status, uptime_s}`; queue depth, processing, breaker and quota detail are returned only with the webhook or governance token. All `/governance` routes use `GOVERNANCE_AUTH_TOKEN` if set, otherwise `TICKET_WEBHOOK_AUTH_TOKEN`; the governance rate limit is `WEBHOOK_GOVERNANCE_RATE_LIMIT` (default 10 requests per minute).
 
 A ticket id that is already queued or being processed returns 202 with status `duplicate_ignored`; a re-sent webhook with that id does nothing. `ticket_id` accepts 1 to 64 characters from `A-Za-z0-9._:-`.
 

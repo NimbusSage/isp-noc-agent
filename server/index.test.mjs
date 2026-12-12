@@ -341,11 +341,15 @@ test('/health and /healthz are unauthenticated and leak nothing sensitive; /heal
   const h = await (await fetch(`${s.base}/health`)).json();
   assert.equal(h.service, 'noc-agent-webhook');
   assert.equal(h.status, 'ok');
+  assert.deepEqual(Object.keys(h).sort(), ['service', 'status', 'timestamp']);
   const z = await fetch(`${s.base}/healthz`);
   assert.equal(z.status, 200);
   const zj = await z.json();
-  assert.deepEqual(Object.keys(zj).sort(), ['breaker_open', 'last_batch_age_s', 'processing', 'queue_depth', 'quota_paused', 'status', 'uptime_s']);
-  assert.equal(zj.quota_paused, false);
+  assert.deepEqual(Object.keys(zj).sort(), ['status', 'uptime_s']);
+  assert.equal(typeof zj.uptime_s, 'number');
+  const zd = await (await fetch(`${s.base}/healthz`, { headers: { authorization: `Bearer ${s.token}` } })).json();
+  assert.deepEqual(Object.keys(zd).sort(), ['breaker_open', 'last_batch_age_s', 'processing', 'queue_depth', 'quota_paused', 'status', 'uptime_s']);
+  assert.equal(zd.quota_paused, false);
   const all = JSON.stringify(zj) + JSON.stringify(h);
   for (const secret of [s.token, s.env.SONAR_TOKEN, s.env.NOC_MCP_PASSPHRASE, s.ws, s.logs]) assert.ok(!all.includes(secret));
   assert.equal((await fetch(`${s.base}/nonexistent`)).status, 404);
@@ -473,15 +477,15 @@ test('agent child env is an allowlist: no passphrase, webhook token or notificat
   assert.equal(out.env.NOC_AGENT_LOG_DIR, s.logs);
 });
 
-test('AGENT_ENV_PASSTHROUGH forwards extra names/prefixes, including an explicit opt-in to a denied name', async () => {
+test('AGENT_ENV_PASSTHROUGH forwards extra names/prefixes, but a denied name stays denied', async () => {
   const s = await startServer({ AGENT_ENV_PASSTHROUGH: 'DEMO_*,MY_EXTRA,NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL', DEMO_ONE: '1', MY_EXTRA: 'two', NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL: 'http://127.0.0.1:9/c', NOT_FORWARDED: 'no' });
   await post(s, '/webhook/ticket', { body: { ticket_id: 'p1' } });
   const out = JSON.parse(await until(() => (fs.existsSync(s.out) ? fs.readFileSync(s.out, 'utf8') : null)));
   assert.equal(out.env.DEMO_ONE, '1');
   assert.equal(out.env.MY_EXTRA, 'two');
-  assert.equal(out.env.NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL, 'http://127.0.0.1:9/c');
+  assert.equal(out.env.NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL, undefined, 'a denied name is dropped even when explicitly passed through (Finding 2)');
   assert.equal(out.env.NOT_FORWARDED, undefined);
-  assert.match(s.stdout(), /AGENT_ENV_PASSTHROUGH forwards a secret-looking variable/);
+  assert.match(s.stdout(), /will NOT be forwarded to the agent process/);
 });
 
 test('ticket text reaches the agent inside an UNTRUSTED_TICKET_DATA fence with delimiters neutralised; $-patterns survive', async () => {
@@ -534,8 +538,9 @@ test('timeout kills the whole process group (SIGTERM-ignoring parent and grandch
   const log = fs.readFileSync(path.join(s.logs, 'webhook.log'), 'utf8');
   assert.match(log, /timed out, sending SIGTERM to process group/);
   assert.match(log, /sending SIGKILL to process group/);
-  const hz = await (await fetch(`${s.base}/healthz`)).json();
-  await until(async () => (await (await fetch(`${s.base}/healthz`)).json()).processing === false, 8000);
+  const hzAuth = { headers: { authorization: `Bearer ${s.token}` } };
+  const hz = await (await fetch(`${s.base}/healthz`, hzAuth)).json();
+  await until(async () => (await (await fetch(`${s.base}/healthz`, hzAuth)).json()).processing === false, 8000);
   assert.equal(typeof hz.uptime_s, 'number');
 });
 
@@ -677,16 +682,109 @@ test('buildAgentEnv: allowlist + deny regex + explicit passthrough', () => {
   const src = {
     PATH: '/bin', HOME: '/h', LANG: 'C', SONAR_TOKEN: 's', LIBRENMS_URL: 'u', UISP_BASE_URL: 'x', MYMATE_PASS: 'm', TEMP_SITE_ALLOWED_HOSTS: '10.0.0.0/8',
     NOC_WRITE_ENABLED: 'false', NOC_MCP_PASSPHRASE: 'pp', NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL: 'w', TICKET_WEBHOOK_AUTH_TOKEN: 't', GOVERNANCE_AUTH_TOKEN: 'g',
-    PEAK_WINDOW_TZ: 'z', GOOGLE_APPLICATION_CREDENTIALS: '/c.json', FOO_API_KEY: 'k', INVOCATION_ID: 'i', JOURNAL_STREAM: 'j', RANDOM: 'r', NOC_DOTENV: '/x',
+    PEAK_WINDOW_TZ: 'z', GOOGLE_APPLICATION_CREDENTIALS: '/c.json', FOO_API_KEY: 'k', OPENAI_API_KEY: 'ok', LIBRENMS_TOKEN: 'lt', NOC_MIKROTIK_SSH_PASSWORD: 'pw', NOC_SNMP_COMMUNITY: 'snmp', RANDOM_TOKEN: 'rt', INVOCATION_ID: 'i', JOURNAL_STREAM: 'j', RANDOM: 'r', NOC_DOTENV: '/x',  // secret-scan:allow(fake env fixtures for an offline allowlist test)
   };
   const { cfg } = srv.collectChecks(baseEnv(d, fakeToken(), { AGENT_ENV_PASSTHROUGH: 'RANDOM' }));
   const env = srv.buildAgentEnv(src, cfg);
-  for (const n of ['PATH', 'HOME', 'LANG', 'SONAR_TOKEN', 'LIBRENMS_URL', 'UISP_BASE_URL', 'MYMATE_PASS', 'TEMP_SITE_ALLOWED_HOSTS', 'NOC_WRITE_ENABLED', 'PEAK_WINDOW_TZ', 'GOOGLE_APPLICATION_CREDENTIALS', 'FOO_API_KEY', 'NOC_DOTENV', 'RANDOM']) assert.ok(n in env, n);
-  for (const n of ['NOC_MCP_PASSPHRASE', 'NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL', 'TICKET_WEBHOOK_AUTH_TOKEN', 'GOVERNANCE_AUTH_TOKEN', 'INVOCATION_ID', 'JOURNAL_STREAM']) assert.ok(!(n in env), n);
+  for (const n of ['PATH', 'HOME', 'LANG', 'SONAR_TOKEN', 'LIBRENMS_URL', 'LIBRENMS_TOKEN', 'UISP_BASE_URL', 'MYMATE_PASS', 'TEMP_SITE_ALLOWED_HOSTS', 'NOC_WRITE_ENABLED', 'PEAK_WINDOW_TZ', 'GOOGLE_APPLICATION_CREDENTIALS', 'OPENAI_API_KEY', 'NOC_DOTENV', 'RANDOM']) assert.ok(n in env, n);
+  for (const n of ['NOC_MCP_PASSPHRASE', 'NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL', 'TICKET_WEBHOOK_AUTH_TOKEN', 'GOVERNANCE_AUTH_TOKEN', 'FOO_API_KEY', 'NOC_MIKROTIK_SSH_PASSWORD', 'NOC_SNMP_COMMUNITY', 'RANDOM_TOKEN', 'INVOCATION_ID', 'JOURNAL_STREAM']) assert.ok(!(n in env), n);
   assert.equal(env.NOC_UNATTENDED, '1');                                  // batch agents may not register services
   assert.equal(srv.buildAgentEnv({ ...src, NOC_UNATTENDED: '' }, cfg).NOC_UNATTENDED, '1');
   assert.equal(env.NOC_OPERATOR, 'batch');                                // audit records name the run, never a person
   assert.equal(srv.buildAgentEnv({ ...src, NOC_OPERATOR: 'ada' }, cfg).NOC_OPERATOR, 'batch');
+});
+
+test('BATCH_SANDBOX config: root WARN when off, FAIL on missing user and on a home outside the root', () => {
+  const d = mkdirs();
+  const root = path.join(d.dir, 'srv-home');
+  // Off + running as root (this test process is root on the reference host): WARN names the risk.
+  const off = srv.collectChecks(baseEnv(d, fakeToken(), { PANE_SANDBOX_ROOT: root }));
+  const offRow = off.checks.find((c) => c.key === 'BATCH_SANDBOX');
+  assert.ok(offRow, 'BATCH_SANDBOX row present');
+  if (typeof process.getuid === 'function' && process.getuid() === 0) {
+    assert.equal(offRow.level, 'WARN');
+    assert.match(offRow.msg, /off while the hub runs as root/);
+    assert.match(offRow.msg, /BATCH_SANDBOX=1/);
+  } else {
+    assert.equal(offRow.level, 'PASS');
+    assert.match(offRow.msg, /does not run as root/);
+  }
+  assert.equal(off.cfg.batchSandbox, false);
+  // On + a user that does not exist: FAIL (chown targets would be wrong).
+  const badUser = srv.collectChecks(baseEnv(d, fakeToken(), {
+    BATCH_SANDBOX: '1', BATCH_SANDBOX_USER: 'noc-no-such-user-xyz', PANE_SANDBOX_ROOT: root,
+  }));
+  const badUserRow = badUser.checks.find((c) => c.key === 'BATCH_SANDBOX');
+  assert.equal(badUserRow.level, 'FAIL');
+  assert.match(badUserRow.msg, /no such sandbox user noc-no-such-user-xyz/);
+  // On + a home outside PANE_SANDBOX_ROOT: FAIL on BATCH_SANDBOX_HOME.
+  const outside = srv.collectChecks(baseEnv(d, fakeToken(), {
+    BATCH_SANDBOX: '1', BATCH_SANDBOX_HOME: path.join(d.dir, 'elsewhere'), PANE_SANDBOX_ROOT: root,
+  }));
+  const homeRow = outside.checks.find((c) => c.key === 'BATCH_SANDBOX_HOME');
+  assert.equal(homeRow.level, 'FAIL');
+  assert.match(homeRow.msg, /must be inside/);
+  assert.match(homeRow.msg, /PANE_SANDBOX_ROOT/);
+});
+
+test('applyBatchSandboxGuestPaths: repo log/state paths become guest paths, .noc store and passphrase set', () => {
+  const d = mkdirs();
+  const { cfg } = srv.collectChecks(baseEnv(d, fakeToken(), {
+    NOC_STATE_DIR: path.join(d.logs, 'state'),
+    NOC_MCP_PASSPHRASE: 'test-passphrase-value',  // secret-scan:allow(fake passphrase fixture for an offline guest-env test)
+  }));
+  const mount = '/srv/noc/mnt';
+  const guest = { ...cfg, batchSandboxGuest: { homeGuest: path.join(mount, 'home'), repoGuest: path.join(mount, 'repo') } };
+  // buildAgentEnv applies the guest rewrite itself when batchSandboxGuest is set.
+  const out = srv.buildAgentEnv({ PATH: '/bin', HOME: '/root', PEAK_QUEUE_FILE: path.join(d.logs, 'pending.json') }, guest);
+  assert.equal(out.HOME, path.join(mount, 'home'));
+  assert.equal(out.TMPDIR, '/tmp');
+  assert.equal(out.NOC_MCP_CONFIG, path.join(mount, 'home', '.noc', 'server.json'));
+  assert.equal(out.NOC_CREDENTIALS_ENC, path.join(mount, 'home', '.noc', 'credentials.enc'));
+  assert.equal(out.NOC_MCP_PASSPHRASE, 'test-passphrase-value');
+  assert.equal(out.NOC_REPO_DIR, path.join(mount, 'repo'));
+  assert.equal(out.NOC_AGENT_LOG_DIR, cfg.logDir, 'log dir outside the repo stays a host path');
+  // A log dir inside the repo maps under <mount>/repo/logs.
+  const repoCfg = { ...guest, paneRepoDir: cfg.paneRepoDir, logDir: path.join(cfg.paneRepoDir, 'logs') };
+  repoCfg.stateDir = repoCfg.logDir;
+  const out2 = srv.buildAgentEnv({ PATH: '/bin' }, repoCfg);
+  assert.equal(out2.NOC_AGENT_LOG_DIR, path.join(mount, 'repo', 'logs'));
+  // Without batchSandboxGuest the env is untouched (today's behaviour).
+  const plain = srv.buildAgentEnv({ PATH: '/bin', HOME: '/root' }, cfg);
+  assert.equal(plain.HOME, '/root');
+  assert.ok(!('NOC_MCP_CONFIG' in plain));
+  assert.ok(!('NOC_MCP_PASSPHRASE' in plain) || plain.NOC_MCP_PASSPHRASE === undefined);
+});
+
+test('applyBatchSandbox fails closed when the credential store copy cannot land', async () => {
+  const d = mkdirs();
+  const srcStore = path.join(d.dir, 'credentials.enc');
+  fs.writeFileSync(srcStore, 'not-a-real-store');
+  const { cfg } = srv.collectChecks(baseEnv(d, fakeToken(), {}));
+  const spec = { cmd: process.execPath, args: ['-e', '1'], env: { PATH: '/bin' }, cleanup: () => {} };
+  const sandCfg = {
+    ...cfg, batchSandbox: true, batchSandboxHome: path.join(d.dir, 'batch-home'),
+    batchSandboxUser: 'root', batchSandboxUid: 0, batchSandboxGid: 0,
+    paneSandboxMount: path.join(d.dir, 'mnt'), paneSandboxRoot: d.dir,
+    paneCredentialsFile: srcStore, panePassphrase: '', paneRepoDir: d.ws,
+    batchSandboxScript: path.join(d.dir, 'wrapper.sh'),
+  };
+  // The store copy throws (admin copy needs a readable source; a directory source cannot be read),
+  // so the whole run is refused instead of spawning unsandboxed or pointing at a missing store.
+  // A regular store file that cannot be read (mode 000, and this process is not root-proof) or a
+  // destination that cannot be written must refuse the run, not spawn toward a missing store.
+  const unreadable = path.join(d.dir, 'unreadable.enc');
+  fs.writeFileSync(unreadable, 'x');
+  fs.chmodSync(unreadable, 0o000);
+  sandCfg.paneCredentialsFile = unreadable;
+  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+  // Block the destination store path with a directory, so the copy cannot land as a file.
+  const blockedHome = path.join(d.dir, 'batch-home-blocked');
+  fs.mkdirSync(path.join(blockedHome, '.noc', 'credentials.enc'), { recursive: true });
+  sandCfg.batchSandboxHome = blockedHome;
+  sandCfg.paneCredentialsFile = unreadable;
+  if (isRoot) sandCfg.paneCredentialsFile = srcStore;
+  await assert.rejects(srv.applyBatchSandbox(spec, sandCfg), /batch credential store copy failed|EISDIR|EACCES|EPERM|EEXIST/);
 });
 
 function fakeOpencode(d, banner) {
@@ -1190,7 +1288,7 @@ fs.writeFileSync(rf, JSON.stringify(ids.map((id) => ({ ticket_id: id, status: 'c
     assert.equal((await post(s, '/webhook/ticket', { body: { ticket_id: 'Q2', subject: 'second' } })).status, 202);
     await sleep(900);
     assert.equal(readRuns().length, 1, 'no run starts while paused');
-    assert.equal((await (await fetch(`${s.base}/healthz`)).json()).quota_paused, true);
+    assert.equal((await (await fetch(`${s.base}/healthz`, { headers: { authorization: `Bearer ${s.token}` } })).json()).quota_paused, true);
     const state = JSON.parse(fs.readFileSync(path.join(s.logs, 'agent_quota_state.json'), 'utf8'));
     assert.equal(state.kind, 'usage_limit');
     assert.ok(Date.parse(state.paused_until) > Date.now());

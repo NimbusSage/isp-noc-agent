@@ -15,6 +15,9 @@ Type=simple
 User=root
 #User=nocagent
 #Group=nocagent
+# STRONGLY RECOMMENDED (SECURITY.md, Finding 1): if you stay on root, set BATCH_SANDBOX=1 in .env so the
+# unattended batch agent runs in the pane mount namespace (masked .env/config, unprivileged user) instead
+# of as root. Root + auto-approve flags + ticket text is the top residual risk; --check-config WARNs on it.
 WorkingDirectory={{INSTALL_DIR}}/server
 ExecStart={{NODE_BIN}} index.js
 Restart=always

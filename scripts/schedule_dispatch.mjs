@@ -876,7 +876,7 @@ export async function markDispatched(fetchImpl, cfg, options) {
   const statusCell = encodeURIComponent("'" + cfg.trackerTab + "'" + `!A${sheetRow}`);
   const writeToken = await getGoogleUserToken(cfg.oauthFile, GOOGLE_SHEETS, fetchImpl);
   const writeHeaders = { Authorization: `Bearer ${writeToken}`, 'content-type': 'application/json' };
-  const putUrl = `${SHEETS_API}/${spreadsheetId}/values/${statusCell}?valueInputOption=USER_ENTERED&includeValuesInResponse=true`;
+  const putUrl = `${SHEETS_API}/${spreadsheetId}/values/${statusCell}?valueInputOption=RAW&includeValuesInResponse=true`;
   const putRes = await fetchImpl(putUrl, {
     method: 'PUT',
     headers: writeHeaders,

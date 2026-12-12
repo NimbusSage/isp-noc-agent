@@ -31,7 +31,7 @@ export class MikroTikClient implements DeviceClient {
         username: this.credential.username,
         password: this.credential.password,
         readyTimeout: 15000,
-        // Host-key pinning (NOC_SSH_HOSTKEY_MODE; default warn = record + audit, never block).
+        // Host-key pinning (NOC_SSH_HOSTKEY_MODE; default tofu = record on first use, block on change).
         ...sshHostKeyOptions(this.host, this.port),
         // The PoE-cycle dwell is timed in Node, so the session idles for up to
         // 60s: keep it alive rather than let a middlebox drop it.

@@ -21,7 +21,7 @@ const fs = require('fs');
 const os = require('os');
 const net = require('net');
 
-const { createPane, PANE_PATH, sandboxAgentCommand } = require('./pane');
+const { createPane, PANE_PATH, sandboxAgentCommand, prepareBatchOrgContext } = require('./pane');
 const { paneScopeFor, memberEntry } = require('./roster');
 const { createMemberSecrets } = require('./member_secrets');
 const { createArcade } = require('./arcade');
@@ -31,7 +31,6 @@ const { createDuelRooms, CARDS: DUEL_CARDS } = require('./duel');
 const REPO_ROOT = path.join(__dirname, '..');
 const UI_DIR = path.join(__dirname, 'ui');
 const SERVICE_NAME = 'noc-agent-webhook';
-const SERVICE_VERSION = '1.0.0';
 const HARNESSES = ['opencode', 'claude', 'codex', 'gemini', 'command'];
 const TICKET_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 const SOURCE_RE = /^[A-Za-z0-9_-]{1,40}$/;
@@ -661,6 +660,48 @@ function collectChecks(env, opts = {}) {
     add('PASS', 'PANE_SANDBOX', 'not set (a pane runs as the hub user, in its own directory only)');
   } else {
     add('PASS', 'PANE_SANDBOX', 'set, but the pane is off');
+  }
+  // -- batch sandbox (Finding 1: ticket text reaches an unattended agent) --
+  // Opt-in, off by default so existing installs do not break: BATCH_SANDBOX=1 runs the batch agent
+  // through the same pane wrapper (deploy/pane-sandbox.sh): read-only checkout with .env,
+  // mcp-server/config, .secrets and backups masked, private /tmp, unprivileged sandbox user. The batch
+  // home lives under PANE_SANDBOX_ROOT/batch and gets an admin-scope copy of the credential store under
+  // .noc (the batch plans gated writes, which need exact-device bindings), with NOC_MCP_CONFIG and
+  // NOC_MCP_PASSPHRASE set for its MCP children exactly as a pane does. check-config FAILs a half-set
+  // BATCH_SANDBOX.* and WARNs when the hub runs as root with the sandbox off (the residual risk).
+  cfg.batchSandbox = ['1', 'true', 'yes', 'on'].includes(String(envStr(env, 'BATCH_SANDBOX') || '').toLowerCase());
+  cfg.batchSandboxUser = envStr(env, 'BATCH_SANDBOX_USER') || cfg.paneSandboxUser;
+  cfg.batchSandboxHome = path.resolve(envStr(env, 'BATCH_SANDBOX_HOME') || path.join(cfg.paneSandboxRoot, 'batch'));
+  cfg.batchSandboxUid = cfg.paneSandboxUid;
+  cfg.batchSandboxGid = cfg.paneSandboxGid;
+  cfg.batchSandboxScript = cfg.paneSandboxScript;
+  if (cfg.batchSandbox) {
+    const root = cfg.paneSandboxRoot;
+    if (!(cfg.batchSandboxHome === root || cfg.batchSandboxHome.startsWith(root + path.sep))) {
+      add('FAIL', 'BATCH_SANDBOX_HOME', `must be inside ${root} (PANE_SANDBOX_ROOT), which the sandbox wrapper can bind as a home`);
+    }
+    if (cfg.batchSandboxUid == null) {
+      try {
+        const uid = execFileSync('id', ['-u', cfg.batchSandboxUser], { encoding: 'utf8' }).trim();
+        const gid = execFileSync('id', ['-g', cfg.batchSandboxUser], { encoding: 'utf8' }).trim();
+        if (/^\d+$/.test(uid) && /^\d+$/.test(gid)) { cfg.batchSandboxUid = Number(uid); cfg.batchSandboxGid = Number(gid); }
+      } catch (_) { /* reported below */ }
+    }
+    if (cfg.batchSandboxUid == null) {
+      add('FAIL', 'BATCH_SANDBOX', `no such sandbox user ${cfg.batchSandboxUser}: create it once with useradd --system --home ${root} --shell /usr/sbin/nologin ${cfg.batchSandboxUser}, or set PANE_SANDBOX=1 to share the pane setup`);
+    } else {
+      let scriptOk = false;
+      try { scriptOk = fs.statSync(cfg.batchSandboxScript).isFile() && (fs.accessSync(cfg.batchSandboxScript, fs.constants.X_OK), true); } catch (_) { scriptOk = false; }
+      if (!scriptOk) add('FAIL', 'BATCH_SANDBOX', `sandbox wrapper is not an executable file: ${cfg.batchSandboxScript}`);
+      else {
+        try { fs.mkdirSync(cfg.batchSandboxHome, { recursive: true, mode: 0o700 }); add('PASS', 'BATCH_SANDBOX', `batch agent runs in the pane mount namespace (masked .env/config, private /tmp) as ${cfg.batchSandboxUser}, home ${cfg.batchSandboxHome}`); }
+        catch (err) { add('FAIL', 'BATCH_SANDBOX', `cannot prepare the batch home (${err.code || 'error'})`); }
+      }
+    }
+  } else {
+    const runningAsRoot = (typeof process.getuid === 'function' && process.getuid() === 0);
+    if (runningAsRoot) add('WARN', 'BATCH_SANDBOX', 'off while the hub runs as root: the unattended batch agent (auto-approve flags) can read .env and the credential store if a ticket prompt-injects it. Set BATCH_SANDBOX=1 (reuses PANE_SANDBOX_USER/ROOT), or run the hub as a dedicated user; see SECURITY.md');
+    else add('PASS', 'BATCH_SANDBOX', 'off (the hub does not run as root; set BATCH_SANDBOX=1 for the pane mount namespace too)');
   }
   if (!cfg.paneEnabled) {
     add('PASS', 'PANE_ENABLED', 'not set (no agent pane in the console)');
@@ -1407,22 +1448,81 @@ const ENV_ALLOW_PREFIX = [
   'OPENROUTER_', 'AZURE_', 'AWS_', 'TRACKER_', 'CALENDAR_', 'DISPATCH_', 'BTEST_', 'PATH_', 'IHN_', 'CORRELATED_', 'DUPLICATE_',
   'BREAKER_', 'DECISION_', 'EVAL_', 'CHAT_', 'ORG_',
 ];
-// Never forwarded by default, whatever prefix matched (the owner can still opt in through AGENT_ENV_PASSTHROUGH).
-const ENV_DENY_RE = /(WEBHOOK|PASSPHRASE|AUTH_TOKEN|GOVERNANCE)/i;
+// Never forwarded by default, whatever prefix matched. This mirrors the pane deny list
+// (server/pane.js PANE_ENV_DENY) plus this hub's own control secrets, so a batch agent that reads
+// untrusted ticket text cannot print values the pane never carries: device passwords
+// (NOC_<type>_PASSWORD), the SNMP community (COMMUNIT), broker/hub tokens and provider keys
+// *_TOKEN and *_KEY are denied by pattern, then the few credentials the batch job itself needs are
+// added back by exact name only. AGENT_ENV_PASSTHROUGH cannot loosen this: a denied name is
+// dropped there too unless it is in ENV_ALLOW_SECRET_EXACT. Scripts also read .env themselves
+// (scripts/envfile.py, scripts/env_load.mjs, the MCP repo-env loader), so the allowlist is
+// defence in depth for the cases where .env is masked away (BATCH_SANDBOX) or unreadable.
+const ENV_DENY_RE = /(WEBHOOK|PASSPHRASE|SECRET|GOVERNANCE|BROKER|HUB_|PASSWORD|COMMUNIT|_TOKEN|AUTH_TOKEN|_KEY|PRIVATE|^PASS$|_PASS$)/i;
+// The only secret-shaped names a batch agent may carry, by exact name. Provider keys are the
+// harness's own credentials (the model call is the job); SONAR_/LIBRENMS_ tokens are the ticket
+// systems the job posts back to; BTEST_PASSWORD is the dedicated bandwidth-test account the
+// path-analyzer skill reads from the environment. Nothing else secret-shaped passes, whatever
+// prefix matched, and AGENT_ENV_PASSTHROUGH cannot add one.
+const ENV_ALLOW_SECRET_EXACT = new Set([
+  'SONAR_TOKEN', 'LIBRENMS_TOKEN', 'NOC_UBNT_UISP_API_TOKEN', 'BTEST_PASSWORD', 'MYMATE_PASS',
+  'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'OPENROUTER_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_API_KEY',
+  'AZURE_OPENAI_API_KEY', 'CODEX_API_KEY',
+]);
 
 function envNameMatches(name, patterns) {
   return patterns.some((p) => (p.endsWith('*') ? name.startsWith(p.slice(0, -1)) : name === p));
+}
+
+// Inside the batch mount namespace the checkout is at <mount>/repo and the batch home at
+// <mount>/home. Path-valued env the agent inherits must name the guest paths or its tools
+// (scripts reading .env, MCP config) would point at masked host paths. Applied last in
+// buildAgentEnv, only when the batch sandbox is actually wrapping this run.
+function applyBatchSandboxGuestPaths(out, cfg) {
+  const g = cfg && cfg.batchSandboxGuest;
+  if (!g) return out;
+  const repo = cfg.paneRepoDir || REPO_ROOT;
+  const rwHost = (host) => {
+    const h = String(host);
+    if (h === repo) return g.repoGuest;
+    if (h.startsWith(repo + path.sep)) {
+      const rel = h.slice(repo.length + 1);
+      if (rel === 'site-pack' || rel.startsWith('site-pack' + path.sep)) return path.join(g.repoGuest, rel);
+      if (rel === 'logs' || rel.startsWith('logs' + path.sep)) return path.join(g.repoGuest, rel);
+      return path.join(g.repoGuest, rel);
+    }
+    return h;
+  };
+  for (const name of ['NOC_AGENT_LOG_DIR', 'PEAK_QUEUE_FILE', 'DECISION_LOG_DIR', 'BREAKER_STATE_FILE', 'NOC_REPO_DIR']) {
+    if (typeof out[name] === 'string' && out[name]) out[name] = rwHost(out[name]);
+  }
+  if (cfg.stateDir && cfg.stateDir !== cfg.logDir) {
+    out.NOC_STATE_DIR = rwHost(cfg.stateDir);
+  }
+  out.NOC_MCP_CONFIG = path.join(g.homeGuest, '.noc', 'server.json');
+  out.NOC_CREDENTIALS_ENC = path.join(g.homeGuest, '.noc', 'credentials.enc');
+  if (cfg.panePassphrase) out.NOC_MCP_PASSPHRASE = cfg.panePassphrase;
+  out.HOME = g.homeGuest;
+  out.USER = cfg.batchSandboxUser || out.USER;
+  out.LOGNAME = out.USER;
+  out.TMPDIR = '/tmp';
+  out.NOC_REPO_DIR = g.repoGuest;
+  return out;
 }
 
 function buildAgentEnv(srcEnv, cfg) {
   const out = {};
   for (const [name, value] of Object.entries(srcEnv)) {
     if (typeof value !== 'string') continue;
-    const allowed = ENV_ALLOW_EXACT.has(name) || ENV_ALLOW_PREFIX.some((p) => name.startsWith(p)) || /_API_KEY$/.test(name);
-    if (allowed && !ENV_DENY_RE.test(name)) out[name] = value;
+    const allowed = ENV_ALLOW_EXACT.has(name) || ENV_ALLOW_PREFIX.some((p) => name.startsWith(p));
+    if (allowed && (!ENV_DENY_RE.test(name) || ENV_ALLOW_SECRET_EXACT.has(name))) out[name] = value;
   }
   for (const [name, value] of Object.entries(srcEnv)) {
-    if (typeof value === 'string' && envNameMatches(name, cfg.envPassthrough || [])) out[name] = value;
+    if (typeof value === 'string' && envNameMatches(name, cfg.envPassthrough || [])) {
+      // Passthrough is an operator opt-in for ordinary names, never a way round the deny list:
+      // a secret-shaped name is forwarded only when it is on the exact allowlist above.
+      if (ENV_DENY_RE.test(name) && !ENV_ALLOW_SECRET_EXACT.has(name)) continue;
+      out[name] = value;
+    }
   }
   // The permission profile is applied last, so a variable the owner passed through cannot loosen it.
   if (cfg.harness === 'opencode' && cfg.permissionProfile) out.OPENCODE_CONFIG = cfg.permissionProfile;
@@ -1442,7 +1542,7 @@ function buildAgentEnv(srcEnv, cfg) {
     if (!srcEnv.DECISION_LOG_DIR) out.DECISION_LOG_DIR = cfg.decisionLogDir;
     if (!srcEnv.BREAKER_STATE_FILE) out.BREAKER_STATE_FILE = cfg.breakerStateFile;
   }
-  return out;
+  return applyBatchSandboxGuestPaths(out, cfg);
 }
 
 function batchAgentEnv() {
@@ -1538,6 +1638,59 @@ function scriptEnv() {
   return env;
 }
 
+// BATCH_SANDBOX=1: wrap a batch spec in the pane mount namespace. Async because the admin-scope
+// credential-store copy is written by prepareBatchOrgContext (same .noc layout as a pane). Returns
+// a spec whose cmd/args are the wrapper's and whose env/cwd are the guest paths; cleanup removes
+// nothing extra (the store copy is refreshed at the next run, like a pane's). Fails closed: a
+// missing sandbox user/script/store copy throws, so the run is refused rather than run unsandboxed.
+async function applyBatchSandbox(spec, cfg) {
+  if (!cfg.batchSandbox) return spec;
+  const mount = cfg.paneSandboxMount;
+  const homeGuest = path.join(mount, 'home');
+  const repoGuest = path.join(mount, 'repo');
+  const home = cfg.batchSandboxHome;
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+  try { fs.chownSync(home, cfg.batchSandboxUid, cfg.batchSandboxGid); } catch (_) { /* root hub owns it; wrapper drops privs inside */ }
+  for (const d of ['home', 'tmp', 'work']) {
+    const sub = path.join(home, d === 'home' ? '.' : d);
+    try { fs.mkdirSync(sub, { recursive: true, mode: 0o700 }); } catch (_) {}
+  }
+  await prepareBatchOrgContext(home, homeGuest, {
+    credentialsFile: cfg.paneCredentialsFile, passphrase: cfg.panePassphrase,
+    uid: cfg.batchSandboxUid, gid: cfg.batchSandboxGid,
+    log: (m, o) => log(m, o),
+  });
+  for (const d of ['state', 'logs']) {
+    try { fs.chownSync(path.join(home, '.noc', d), cfg.batchSandboxUid, cfg.batchSandboxGid); } catch (_) {}
+  }
+  const inside = sandboxAgentCommand(spec.cmd, {
+    id: 'batch', nodePrefix: path.dirname(path.dirname(process.execPath)), mount, repo: cfg.paneRepoDir,
+  });
+  const env = { ...spec.env };
+  env.PANE_SANDBOX_USER = cfg.batchSandboxUser;
+  env.PANE_SANDBOX_ROOT = cfg.paneSandboxRoot;
+  env.PANE_SANDBOX_MOUNT = mount;
+  env.PANE_SANDBOX_NODE = path.dirname(path.dirname(process.execPath));
+  if (inside.bind) env.PANE_SANDBOX_BINDS = inside.bind.host + '=' + inside.bind.guest;
+  // Writable binds: logs/ (batch+result files the hub reads back afterwards land here via the guest
+  // .noc/logs mapping only when NOC_AGENT_LOG_DIR is inside the repo; the bind below covers the
+  // repo logs/ path) and site-pack/. Dedupe; wrapper validates both ends stay in the checkout.
+  const rw = [];
+  const addRw = (hostPath) => {
+    const guest = path.join(repoGuest, path.relative(cfg.paneRepoDir, hostPath));
+    const pair = hostPath + '=' + guest;
+    if (!rw.includes(pair)) rw.push(pair);
+  };
+  addRw(path.join(cfg.paneRepoDir, 'logs'));
+  addRw(path.join(cfg.paneRepoDir, 'site-pack'));
+  env.PANE_SANDBOX_RW = rw.join(';');
+  return {
+    cmd: cfg.batchSandboxScript,
+    args: ['batch', home, cfg.paneRepoDir, inside.command, ...spec.args],
+    env, cleanup: spec.cleanup, cwdGuest: repoGuest,
+  };
+}
+
 // Returns { cmd, args, env, cleanup }. `cleanup` removes any prompt temp file and must be called after the child exits.
 function buildAgentCommand(prompt, cfg, srcEnv = process.env) {
   const env = buildAgentEnv(srcEnv, cfg);
@@ -1620,7 +1773,7 @@ function tailOf(text, n) {
 }
 
 function runAgent(prompt, jobId, source, referenceId) {
-  return new Promise((resolve, reject) => {
+  return new Promise(async (resolve, reject) => {
     if (shuttingDown) return reject(new Error('Server is shutting down'));
     const approxTokens = Math.ceil(prompt.length / 4);
     if (approxTokens > 180000) {
@@ -1630,6 +1783,13 @@ function runAgent(prompt, jobId, source, referenceId) {
     let spec;
     try {
       spec = buildAgentCommand(prompt, CFG, process.env);
+      if (CFG.batchSandbox) {
+        // Guest env must be built with the guest paths: rebuild the env with batchSandboxGuest set,
+        // keeping the same cmd/args the harness adapter produced.
+        const guestCfg = { ...CFG, batchSandboxGuest: { homeGuest: path.join(CFG.paneSandboxMount, 'home'), repoGuest: path.join(CFG.paneSandboxMount, 'repo') } };
+        spec.env = buildAgentEnv(process.env, guestCfg);
+        spec = await applyBatchSandbox(spec, CFG);
+      }
     } catch (err) {
       log('Agent command build failed', { job_id: jobId, source, error: errSummary(err) });
       return reject(err);
@@ -1638,7 +1798,7 @@ function runAgent(prompt, jobId, source, referenceId) {
 
     let child;
     try {
-      child = spawn(spec.cmd, spec.args, { cwd: CFG.workspace, env: spec.env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+      child = spawn(spec.cmd, spec.args, { cwd: spec.cwdGuest || CFG.workspace, env: spec.env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     } catch (err) {
       spec.cleanup();
       log('Agent spawn threw', { job_id: jobId, source, error: errSummary(err) });
@@ -2723,11 +2883,19 @@ function runBatchAgent(batch) {
 {{TICKET_LIST}}`;
   }
   return addTicketFacts(batchFile, primaryJobId).then((withFacts) => {
+    // Under BATCH_SANDBOX the agent sees the checkout at the guest mount, so the files it is told
+    // to read/write must be named by their guest paths (repo/logs is RW-bound to the host logs/).
+    const guestFile = (host) => {
+      if (!CFG.batchSandbox) return host;
+      const repoGuest = path.join(CFG.paneSandboxMount, 'repo');
+      const rel = path.relative(CFG.paneRepoDir, host);
+      return rel && !rel.startsWith('..') ? path.join(repoGuest, rel) : host;
+    };
     const prompt = fillTemplate(template, {
       JOB_ID: primaryJobId,
       BATCH_SIZE: String(batch.length),
-      BATCH_FILE: batchFile,
-      RESULT_FILE: resultFile,
+      BATCH_FILE: guestFile(batchFile),
+      RESULT_FILE: guestFile(resultFile),
       MODEL: CFG.model,
       TICKET_LIST: ticketList,
       FACTS_NOTE: withFacts > 0 ? FACTS_NOTE : '',
@@ -3195,20 +3363,28 @@ function createApp() {
     next();
   });
 
-  // Unauthenticated liveness probes. They expose no ticket data, no config and no paths.
+  // Liveness probe: what a load balancer needs and nothing more (no version, no queue state).
   app.get('/health', healthLimiter, (req, res) => {
-    res.json({ status: 'ok', timestamp: new Date().toISOString(), service: SERVICE_NAME, version: SERVICE_VERSION });
+    res.json({ status: 'ok', timestamp: new Date().toISOString(), service: SERVICE_NAME });
   });
+  // Readiness detail (queue depth, breaker, quota) is operational state: it is returned only to a
+  // caller carrying the webhook or governance token. Everyone else gets status and uptime, which is
+  // all an unauthenticated probe needs. The 503 on shutdown is unchanged either way.
   app.get('/healthz', healthLimiter, (req, res) => {
+    const provided = extractCredential(req.headers.authorization);
+    const authed = Boolean(provided && ((CFG.token && safeEqual(provided, CFG.token))
+      || ((CFG.governanceToken || CFG.token) && safeEqual(provided, CFG.governanceToken || CFG.token))));
     const body = {
       status: shuttingDown ? 'shutting_down' : 'ok',
       uptime_s: Math.round((Date.now() - startedAt) / 1000),
-      queue_depth: pendingWorkCount() + pendingJobs.filter((j) => j.kind === 'peak').length,
-      processing,
-      breaker_open: readBreakerOpen(),
-      last_batch_age_s: lastBatchAt === null ? null : Math.round((Date.now() - lastBatchAt) / 1000),
-      quota_paused: quotaPausedNow(),
     };
+    if (authed) {
+      body.queue_depth = pendingWorkCount() + pendingJobs.filter((j) => j.kind === 'peak').length;
+      body.processing = processing;
+      body.breaker_open = readBreakerOpen();
+      body.last_batch_age_s = lastBatchAt === null ? null : Math.round((Date.now() - lastBatchAt) / 1000);
+      body.quota_paused = quotaPausedNow();
+    }
     res.status(shuttingDown ? 503 : 200).json(body);
   });
 
@@ -5045,7 +5221,7 @@ function startServer() {
     log('WARNING: webhook bound to a non-loopback address without WEBHOOK_TLS_PROXY=1; the auth token is sent in cleartext unless a TLS reverse proxy or VPN fronts this port', { bind: CFG.bind });
   }
   for (const name of CFG.envPassthrough) {
-    if (ENV_DENY_RE.test(name)) log('WARNING: AGENT_ENV_PASSTHROUGH forwards a secret-looking variable to the agent process', { name });
+    if (ENV_DENY_RE.test(name) && !ENV_ALLOW_SECRET_EXACT.has(name)) log('WARNING: AGENT_ENV_PASSTHROUGH name matches the secret deny list and will NOT be forwarded to the agent process', { name });
   }
   if (CFG.fetchLoopbackOnly) log('NOC_FETCH_LOOPBACK_ONLY=1: outbound fetch is limited to loopback addresses');
 
@@ -5227,6 +5403,6 @@ module.exports = {
   shlexSplit, substitutePlaceholders, collectChecks, buildAgentEnv, buildAgentCommand, escapeHtml, wrapUntrusted,
   writeMemberGoogleFile,
   neutralizeUntrusted, fillTemplate, extractCredential, safeEqual, isPlaceholderToken, parseBytes,
-  zonedParts, wallToEpoch, isInPeakWindow, nextPeakFire, peakWindowDateKey, redactString, extractJsonArrays, detectQuotaError,
+  zonedParts, wallToEpoch, isInPeakWindow, nextPeakFire, peakWindowDateKey, redactString, extractJsonArrays, detectQuotaError, applyBatchSandboxGuestPaths, applyBatchSandbox,
   _setSecretsForTest: (list) => { secretValues = list; },
 };

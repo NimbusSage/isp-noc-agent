@@ -37,6 +37,9 @@ All secrets live in `.env` at the repo root. This file is gitignored and never c
 | `PANE_SANDBOX_ROOT` | No | `/srv/noc/home` | Where pane directories live on the host; a pane directory outside it is refused, because the pane user cannot reach into the hub's state directory |
 | `PANE_SANDBOX_MOUNT` | No | `/srv/noc/mnt` | The empty mount point the wrapper hangs the namespace's tmpfs and binds on |
 | `PANE_SANDBOX_SCRIPT` | No | `deploy/pane-sandbox.sh` | The sandbox wrapper (must be executable) |
+| `BATCH_SANDBOX` | No | off | `1` runs the unattended batch agent through the same wrapper as a pane (`deploy/pane-sandbox.sh`): read-only checkout with `.env`, `mcp-server/config`, `.secrets`, `backups` masked, private `/tmp`, the sandbox user, and an admin-scope credential copy under the batch home's `.noc`. Reuses `PANE_SANDBOX_USER`/`PANE_SANDBOX_ROOT`/`PANE_SANDBOX_MOUNT`. `--check-config` WARNs when the hub runs as root with this off |
+| `BATCH_SANDBOX_USER` | No | `PANE_SANDBOX_USER` (`nocpane`) | The account the sandboxed batch agent drops to |
+| `BATCH_SANDBOX_HOME` | No | `<PANE_SANDBOX_ROOT>/batch` | The batch agent's home on the host; must be inside `PANE_SANDBOX_ROOT` |
 | `PANE_REPO_DIR` | No | install root | The checkout a pane sees read-only at `<mount>/repo`, and where `PANE_COMMAND` is run from |
 | `ARCADE_FILE` | No | `<state dir>/arcade.json` | Arcade scoreboard: one best score per handle per game, written 0600 |
 | `BOARDS_FILE` | No | `<state dir>/boards.json` | Collaboration boards: shared cards with a revision per card, written 0600 |

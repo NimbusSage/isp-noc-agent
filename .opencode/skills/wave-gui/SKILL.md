@@ -22,6 +22,9 @@ mutation this skill ever performs is `enable-ssh` through `wave_gui.mjs` **with 
 1. Explicit env override: `WAVE_GUI_USER` / `WAVE_GUI_PASS` (operator-supplied per run).
 2. The encrypted MCP credstore `ubnt-wave` pool (priority order) via `scripts/cred_store.mjs`; passphrase is `NOC_MCP_PASSPHRASE` from the environment or repo `.env` — never echoed, never on a command line.
 
+Every caller found uses an env/profile URL, except this tech-only `wave-read` path, which takes an
+operator-named `--url`; the host policy above is the only URL gate on this path.
+
 Host policy: `--url` must pass the same host policy as the MCP server's read tools: private, link-local
 and loopback addresses only, unless `NOC_READ_ALLOWED_HOSTS` replaces that list. Credentials are never sent
 to a host the policy refuses. The policy lives in the compiled MCP server, so the tool refuses to run until
