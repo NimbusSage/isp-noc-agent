@@ -14,7 +14,11 @@ SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 import self_update  # noqa: E402
 
-PERSON = ["-c", "user.email=" + "tech" + "@" + "example.com", "-c", "user.name=tech"]
+# commit.gpgsign=false: on a machine that signs commits by default every test commit would be
+# signed, so the "unsigned commit is refused" test would see a valid signature and fail. These
+# tests check the refusal path, so they must create unsigned commits wherever they run.
+PERSON = ["-c", "user.email=" + "tech" + "@" + "example.com", "-c", "user.name=tech",
+          "-c", "commit.gpgsign=false"]
 
 
 def git(cwd, *args):
@@ -161,6 +165,8 @@ class SelfUpdateTest(unittest.TestCase):
 
     def test_unsigned_commit_is_refused_when_a_signature_is_required(self):
         self.publish("docs/notes.md", "note\n")
+        mark = git(self.upstream, "log", "--format=%G?", "-1").stdout.strip()
+        self.assertNotEqual(mark, "G", "the published commit is signed: this test needs an unsigned one")
         code, text = self.cli("--apply", "--require-signature")
         self.assertEqual(code, 3, text)
         self.assertEqual(self.field(text, "reason"), "unsigned")
