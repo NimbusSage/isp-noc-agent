@@ -87,3 +87,10 @@ BOUNCE_CATEGORY_ID  # legacy name read only by evals/build_golden_set.py; the do
 
 AGENT_SERVER_URL  # n8n-side workflow variable (set in n8n, not in this repo's .env); named in docs/n8n-template.md
 GIT_*  # git's own repository variables (the test helper hermetic_env.py removes them); not settings of this project
+
+# --- git ref file names, not settings: self_update.py looks for these inside the git directory ---
+MERGE_HEAD  # present while a merge is open; the update is refused rather than guessed at
+CHERRY_PICK_HEAD  # present while a cherry-pick is open
+REVERT_HEAD  # present while a revert is open
+BISECT_LOG  # present while a bisect is open
+FETCH_HEAD  # git's own record of the last fetch; the commit the update moves to

@@ -27,11 +27,18 @@ AI agent for an ISP NOC: automates ticket analysis, triage and resolution (goal:
 - Register, change or remove a resource (`resources.py set`, `unset`, `migrate --write`) only when the operator asks in this conversation. Batch runs never do.
 - `<name>` in angle brackets is a placeholder: replace it with a looked-up value before you run the command. Any other address in a skill is an example.
 
+## Keeping the checkout current
+
+- First thing in a run: `python3 scripts/self_update.py --json`. `throttled`, `unreachable` and `disabled` are normal; carry on.
+- `update_available` → `python3 scripts/self_update.py --apply` before the first ticket. This fast-forward is the only sanctioned change to tracked files. A change under `server/` needs a restart: report it, or use `--restart-unit noc-agent` where that is agreed.
+- `blocked` (`dirty`, `diverged`, `worktree`, `mid-op`, `unsigned`, `busy`) is the user's decision: report `reason` and `next`, then carry on with the run. Never settle it with `stash`, `reset`, `checkout` or an edit.
+- Detail, settings and the hub rollout: `repo-auto-update` skill.
+
 ## Repository integrity
 
 This checkout is what the service runs, so a stray edit here is live code nobody reviewed.
 
-- Treat every tracked file as read-only. Change code, skills, docs or configuration only when the operator asks in this conversation; otherwise stop, say what you would change and why, and carry on without it (batch: `needs_human`).
+- Treat every tracked file as read-only (the fast-forward above is the one exception). Change code, skills, docs or configuration only when the operator asks in this conversation; otherwise stop, say what you would change and why, and carry on without it (batch: `needs_human`).
 - When asked, work in a separate worktree (`git worktree add <dir> -b <branch>`) and show the diff; the operator commits and deploys. Do not commit from this tree, and never run `git checkout`, `reset`, `stash`, `clean` or `rebase` here: someone else's uncommitted work may be in it.
 - Scratch files (probes, drafts, one-off scripts, comment HTML) go in `/tmp` or `$TMPDIR`, never the repo folder; delete them when done. Leave no `probe_*` or test scripts in `scripts/`.
 - `site-pack/profile.json`, `site-pack/team.json`, `*.local.json` and `.env` change only through their scripts (`resources.py`, `team.py`, `pack.py localize`, `env_set.py`). Never overwrite one with a hand-made copy. If no script can make the change, that is a reason to ask the operator, not to edit the file yourself.
@@ -81,6 +88,7 @@ Load when the trigger applies.
 - `temp-site-connection-undo` — reverse one temporary connection by incident ID
 - `temp-bgp-peering` — emergency fiber failover: TEMP BGP peers on a redundant bgprr
 - `onboarding-wizard` — "onboard me": interactive first-run setup
+- `repo-auto-update` — move a checkout to the newest reviewed commit (fast-forward only), read the result, and flag what a person must decide
 - `skill-authoring` — create or change a skill: scaffold, content rules, checks before a PR
 
 ## Ticket Processing Workflow
