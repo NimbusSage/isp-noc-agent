@@ -7,21 +7,21 @@
  *
  * NOC_SSH_HOSTKEY_MODE:
  *   off    no verification at all (previous behavior).
- *   warn   DEFAULT. Record the SHA256 fingerprint of every host:port on first
- *          sight and audit-log NEW and CHANGED keys. NEVER blocks.
- *   tofu   trust on first use: record unknown keys, BLOCK when a known key changes.
+ *   warn   Record the SHA256 fingerprint of every host:port on first sight
+ *          and audit-log NEW and CHANGED keys. NEVER blocks.
+ *   tofu   DEFAULT. Trust on first use: record unknown keys, BLOCK when a known key changes.
  *   strict BLOCK unknown and changed keys (pre-seed known_hosts.json by running
  *          in warn/tofu first, or by editing the file).
  *
- * Why `warn` is the default: this fleet is full of radios that are factory
- * reset and reprogrammed by the reprogram-device / program-new-device workflows;
- * a legitimate reset regenerates the dropbear/RouterOS host key, so blocking on
- * change by default would break exactly the workflows that touch devices most.
- * In warn mode a changed key is accepted, the stored fingerprint is updated,
- * the old one is kept in `history`, and an audit event records the change so an
- * unexpected rotation is visible. Move to tofu/strict once the fleet is stable.
- * To accept a legitimately changed key under tofu/strict, delete that host's
- * entry from config/known_hosts.json (or temporarily run in warn).
+ * Why `tofu` is the default: the MCP device path is the one that holds device
+ * passwords, so a changed key must not be silently accepted by default. This
+ * fleet has radios that are factory reset and reprogrammed by the
+ * reprogram-device / program-new-device workflows; a legitimate reset
+ * regenerates the dropbear/RouterOS host key. Under tofu that one device
+ * blocks until an operator deletes its entry from
+ * config/known_hosts.json (then the next connection re-records it); the
+ * `changed`/`blocked` audit event names the host. Use warn only while
+ * seeding a new fleet, and strict once every host is recorded.
  *
  * Store: mcp-server/config/known_hosts.json (override NOC_KNOWN_HOSTS_FILE),
  * mode 0600, written atomically (temp file + rename). The file is gitignored.
@@ -68,7 +68,7 @@ function emit(event: HostKeyEvent): void {
 
 export function hostKeyMode(env: NodeJS.ProcessEnv = process.env): HostKeyMode {
   const raw = env.NOC_SSH_HOSTKEY_MODE?.trim().toLowerCase();
-  if (!raw) return 'warn';
+  if (!raw) return 'tofu';
   if (raw === 'off' || raw === 'warn' || raw === 'tofu' || raw === 'strict') return raw;
   // A typo must not silently downgrade a security setting: fail closed.
   console.error(`[hostkey] unknown NOC_SSH_HOSTKEY_MODE "${raw.slice(0, 20)}"; treating as "strict"`);

@@ -33,6 +33,61 @@ const { execFileSync } = require('child_process');
 
 const { PANE_SCOPES, paneScopeFor, clampScope } = require('./roster');
 
+/**
+ * Batch (unattended) org context: the same `.noc` layout a pane gets, at top level so the hub's
+ * batch runner can build it without a pane session. `admin` scope = byte-for-byte copy (the batch
+ * agent is the operator's own automation and still plans gated writes, which need exact-device
+ * bindings); the copy lives in the batch home, never as a link to the hub's store.
+ */
+async function prepareBatchOrgContext(orgHome, visibleHome, opts = {}) {
+  const nocDir = path.join(orgHome, '.noc');
+  const visibleNoc = path.join(visibleHome, '.noc');
+  fs.mkdirSync(nocDir, { recursive: true, mode: 0o700 });
+  const owned = [];
+  const storeFile = path.join(nocDir, 'credentials.enc');
+  let store = false;
+  fs.rmSync(storeFile, { force: true });
+  let srcExists = false;
+  try { srcExists = fs.statSync(opts.credentialsFile).isFile(); } catch (_) { /* no store on this install */ }
+  if (srcExists) {
+    // A store exists, so the copy must land: a silent miss leaves the sandboxed agent pointing at a
+    // store that is not there, and writeBatchOrgContext callers rely on a throw here to fail closed.
+    // (An install with no store at all still runs analysis-only, exactly as a pane does.)
+    try {
+      store = await writeScopedStore(opts.credentialsFile, storeFile, {
+        scope: 'admin', handle: '', passphrase: opts.passphrase,
+        log: opts.log || (() => {}),
+      });
+    } catch (err) {
+      const wrapped = new Error(`batch credential store copy failed: ${err && err.message ? err.message : 'error'}`);
+      wrapped.code = (err && err.code) || 'STORE_COPY_FAILED';
+      throw wrapped;
+    }
+    if (!store || !fs.existsSync(storeFile)) {
+      const wrapped = new Error('batch credential store copy failed: destination store was not written');
+      wrapped.code = 'STORE_COPY_FAILED';
+      throw wrapped;
+    }
+    owned.push(storeFile);
+  }
+  const mcpConfig = {
+    credentialStore: { path: path.join(visibleNoc, 'credentials.enc') },
+    auditLog: { path: path.join(visibleNoc, 'mcp-audit.log') },
+  };
+  fs.writeFileSync(path.join(nocDir, 'server.json'), JSON.stringify(mcpConfig, null, 2) + '\n', { mode: 0o600 });
+  owned.push(path.join(nocDir, 'server.json'));
+  const dirs = ['state', 'logs'];
+  for (const dir of dirs) fs.mkdirSync(path.join(nocDir, dir), { recursive: true, mode: 0o700 });
+  if (opts.uid != null) {
+    try {
+      fs.chownSync(nocDir, opts.uid, opts.gid);
+      for (const dir of dirs) fs.chownSync(path.join(nocDir, dir), opts.uid, opts.gid);
+      for (const file of owned) fs.chownSync(file, opts.uid, opts.gid);
+    } catch (err) { (opts.log || (() => {}))('Batch org context chown failed', { error: err && err.message }); }
+  }
+  return { nocDir, visibleNoc, store };
+}
+
 const PANE_TERM = 'xterm-256color';
 const PANE_PATH = '/ws/pane';
 const INPUT_MAX_BYTES = 8192;
@@ -821,7 +876,7 @@ function createPane(opts) {
       // A browser cannot send headers on a WebSocket, so the signed session cookie is the only credential;
       // the Origin check makes a page on another site unable to borrow it.
       const origin = req.headers.origin;
-      if (!origin || (cfg.publicUrl && origin !== cfg.publicUrl)) return deny(socket, 403, 'origin mismatch');
+      if (!origin || !cfg.publicUrl || origin !== cfg.publicUrl) return deny(socket, 403, 'origin mismatch'); // fail closed: a pane always has a public URL (OAuth requires it)
       let who = null;
       try { who = await authorize(req); } catch (err) {
         log('Pane authorization failed', { error: err && err.message });
@@ -909,6 +964,6 @@ function createPane(opts) {
 
 module.exports = {
   createPane, paneEnv, orgEnv, paneAgents, sandboxAgentCommand, whichCommand, agentKey, makeRing,
-  filterStore, writeScopedStore,
+  filterStore, writeScopedStore, prepareBatchOrgContext,
   PANE_PATH, PANE_TERM, PANE_ENV_DENY, clampInt,
 };

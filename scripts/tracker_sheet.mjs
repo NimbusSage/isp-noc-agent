@@ -239,6 +239,21 @@ const bool = (v) => (String(v ?? '').toUpperCase() === 'TRUE' ? 'TRUE' : 'FALSE'
 // sendCount (optional) is the resend path: N8N watches Send Count for a CHANGE,
 // so rewriting a row must bump the number the row already carries, never reset
 // it to 1 (that would look unchanged to some N8N versions and duplicate-send).
+// Spreadsheet formula injection guard: ticket-derived free text (issue, notes, town/device)
+// written with USER_ENTERED becomes a live formula when a cell starts with = + - @ (tab/CR
+// variants too). Prefix such a value with a single quote so Sheets stores it as text. Applied
+// only to the payload at the write sites; buildRow/readback keep the logical (unguarded) value,
+// and readback accepts either form because Sheets may return the stored text with the quote.
+export function guardFormulaCell(value) {
+  const s = String(value ?? '');
+  return /^[=+\-@\t\r]/.test(s) ? `'${s}` : value;
+}
+export function guardFormulaRow(row) { return row.map(guardFormulaCell); }
+function cellMatches(written, logical) {
+  const w = String(written ?? '');
+  return w === String(logical ?? '') || w === String(guardFormulaCell(logical ?? ''));
+}
+
 export function buildRow(data, priority, tech, { sendCount } = {}) {
   const send = data.send === undefined ? true : String(data.send).toUpperCase() === 'TRUE';
   const createTicket = data.create_ticket === false
@@ -364,8 +379,8 @@ export async function appendTicket(cfg, data, { confirmWrite = false } = {}, fet
       body: JSON.stringify({
         valueInputOption: 'USER_ENTERED',
         data: [
-          { range: `'${cfg.tab}'!A${planned.targetRow}:C${planned.targetRow}`, values: [planned.row.slice(0, 3)] },
-          { range: `'${cfg.tab}'!E${planned.targetRow}:U${planned.targetRow}`, values: [planned.row.slice(4)] },
+          { range: `'${cfg.tab}'!A${planned.targetRow}:C${planned.targetRow}`, values: [guardFormulaRow(planned.row.slice(0, 3))] },
+          { range: `'${cfg.tab}'!E${planned.targetRow}:U${planned.targetRow}`, values: [guardFormulaRow(planned.row.slice(4))] },
         ],
       }),
       signal: AbortSignal.timeout(30_000),
@@ -376,7 +391,7 @@ export async function appendTicket(cfg, data, { confirmWrite = false } = {}, fet
   const readback = await readValues(cfg, `'${cfg.tab}'!A${planned.targetRow}:U${planned.targetRow}`, fetchImpl);
   const written = readback[0] || [];
   for (const [idx, name] of [[0, 'Status'], [1, 'Tower1'], [5, 'Ticket #'], [6, 'Issue'], [16, 'Notes'], [17, 'CreateTicket'], [20, 'SendCount']]) {
-    if (String(written[idx] ?? '') !== String(planned.row[idx])) {
+    if (!cellMatches(written[idx], planned.row[idx])) {
       throw new Error(`Readback mismatch on ${name}: wrote ${JSON.stringify(planned.row[idx])}, read ${JSON.stringify(written[idx])}`);
     }
   }
@@ -573,8 +588,8 @@ export async function resendRow(cfg, row, data, {
       body: JSON.stringify({
         valueInputOption: 'USER_ENTERED',
         data: [
-          { range: `'${cfg.tab}'!A${row}:C${row}`, values: [rowValues.slice(0, 3)] },
-          { range: `'${cfg.tab}'!E${row}:U${row}`, values: [rowValues.slice(4)] },
+          { range: `'${cfg.tab}'!A${row}:C${row}`, values: [guardFormulaRow(rowValues.slice(0, 3))] },
+          { range: `'${cfg.tab}'!E${row}:U${row}`, values: [guardFormulaRow(rowValues.slice(4))] },
         ],
       }),
       signal: AbortSignal.timeout(30_000),
@@ -584,7 +599,7 @@ export async function resendRow(cfg, row, data, {
   const readback = await readValues(cfg, `'${cfg.tab}'!A${row}:U${row}`, fetchImpl);
   const written = readback[0] || [];
   for (const [idx, name] of [[0, 'Status'], [1, 'Tower1'], [2, 'Tower2'], [5, 'Ticket #'], [6, 'Issue'], [16, 'Notes'], [17, 'CreateTicket'], [20, 'SendCount']]) {
-    if (String(written[idx] ?? '') !== String(rowValues[idx])) {
+    if (!cellMatches(written[idx], rowValues[idx])) {
       throw new Error(`Readback mismatch on ${name}: wrote ${JSON.stringify(rowValues[idx])}, read ${JSON.stringify(written[idx])}`);
     }
   }
