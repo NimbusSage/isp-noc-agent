@@ -4181,7 +4181,9 @@ function createApp() {
     }
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const token = typeof body.token === 'string' ? body.token.trim() : '';
-    if (!/^\S{20,512}$/.test(token)) {
+    // Sonar personal access tokens are JWTs ("eyJ...") and often run several hundred to a few
+    // thousand characters, so cap only at what an Authorization header can carry.
+    if (!/^\S{20,8192}$/.test(token)) {
       return res.status(400).json({ error: 'invalid_token', detail: 'That does not look like a Sonar personal access token.' });
     }
     const verified = await sonarMe(token);
