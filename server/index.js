@@ -4135,6 +4135,22 @@ function createApp() {
   // address on this person's handle, and keeps it encrypted for that handle alone. The Settings page
   // sees presence and the address Sonar reported; no route ever returns the token.
   const normEmail = (value) => String(value || '').trim().toLowerCase();
+  // Sonar accounts in some orgs use a different mail domain from the roster address
+  // (for example name@sonar.example vs name@company.example). Treat the same name before
+  // "@" as the same person, while still refusing a colleague's token.
+  const emailLocalPart = (value) => {
+    const email = normEmail(value);
+    const at = email.indexOf('@');
+    return at > 0 ? email.slice(0, at) : '';
+  };
+  const sonarEmailMatchesRoster = (sonarEmail, rosterEmail) => {
+    const token = normEmail(sonarEmail);
+    const roster = normEmail(rosterEmail);
+    if (!token || !roster) return false;
+    if (token === roster) return true;
+    const local = emailLocalPart(token);
+    return Boolean(local) && local === emailLocalPart(roster);
+  };
 
   app.get('/api/v1/settings', async (req, res) => {
     const handle = req.broker.handle;
@@ -4190,7 +4206,7 @@ function createApp() {
     if (!verified.ok) return res.status(verified.status).json({ error: verified.error, detail: verified.detail });
     const handle = req.broker.handle;
     const rosterEmail = normEmail((memberEntry(handle, { env: process.env, repoRoot: REPO_ROOT }) || {}).email);
-    if (rosterEmail && verified.me.email !== rosterEmail) {
+    if (rosterEmail && !sonarEmailMatchesRoster(verified.me.email, rosterEmail)) {
       return res.status(403).json({
         error: 'token_email_mismatch',
         detail: 'That token belongs to ' + verified.me.email + ', but the roster has ' + rosterEmail + ' for ' + handle + '. Sign in to Sonar as yourself and create the token there.',

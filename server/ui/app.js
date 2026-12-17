@@ -1222,7 +1222,7 @@ function renderSettings() {
     fillFacts($('sonar-facts'), [
       ['Signed in as', (sonar.name ? sonar.name + ' · ' : '') + (sonar.email || 'unknown')],
       ['Connected', sonar.connected_at ? timeAgo(sonar.connected_at) + ' ago' : '—'],
-      ['Roster check', sonar.verified ? 'email matches' : (s.email_linked ? 'not verified' : 'roster email not linked')],
+      ['Roster check', sonar.verified ? 'email / name matches' : (s.email_linked ? 'not verified' : 'roster email not linked')],
     ]);
   }
 
