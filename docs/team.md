@@ -60,7 +60,8 @@ A viewer sees the status but cannot connect.
 **Sonar.** Open the **Sonar** card, follow the link to your Sonar profile, choose **Personal Access
 Tokens**, **Create Personal Access Token**, and name it (the card suggests `NOC hub - <handle>`). Copy
 the token, paste it, and press **Connect Sonar**. The hub asks Sonar who the token belongs to and refuses
-it when the address behind it is not the roster email on your handle.
+it when the address behind it does not match the roster email on your handle. When Sonar uses a
+different mail domain, the name before @ must still match.
 
 **MyMate.** Enter the email and password you use for MyMate and press **Connect MyMate**. The hub checks
 that the email is the one on your roster handle, signs in with it, and only stores it after MyMate

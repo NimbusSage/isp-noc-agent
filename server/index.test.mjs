@@ -2420,6 +2420,7 @@ test('settings: a member connects a verified Sonar token, and offboarding remove
   }));
 
   const TOM = 'sonar_tom_' + 'a'.repeat(30);
+  const TOM_ALT = 'sonar_tom_' + 'c'.repeat(30);
   const ADA = 'sonar_ada_' + 'b'.repeat(30);
   const seen = [];
   const sonar = http.createServer((req, res) => {
@@ -2430,6 +2431,7 @@ test('settings: a member connects a verified Sonar token, and offboarding remove
       const auth = String(req.headers.authorization || '');
       let me = null;
       if (auth === 'Bearer ' + TOM) me = { id: 7, name: 'Tom Tech', username: 'tom', email_address: 'tom@example.com' };
+      if (auth === 'Bearer ' + TOM_ALT) me = { id: 7, name: 'Tom Tech', username: 'tom', email_address: 'tom@sonar.example' };
       if (auth === 'Bearer ' + ADA) me = { id: 1, name: 'Ada Lead', username: 'ada', email_address: 'ada@example.com' };
       if (!me) { res.writeHead(401); res.end('{}'); return; }
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -2469,6 +2471,10 @@ test('settings: a member connects a verified Sonar token, and offboarding remove
     assert.equal(savedBody.sonar.email, 'tom@example.com');
     assert.equal(JSON.stringify(savedBody).includes(TOM), false, 'the response never echoes the token');
     assert.equal(s.stdout().includes(TOM) || s.stderr().includes(TOM), false, 'the token never reaches a log');
+
+    const altSaved = await api(s, 'POST', '/api/v1/settings/sonar', { token: tokens.tom.token, body: { token: TOM_ALT } });
+    assert.equal(altSaved.status, 200, 'the same name before @ on another domain is accepted');
+    assert.equal((await altSaved.json()).sonar.email, 'tom@sonar.example');
 
     const file = path.join(d.dir, 'member-secrets.enc');
     assert.equal(fs.existsSync(file), true);
