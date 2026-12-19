@@ -171,6 +171,9 @@ const PANE_ORG_EXACT = new Set([
 ]);
 const PANE_ORG_DENY = /^(HUB_|WEBHOOK|GOVERNANCE|BROKER|PANE_)/;
 const PANE_ORG_WRITE = /^NOC_WRITE_/;
+// What may cross from a person's own connections into the shared account tab's session: the driving
+// credentials only, so the paper trail names who was driving without carrying a personal grant, pool or flag.
+const DRIVER_FIELDS = new Set(['SONAR_TOKEN', 'MYMATE_USER', 'MYMATE_PASS']);
 // Names the hub itself rewrites to pane-local paths after the org context is prepared; a host path under
 // these names must never be copied over the pane's own.
 const PANE_HUB_OWNED = new Set(['NOC_CREDENTIALS_ENC', 'NOC_MCP_CONFIG', 'NOC_STATE_DIR', 'NOC_LOG_DIR',
@@ -740,14 +743,18 @@ function createPane(opts) {
     if (orgContext) {
       Object.assign(env, orgEnv(process.env, { write: scope !== 'read' }));
       // What this person connected for their own agent (Sonar, MyMate) replaces the organization's value
-      // for the same name. Only their own session takes it: the shared account tab passes no handle and
-      // keeps the team connections.
-      if (cfg.memberEnv && !agent.shared) {
+      // for the same name. A personal pane takes everything they connected; the shared account tab takes
+      // only the driving connections (Sonar token, MyMate login) so the ticket and monitor paper trail
+      // names the person who opened the tab, while a personal Google grant, device pool or write flag
+      // still never crosses into the team account. Each opener's session carries their own values.
+      if (cfg.memberEnv) {
         try {
           const mine = await cfg.memberEnv(handle);
           if (mine && typeof mine === 'object') {
             for (const [name, value] of Object.entries(mine)) {
-              if (typeof value === 'string' && value) env[name] = value;
+              if (typeof value !== 'string' || !value) continue;
+              if (agent.shared && !DRIVER_FIELDS.has(name)) continue;
+              env[name] = value;
             }
           }
         } catch (err) {

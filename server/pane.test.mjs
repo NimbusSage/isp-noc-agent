@@ -393,7 +393,7 @@ test('the shared tab carries the hub\'s read-only credentials, never a write', a
   fs.rmSync(sharedHome, { recursive: true, force: true });
 });
 
-test('a personal pane carries its own Sonar token; the shared tab keeps the team token', async () => {
+test('a personal pane carries its own Sonar token; the shared tab posts as the driver', async () => {
   const store = storeFixture();
   const sharedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pane-personal-'));
   const agents = [
@@ -431,10 +431,11 @@ test('a personal pane carries its own Sonar token; the shared tab keeps the team
 
     const shared = connect(h.port, { handle: 'alice', agent: 'shared' });
     await frames(shared).until((f) => f.t === 'ready', 'shared ready');
-    assert.equal(h.ptys[1].options.env.SONAR_TOKEN, 'team-sonar-token',
-      'the shared account is not a person: it keeps the team token');
-    assert.equal(h.ptys[1].options.env.MYMATE_USER, undefined, 'and never a personal MyMate login');
-    assert.equal(h.ptys[1].options.env.CALENDAR_OAUTH_FILE, undefined, 'and never a personal Google file');
+    assert.equal(h.ptys[1].options.env.SONAR_TOKEN, 'alice-personal-token',
+      'the shared tab posts as the person driving it: her token replaces the team one');
+    assert.equal(h.ptys[1].options.env.MYMATE_USER, 'alice@example.com', 'and her MyMate login');
+    assert.equal(h.ptys[1].options.env.MYMATE_PASS, 'alice-mymate-pass');
+    assert.equal(h.ptys[1].options.env.CALENDAR_OAUTH_FILE, undefined, 'but never a personal Google file');
   } finally {
     await h.close();
     if (previous === undefined) delete process.env.SONAR_TOKEN;
@@ -803,5 +804,40 @@ test('the shared tab gets the team OAuth copy too', async () => {
     fs.rmSync(store.dir, { recursive: true, force: true });
     fs.rmSync(sharedHome, { recursive: true, force: true });
     fs.rmSync(teamDir, { recursive: true, force: true });
+  }
+});
+
+test('a second opener of the shared tab keeps their own connections per session', async () => {
+  const store = storeFixture();
+  const sharedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pane-driver2-'));
+  const agents = [
+    { id: 'freebuff', label: 'freebuff', command: 'fake-agent', args: [] },
+    { id: 'shared', label: 'NOC agent (shared)', command: 'fake-agent', args: [], home: sharedHome, shared: true },
+  ];
+  const previous = process.env.SONAR_TOKEN;
+  process.env.SONAR_TOKEN = 'team-sonar-token';
+  const h = await harness({
+    roles: { alice: 'tech', bob: 'tech' }, agents, orgContext: true, credentialsFile: store.file, passphrase: PASSPHRASE,
+    memberEnv: async (handle) => (handle === 'alice'
+      ? { SONAR_TOKEN: 'alice-personal-token', MYMATE_USER: 'alice@example.com', MYMATE_PASS: 'alice-mymate-pass', GOOGLE_REFRESH_TOKEN: 'alice-google-refresh' }
+      : handle === 'bob' ? { SONAR_TOKEN: 'bob-personal-token' } : {}),
+  });
+  try {
+    const aliceTab = connect(h.port, { handle: 'alice', agent: 'shared' });
+    await frames(aliceTab).until((f) => f.t === 'ready', 'alice shared ready');
+    assert.equal(h.ptys[0].options.env.SONAR_TOKEN, 'alice-personal-token');
+    assert.equal(h.ptys[0].options.env.GOOGLE_REFRESH_TOKEN, undefined, 'a personal Google grant never crosses into the shared tab');
+    const bobTab = connect(h.port, { handle: 'bob', agent: 'shared' });
+    await frames(bobTab).until((f) => f.t === 'ready', 'bob shared ready');
+    assert.equal(h.ptys[1].options.env.SONAR_TOKEN, 'bob-personal-token', 'bob drives his own session');
+    assert.equal(h.ptys[1].options.env.MYMATE_USER, undefined, 'bob connected no MyMate login');
+    const audit = fs.readFileSync(path.join(h.dir, 'pane_audit.jsonl'), 'utf8');
+    assert.match(audit, /"handle":"alice"/, 'the audit names the driver of the shared tab');
+    assert.match(audit, /"shared":true/);
+  } finally {
+    await h.close();
+    if (previous === undefined) delete process.env.SONAR_TOKEN; else process.env.SONAR_TOKEN = previous;
+    fs.rmSync(store.dir, { recursive: true, force: true });
+    fs.rmSync(sharedHome, { recursive: true, force: true });
   }
 });
