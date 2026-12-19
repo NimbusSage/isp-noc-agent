@@ -72,6 +72,7 @@ NocAgent/
 │       ├── path-analyzer/                    # SKILL.md, references/ (4 files)
 │       ├── peak-scheduler/                   # SKILL.md
 │       ├── program-new-device/               # SKILL.md, references/ (1 files)
+│       ├── proxmox/                          # SKILL.md, references/ (1 files)
 │       ├── rename-site/                      # SKILL.md, references/ (4 files)
 │       ├── repo-auto-update/                 # SKILL.md
 │       ├── reprogram-device/                 # SKILL.md, references/ (4 files)
@@ -270,6 +271,7 @@ NocAgent/
 │   ├── pack.py                               # Share the organization's site pack between colleagues through a private git repository (stdlib + git)
 │   ├── path_probe.py                         # Path-analyzer Steps B-H (reachability, traceroute, hop names, bandwidth series, direct links, variance…
 │   ├── provision_exact_binding.mjs           # Provision (or remove) an exact-device credential binding in the encrypted MCP store by pinning an…
+│   ├── proxmox_query.mjs                     # Read-only Proxmox VE API questions, one call per question, compact JSON out
 │   ├── rain_fade_model.py                    # Predict the rain rate that kills a fading-prone link
 │   ├── rain_fade_readiness.py                # One-command rain-fade readiness for a Wave (WaveOS gen3) 60 GHz link
 │   ├── resource_catalog.json
@@ -299,7 +301,7 @@ NocAgent/
 │   ├── tree_guard.py                         # Notice when the running checkout stops matching what was reviewed and committed (stdlib + git)
 │   ├── wave_gui.mjs                          # Wave radio web UI driver (puppeteer-core + system Chrome)
 │   ├── wave_rename.py                        # WaveOS rename executor: jq-filter SSID/hostname edits with snapshot/verify/rollback
-│   └── (56 test files)                       # matching *.test.mjs, test_*.py
+│   └── (57 test files)                       # matching *.test.mjs, test_*.py
 ├── server/                                   # Node.js/Express webhook server and its batch prompt template
 │   ├── ui/                                   # Browser dashboard shell (HTML, JS, CSS) the webhook serves at /ui/
 │   │   ├── art/                              # Generated arcade art: card faces, bot moods, arena, card back, hit burst and trophy

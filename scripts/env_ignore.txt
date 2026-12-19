@@ -83,6 +83,9 @@ NOC_*_API_TOKEN  # credstore.py builds NOC_<TYPE>_API_TOKEN from the device type
 AGENT_*_ARGS  # server/index.js builds AGENT_<HARNESS>_ARGS from AGENT_HARNESS
 PANE_SANDBOX_BINDS  # server/index.js builds the sandbox wrapper's host=guest binary bind list from PANE_AGENTS
 TEMP_BGP_RR1_PASSWORD  # example of a user-chosen password_env name in a temp-bgp config file
+PROXMOX_*TOKEN_ID  # proxmox_query.mjs builds PROXMOX_<NAME>_TOKEN_ID from the datacenter resource name
+PROXMOX_*TOKEN_SECRET  # proxmox_query.mjs builds PROXMOX_<NAME>_TOKEN_SECRET from the datacenter resource name
+PROXMOX_*CA_FILE  # proxmox_query.mjs builds PROXMOX_<NAME>_CA_FILE from the datacenter resource name
 
 # --- tunables read by the agent from AGENTS.md and skills, not by code ---
 DUPLICATE_HIGH_THRESHOLD  # agent-prompt tunable (duplicate-detection skill)
