@@ -82,6 +82,10 @@ All secrets live in `.env` at the repo root. This file is gitignored and never c
 | `MYMATE_URL` | Only if using MyMate | — | MyMate network monitor base URL; usually registered with `python3 scripts/resources.py set mymate <url>` instead |
 | `MYMATE_USER` | Only if using MyMate | — | Read-only MyMate operator account (email) |
 | `MYMATE_PASS` | Only if using MyMate | — | Password for the MyMate operator account |
+| `PROXMOX_URL` | Only if using Proxmox VE | — | Default Proxmox VE datacenter API base URL; usually registered with `python3 scripts/resources.py set proxmox <url>` instead. Extra datacenters: register `proxmox_<name>` and use the matching `PROXMOX_<NAME>_*` variables below |
+| `PROXMOX_TOKEN_ID` | Only if using Proxmox VE | — | Proxmox API token ID for the default datacenter (`<user>@<realm>!<tokenname>`). Use a dedicated, privilege-separated token whose user and token both have `PVEAuditor` at `/` |
+| `PROXMOX_TOKEN_SECRET` | Only if using Proxmox VE | — | Secret for `PROXMOX_TOKEN_ID`; set with `python3 scripts/env_set.py PROXMOX_TOKEN_SECRET` |
+| `PROXMOX_CA_FILE` | No | — | Optional PEM CA file that verifies the Proxmox API certificate. When unset, the self-signed certificate check is skipped for the request, as the MyMate helper does |
 | `LIBRENMS_URL` | Only if using LibreNMS | — | LibreNMS base URL; usually registered with `python3 scripts/resources.py set librenms <url>` instead (sysName/hardware/geolocation corroboration, not site truth) |
 | `LIBRENMS_TOKEN` | Only if using LibreNMS | — | LibreNMS `X-Auth-Token` for `<LIBRENMS_URL>/api/v0` (https://docs.librenms.org/API/) |
 | `LIBRENMS_WEB_USER` | Only for authentic LibreNMS renders (`--librenms-render`) | — | Dedicated non-admin LibreNMS account. Used as the `X-Forwarded-Email` SSO header identity (`username`; header name set by `CHART_EMAIL_HEADER`); NO password check happens from a trusted source, so keep the LibreNMS `sso.trusted_proxies` list tight (the SSO proxy IP + the NocAgent NAT egress IP) and never share this value |
@@ -179,7 +183,9 @@ PEAK_WINDOW_END=21:00
 
 The registry holds the addresses of this organization's own services. Values live in `site-pack/profile.json` under the key `resources`. The registry holds no secrets.
 
-URL names: `uisp`, `librenms`, `mymate`, `oxidized`, `sonar`. Spreadsheet names (Google spreadsheet IDs): `tower_directory`, `ip_network`, `tracker`. Additional names can be registered with `set` (see `scripts/resource_catalog.json`).
+URL names: `uisp`, `librenms`, `mymate`, `oxidized`, `sonar`, `proxmox`. Spreadsheet names (Google spreadsheet IDs): `tower_directory`, `ip_network`, `tracker`. Additional names can be registered with `set` (see `scripts/resource_catalog.json`).
+
+Proxmox VE datacenters: register the default as `proxmox` and extras as `proxmox_<name>` (custom resource names). The query helper reads token credentials from `<RESOURCE_UPPER>_TOKEN_ID` and `<RESOURCE_UPPER>_TOKEN_SECRET` (for example `PROXMOX_HQ_TOKEN_ID`) and never prints them. See the `proxmox` skill and `scripts/proxmox_query.mjs`.
 
 ```bash
 python3 scripts/resources.py list             # every resource, its value, and where it came from

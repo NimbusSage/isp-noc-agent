@@ -90,6 +90,7 @@ Load when the trigger applies.
 - `onboarding-wizard` — "onboard me": interactive first-run setup
 - `repo-auto-update` — move a checkout to the newest reviewed commit (fast-forward only), read the result, and flag what a person must decide
 - `skill-authoring` — create or change a skill: scaffold, content rules, checks before a PR
+- `proxmox` — Read-only Proxmox VE API queries and PAM shell-account parity planning
 
 ## Ticket Processing Workflow
 

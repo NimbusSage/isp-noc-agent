@@ -98,6 +98,21 @@
         "oxidized"
       ]
     },
+    "proxmox": {
+      "kind": "url",
+      "purpose": "Proxmox VE datacenter API (read-only user, role and ACL inspection)",
+      "env": [
+        "PROXMOX_URL"
+      ],
+      "legacy": [],
+      "credential": [
+        "PROXMOX_TOKEN_ID",
+        "PROXMOX_TOKEN_SECRET"
+      ],
+      "hint_names": [
+        "proxmox"
+      ]
+    },
     "tower_directory": {
       "kind": "sheet",
       "purpose": "Google Sheet: Tower Directory (master tower list)",

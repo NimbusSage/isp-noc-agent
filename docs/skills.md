@@ -38,6 +38,7 @@ Skills are the agent's knowledge modules. Each lives in `.opencode/skills/<name>
 | [`create-site`](../.opencode/skills/create-site/SKILL.md) | Create a NEW site pin across all four external records in order — Sonar `createNetworkSite` (required `height_in_meters`; coordinates ride on the address; custom state subdivision enum resolved via `addresses(city=...)`), Tower Directory alphabetical row insert (4-segment address commas `, City, ST, ZIP`; zero-padded Sonar ID column), UISP site (flat POST — no `data` wrapper, no geoposition per house convention), MyMate site (`kind:"other"`; device→site assignment stays operator-only). Validated live |
 | [`repo-auto-update`](../.opencode/skills/repo-auto-update/SKILL.md) | Keep a checkout on the reviewed commit: one fast-forward at the start of a run, the statuses it returns, the gates that make it stop (`dirty`, `diverged`, `worktree`, `mid-op`, `unsigned`, `busy`), restart/rebuild/dependency flags, and what never to do by hand |
 | [`skill-authoring`](../.opencode/skills/skill-authoring/SKILL.md) | for whoever writes or edits a skill, human or model, in any harness: scaffold command, content rules, checks before a pull request |
+| [`proxmox`](../.opencode/skills/proxmox/SKILL.md) | Read-only Proxmox VE API queries and PAM shell-account parity planning |
 
 ### How to add a new skill
 
