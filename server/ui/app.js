@@ -1286,7 +1286,8 @@ function renderSettings() {
     body.appendChild(el('tr', null,
       el('td', null, text(item.label)),
       el('td', { class: 'muted small' }, text(item.used_for)),
-      el('td', null, badge(item.status === 'ready' ? 'ok' : 'warn', item.status === 'ready' ? 'ready' : 'missing')),
+      el('td', null, badge(item.status === 'ready' ? 'ok' : 'warn',
+        item.status === 'ready' ? 'ready' : item.status === 'unreachable' ? 'unreachable' : 'missing')),
       el('td', { class: 'muted small' }, text(item.note, ''))));
   }
 }

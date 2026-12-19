@@ -171,6 +171,12 @@ const PANE_ORG_EXACT = new Set([
 ]);
 const PANE_ORG_DENY = /^(HUB_|WEBHOOK|GOVERNANCE|BROKER|PANE_)/;
 const PANE_ORG_WRITE = /^NOC_WRITE_/;
+// Names the hub itself rewrites to pane-local paths after the org context is prepared; a host path under
+// these names must never be copied over the pane's own.
+const PANE_HUB_OWNED = new Set(['NOC_CREDENTIALS_ENC', 'NOC_MCP_CONFIG', 'NOC_STATE_DIR', 'NOC_LOG_DIR',
+  'NOC_SITE_PACK_DIR', 'NOC_PANE_REPO', 'NOC_PANE_CONTEXT', 'NOC_PANE_SCOPE', 'NOC_HUB_URL', 'NOC_HUB_TOKEN']);
+// Masked inside the sandbox even where host permissions would allow a read (deploy/pane-sandbox.sh).
+const PANE_MASKED_SUBTREES = ['.secrets', 'backups', 'mcp-server/config', 'logs/pane'];
 
 /** The organization's context a pane may carry: service credentials, never the hub's own control secrets. */
 function orgEnv(srcEnv, opts = {}) {
@@ -181,6 +187,100 @@ function orgEnv(srcEnv, opts = {}) {
       || (opts.write && PANE_ORG_WRITE.test(name));
     if (!wanted || PANE_ORG_DENY.test(name)) continue;
     out[name] = value;
+  }
+  return out;
+}
+
+/**
+ * Can uid/gid read this file, by permission bits alone? Walk every parent for traverse (x) and the file
+ * for read (r). ACLs are ignored, so a false "no" is possible; a false "yes" is not (mode bits are the
+ * floor every filesystem enforces).
+ */
+function paneReadableFile(file, uid, gid) {
+  try {
+    const real = fs.realpathSync(file);
+    const parts = real.split(path.sep).filter(Boolean);
+    let cur = path.sep;
+    const st = (p) => { try { return fs.statSync(p); } catch { return null; } };
+    for (const part of parts.slice(0, -1)) {
+      cur = path.join(cur, part);
+      const d = st(cur);
+      if (!d) return false;
+      if (!modeAllows(d.mode, uid, gid, 1, d.uid, d.gid)) return false; // x = traverse
+    }
+    const f = st(real);
+    if (!f || !f.isFile()) return false;
+    return modeAllows(f.mode, uid, gid, 4, f.uid, f.gid); // r = read
+  } catch { return false; }
+}
+
+function modeAllows(mode, uid, gid, wantBit, owner, group) {
+  const cls = uid === owner ? 2 : gid === group ? 1 : 0;
+  const bits = (mode >> (cls * 3)) & 7;
+  return (bits & wantBit) !== 0;
+}
+
+/**
+ * A team secret the hub holds at a host path the pane user cannot read (under /root, behind a mask, or
+ * plain wrong perms) is handed to the pane as an owner-only copy inside its own .noc, and the env var is
+ * repointed at the copy. Personal connections (memberFiles) run afterwards and still win. Returns the
+ * {VARNAME: visiblePath} map for the vars it copied; never throws for one bad file.
+ */
+function teamSecretCopies(srcEnv, opts = {}) {
+  const out = {};
+  if (!srcEnv || typeof srcEnv !== 'object') return out;
+  const dir = opts.dir || '';
+  const visibleDir = opts.visibleDir || dir;
+  if (!dir) return out;
+  const sandboxUid = opts.sandboxUid != null ? opts.sandboxUid : process.getuid();
+  const sandboxGid = opts.sandboxGid != null ? opts.sandboxGid : process.getgid();
+  const log = typeof opts.log === 'function' ? opts.log : () => {};
+  const org = orgEnv(srcEnv, { write: true });
+  const bySource = new Map();
+  for (const [name, value] of Object.entries(org)) {
+    if (typeof value !== 'string' || !value) continue;
+    if (PANE_HUB_OWNED.has(name)) continue;
+    if (!value.startsWith('/')) continue;
+    let real = null;
+    try { real = fs.realpathSync(value); } catch { continue; }
+    let st = null;
+    try { st = fs.statSync(real); } catch { continue; }
+    if (!st.isFile()) continue;
+    const paneUid = sandboxUid;
+    const readable = paneReadableFile(real, paneUid, sandboxGid);
+    let masked = false;
+    if (opts.repoRoot) {
+      try {
+        const root = fs.realpathSync(opts.repoRoot);
+        if (real === root || real.startsWith(root + path.sep)) {
+          const rel = path.relative(root, real).split(path.sep);
+          if (rel.length === 1 && rel[0] === '.env') masked = true;
+          else masked = PANE_MASKED_SUBTREES.some((m) => {
+            const msegs = m.split('/');
+            return rel.slice(0, msegs.length).join('/') === m;
+          });
+        }
+      } catch { /* leave it to the readability result */ }
+    }
+    if (readable && !masked) continue;
+    let target = bySource.get(real);
+    if (!target) {
+      const base = 'team-oauth-' + String(name).toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '') + '.json';
+      target = path.join(visibleDir, base);
+      try {
+        const content = fs.readFileSync(real);
+        fs.writeFileSync(target, content, { mode: 0o600 });
+        fs.chmodSync(target, 0o600);
+        if (opts.sandboxUid != null) {
+          try { fs.chownSync(target, opts.sandboxUid, opts.sandboxGid); } catch { /* the scripts report access */ }
+        }
+        bySource.set(real, target);
+      } catch (err) {
+        log('Pane team secret copy failed', { name, error: err && err.message });
+        continue;
+      }
+    }
+    out[name] = target;
   }
   return out;
 }
@@ -654,6 +754,22 @@ function createPane(opts) {
           log('Pane member connection unavailable', { error: err && err.message });
         }
       }
+      // The organization's own secret files (team OAuth and friends) may sit at a host path the pane
+      // user cannot reach: hand the pane an owner-only copy in its own .noc and repoint the env var, so
+      // the shared account tab and every personal pane read the same secret the hub holds. Personal
+      // connections below still replace these names when their owner connected.
+      if (cfg.teamFiles) {
+        try {
+          const files = await cfg.teamFiles(handle, { dir: orgContext.nocDir, visibleDir: orgContext.visibleNoc });
+          if (files && typeof files === 'object') {
+            for (const [name, value] of Object.entries(files)) {
+              if (typeof value === 'string' && value) env[name] = value;
+            }
+          }
+        } catch (err) {
+          log('Pane team secret copies unavailable', { error: err && err.message });
+        }
+      }
       // A per-person Google refresh token becomes a private OAuth file in this pane's own .noc; the
       // hook returns the file paths the Google scripts read. The shared account tab never takes it.
       if (cfg.memberFiles && !agent.shared) {
@@ -965,5 +1081,6 @@ function createPane(opts) {
 module.exports = {
   createPane, paneEnv, orgEnv, paneAgents, sandboxAgentCommand, whichCommand, agentKey, makeRing,
   filterStore, writeScopedStore, prepareBatchOrgContext,
+  paneReadableFile, teamSecretCopies,
   PANE_PATH, PANE_TERM, PANE_ENV_DENY, clampInt,
 };

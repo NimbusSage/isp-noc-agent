@@ -13,7 +13,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const { WebSocket } = require('ws');
-const { createPane, paneEnv, orgEnv, makeRing, clampInt, sandboxAgentCommand, filterStore, PANE_PATH } = require('./pane.js');
+const { createPane, paneEnv, orgEnv, makeRing, clampInt, sandboxAgentCommand, filterStore, PANE_PATH, paneReadableFile, teamSecretCopies } = require('./pane.js');
 const { encryptStore, readStore } = await import('../scripts/cred_store.mjs');
 
 const PUBLIC_URL = 'https://hub.example';
@@ -64,6 +64,7 @@ async function harness(opts = {}) {
       passphrase: opts.passphrase,
       memberEnv: opts.memberEnv,
       memberFiles: opts.memberFiles,
+      teamFiles: opts.teamFiles,
     },
     log: (message, meta) => logs.push({ message, meta }),
     repoRoot: opts.repoRoot || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),
@@ -666,4 +667,141 @@ test('a sandboxed pane starts the wrapper, not the CLI, and gets only namespace 
     assert.equal(env[name], undefined);
   }
   await h.close();
+});
+
+test('paneReadableFile tells whether the pane user can read a secret file', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paneread-'));
+  try {
+    const secret = path.join(dir, 'secret.json');
+    fs.writeFileSync(secret, 'x', { mode: 0o600 });
+    fs.chownSync(dir, 0, 0);
+    fs.chownSync(secret, 0, 0);
+    fs.chmodSync(dir, 0o755);
+    assert.equal(paneReadableFile(secret, 999, 995), false, '0600 root-owned is not the pane user\'s');
+    fs.chmodSync(secret, 0o644);
+    assert.equal(paneReadableFile(secret, 999, 995), true, '0644 is world-readable');
+    fs.chmodSync(secret, 0o600);
+    fs.chmodSync(dir, 0o700);
+    assert.equal(paneReadableFile(secret, 999, 995), false, 'a 0700 parent blocks traversal even for a readable file');
+    fs.chmodSync(dir, 0o755);
+    fs.chmodSync(secret, 0o640);
+    fs.chownSync(secret, 0, 995);
+    assert.equal(paneReadableFile(secret, 999, 995), true, 'group-readable by the pane group');
+    assert.equal(paneReadableFile(path.join(dir, 'missing.json'), 999, 995), false, 'absent file');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('teamFiles hands each pane a reachable copy of team OAuth secrets', async () => {
+  const store = storeFixture();
+  const teamDir = fs.mkdtempSync(path.join(os.tmpdir(), 'team-oauth-'));
+  const teamFile = path.join(teamDir, 'temp-ospf-oauth.json');
+  fs.writeFileSync(teamFile, JSON.stringify({ refresh_token: 'team-refresh' }), { mode: 0o600 });
+  fs.chownSync(teamFile, 0, 0);
+  fs.chmodSync(teamDir, 0o755);
+  const previous = process.env.TRACKER_OAUTH_FILE;
+  const previousCal = process.env.CALENDAR_OAUTH_FILE;
+  process.env.TRACKER_OAUTH_FILE = teamFile;
+  delete process.env.CALENDAR_OAUTH_FILE;
+  const h = await harness({
+    roles: { alice: 'tech' }, orgContext: true, credentialsFile: store.file, passphrase: PASSPHRASE,
+    sandboxUid: 999, sandboxGid: 995,
+    teamFiles: async (handle, ctx) => teamSecretCopies(process.env, { dir: ctx.dir, visibleDir: ctx.visibleDir, sandboxUid: 999, sandboxGid: 995 }),
+  });
+  try {
+    await frames(connect(h.port)).until((f) => f.t === 'ready', 'personal ready');
+    const env = h.ptys[0].options.env;
+    assert.ok(env.TRACKER_OAUTH_FILE, 'the pane names a reachable copy');
+    assert.notEqual(env.TRACKER_OAUTH_FILE, teamFile);
+    assert.equal(fs.existsSync(env.TRACKER_OAUTH_FILE), true);
+    const st = fs.statSync(env.TRACKER_OAUTH_FILE);
+    assert.equal(st.mode & 0o077, 0, 'owner-only');
+    assert.equal(st.uid, 999, 'owned by the pane user');
+    assert.equal(env.CALENDAR_OAUTH_FILE, undefined, 'an unset team var copies nothing');
+    assert.equal(JSON.parse(fs.readFileSync(env.TRACKER_OAUTH_FILE, 'utf8')).refresh_token, 'team-refresh');
+  } finally {
+    await h.close();
+    if (previous === undefined) delete process.env.TRACKER_OAUTH_FILE; else process.env.TRACKER_OAUTH_FILE = previous;
+    if (previousCal === undefined) delete process.env.CALENDAR_OAUTH_FILE; else process.env.CALENDAR_OAUTH_FILE = previousCal;
+    fs.rmSync(store.dir, { recursive: true, force: true });
+    fs.rmSync(teamDir, { recursive: true, force: true });
+  }
+});
+
+test('a personal Google file still wins over the team copy in a personal pane', async () => {
+  const store = storeFixture();
+  const teamDir = fs.mkdtempSync(path.join(os.tmpdir(), 'team-oauth2-'));
+  const teamFile = path.join(teamDir, 'google-oauth.json');
+  fs.writeFileSync(teamFile, JSON.stringify({ refresh_token: 'team-refresh' }), { mode: 0o600 });
+  fs.chownSync(teamFile, 0, 0);
+  fs.chmodSync(teamDir, 0o755);
+  const previous = process.env.TRACKER_OAUTH_FILE;
+  process.env.TRACKER_OAUTH_FILE = teamFile;
+  const h = await harness({
+    roles: { alice: 'tech' }, orgContext: true, credentialsFile: store.file, passphrase: PASSPHRASE,
+    sandboxUid: 999, sandboxGid: 995,
+    teamFiles: async (handle, ctx) => teamSecretCopies(process.env, { dir: ctx.dir, visibleDir: ctx.visibleDir, sandboxUid: 999, sandboxGid: 995 }),
+    memberFiles: async (handle, ctx) => {
+      if (handle !== 'alice') return {};
+      const file = path.join(ctx.dir, 'google-oauth.json');
+      fs.writeFileSync(file, JSON.stringify({ refresh_token: 'alice-google-refresh' }), { mode: 0o600 });
+      return {
+        CALENDAR_OAUTH_FILE: path.join(ctx.visibleDir, 'google-oauth.json'),
+        TRACKER_OAUTH_FILE: path.join(ctx.visibleDir, 'google-oauth.json'),
+      };
+    },
+  });
+  try {
+    await frames(connect(h.port)).until((f) => f.t === 'ready', 'personal ready');
+    const env = h.ptys[0].options.env;
+    assert.equal(env.TRACKER_OAUTH_FILE, path.join(h.dir, 'pane', 'alice', 'home', '.noc', 'google-oauth.json'),
+      'the personal connection replaces the team copy');
+    assert.equal(JSON.parse(fs.readFileSync(env.TRACKER_OAUTH_FILE, 'utf8')).refresh_token, 'alice-google-refresh');
+    assert.ok(fs.existsSync(path.join(h.dir, 'pane', 'alice', 'home', '.noc', 'team-oauth-tracker_oauth_file.json')),
+      'the team copy was still made before the personal connection replaced it');
+  } finally {
+    await h.close();
+    if (previous === undefined) delete process.env.TRACKER_OAUTH_FILE; else process.env.TRACKER_OAUTH_FILE = previous;
+    fs.rmSync(store.dir, { recursive: true, force: true });
+    fs.rmSync(teamDir, { recursive: true, force: true });
+  }
+});
+
+test('the shared tab gets the team OAuth copy too', async () => {
+  const store = storeFixture();
+  const sharedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pane-shared-team-'));
+  const teamDir = fs.mkdtempSync(path.join(os.tmpdir(), 'team-oauth3-'));
+  const teamFile = path.join(teamDir, 'google-oauth.json');
+  fs.writeFileSync(teamFile, JSON.stringify({ refresh_token: 'team-refresh' }), { mode: 0o600 });
+  fs.chownSync(teamFile, 0, 0);
+  fs.chmodSync(teamDir, 0o755);
+  const agents = [
+    { id: 'freebuff', label: 'freebuff', command: 'fake-agent', args: [] },
+    { id: 'shared', label: 'NOC agent (shared)', command: 'fake-agent', args: [], home: sharedHome, shared: true },
+  ];
+  const previous = process.env.TRACKER_OAUTH_FILE;
+  process.env.TRACKER_OAUTH_FILE = teamFile;
+  const h = await harness({
+    roles: { alice: 'tech' }, agents, orgContext: true, credentialsFile: store.file, passphrase: PASSPHRASE,
+    sandboxUid: 999, sandboxGid: 995,
+    teamFiles: async (handle, ctx) => teamSecretCopies(process.env, { dir: ctx.dir, visibleDir: ctx.visibleDir, sandboxUid: 999, sandboxGid: 995 }),
+  });
+  try {
+    const shared = connect(h.port, { handle: 'alice', agent: 'shared' });
+    await frames(shared).until((f) => f.t === 'ready', 'shared ready');
+    const env = h.ptys[0].options.env;
+    assert.ok(env.TRACKER_OAUTH_FILE, 'the shared tab reaches the team OAuth file');
+    assert.notEqual(env.TRACKER_OAUTH_FILE, teamFile);
+    assert.equal(fs.existsSync(env.TRACKER_OAUTH_FILE), true);
+    const st = fs.statSync(env.TRACKER_OAUTH_FILE);
+    assert.equal(st.uid, 999);
+    assert.equal(JSON.parse(fs.readFileSync(env.TRACKER_OAUTH_FILE, 'utf8')).refresh_token, 'team-refresh');
+  } finally {
+    await h.close();
+    if (previous === undefined) delete process.env.TRACKER_OAUTH_FILE; else process.env.TRACKER_OAUTH_FILE = previous;
+    fs.rmSync(store.dir, { recursive: true, force: true });
+    fs.rmSync(sharedHome, { recursive: true, force: true });
+    fs.rmSync(teamDir, { recursive: true, force: true });
+  }
 });

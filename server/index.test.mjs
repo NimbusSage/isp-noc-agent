@@ -2730,3 +2730,27 @@ test('a personal Google file is owner-only, outside the checkout, and removed wi
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('settings reports an org OAuth file the pane user cannot read as unreachable, not ready', async (t) => {
+  const teamDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sett-readiness-'));
+  const secret = path.join(teamDir, 'google-oauth.json');
+  fs.writeFileSync(secret, '{}', { mode: 0o600 });
+  fs.chownSync(secret, 0, 0);
+  fs.chmodSync(teamDir, 0o755);
+  const { s, signIn } = await signInCase(t, {
+    PANE_SANDBOX: '1', PANE_SANDBOX_USER: 'nocpane', PANE_ENABLED: '1',
+    TRACKER_OAUTH_FILE: secret, TRACKER_SPREADSHEET_ID: 'sheet123',
+  });
+  const ada = await signIn('ada');
+  const answer = await fetch(`${s.base}/api/v1/settings`, { headers: { cookie: ada.session } });
+  assert.equal(answer.status, 200);
+  const body = await answer.json();
+  const tracker = body.shared.find((row) => row.key === 'tracker');
+  assert.equal(tracker.status, 'unreachable', 'the pane user cannot read the file, so not ready');
+  fs.chmodSync(secret, 0o644);
+  const again = await fetch(`${s.base}/api/v1/settings`, { headers: { cookie: ada.session } });
+  const body2 = await again.json();
+  const tracker2 = body2.shared.find((row) => row.key === 'tracker');
+  assert.equal(tracker2.status, 'ready', 'world-readable flips it back to ready');
+  fs.rmSync(teamDir, { recursive: true, force: true });
+});

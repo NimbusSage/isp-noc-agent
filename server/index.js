@@ -21,7 +21,7 @@ const fs = require('fs');
 const os = require('os');
 const net = require('net');
 
-const { createPane, PANE_PATH, sandboxAgentCommand, prepareBatchOrgContext } = require('./pane');
+const { createPane, PANE_PATH, sandboxAgentCommand, prepareBatchOrgContext, teamSecretCopies, paneReadableFile } = require('./pane');
 const { paneScopeFor, memberEntry } = require('./roster');
 const { createMemberSecrets } = require('./member_secrets');
 const { createArcade } = require('./arcade');
@@ -1343,6 +1343,21 @@ function writeMemberGoogleFile(opts) {
   }
 }
 
+/**
+ * readiness of one org secret file as the pane user would meet it: ready, unreachable (the hub can read it,
+ * the pane cannot) or missing. Never a value, only the status.
+ */
+function paneFileStatus(name) {
+  const value = envStr(process.env, name);
+  if (!value) return 'missing';
+  let abs = null;
+  try { abs = fs.realpathSync(path.resolve(REPO_ROOT, value)); } catch { return 'unreachable'; }
+  try { if (!fs.statSync(abs).isFile()) return 'unreachable'; } catch { return 'unreachable'; }
+  const uid = CFG && CFG.paneSandboxUid != null ? CFG.paneSandboxUid : process.getuid();
+  const gid = CFG && CFG.paneSandboxGid != null ? CFG.paneSandboxGid : process.getgid();
+  return paneReadableFile(abs, uid, gid) ? 'ready' : 'unreachable';
+}
+
 /** Presence of the hub-provided services a pane uses. Never a value, only ready or missing. */
 function sharedConnections() {
   const profile = siteProfile();
@@ -1352,11 +1367,6 @@ function sharedConnections() {
     return (value && (value.url || value.value)) || '';
   };
   const envOn = (name) => Boolean(envStr(process.env, name));
-  const fileOn = (name) => {
-    const value = envStr(process.env, name);
-    if (!value) return false;
-    try { return fs.statSync(path.resolve(REPO_ROOT, value)).isFile(); } catch (_) { return false; }
-  };
   // Either the encrypted store, or the plain-env device credentials an install may use instead.
   const storeReady = Boolean(CFG && CFG.paneCredentialsFile && CFG.panePassphrase && fs.existsSync(CFG.paneCredentialsFile))
     || envOn('NOC_MIKROTIK_SSH_PASSWORD') || envOn('NOC_UBNT_WAVE_PASSWORD') || envOn('NOC_UBNT_UISP_API_TOKEN');
@@ -1388,13 +1398,17 @@ function sharedConnections() {
     },
     {
       key: 'calendar', label: 'Google Calendar', used_for: 'Dispatching a field tech',
-      status: fileOn('CALENDAR_OAUTH_FILE') ? 'ready' : 'missing',
-      note: fileOn('CALENDAR_OAUTH_FILE') ? 'The hub holds the OAuth file.' : 'Not set up on this hub.',
+      status: envOn('CALENDAR_OAUTH_FILE') ? paneFileStatus('CALENDAR_OAUTH_FILE') : 'missing',
+      note: envOn('CALENDAR_OAUTH_FILE')
+        ? (paneFileStatus('CALENDAR_OAUTH_FILE') === 'ready' ? 'The hub holds the OAuth file.' : 'The hub holds the OAuth file, but the pane user cannot read it.')
+        : 'Not set up on this hub.',
     },
     {
       key: 'tracker', label: 'Ticket tracker sheet', used_for: 'Creating a tracker row',
-      status: fileOn('TRACKER_OAUTH_FILE') && envOn('TRACKER_SPREADSHEET_ID') ? 'ready' : 'missing',
-      note: fileOn('TRACKER_OAUTH_FILE') && envOn('TRACKER_SPREADSHEET_ID') ? 'The hub holds the OAuth file and sheet id.' : 'Not set up on this hub.',
+      status: envOn('TRACKER_OAUTH_FILE') && envOn('TRACKER_SPREADSHEET_ID') ? paneFileStatus('TRACKER_OAUTH_FILE') : 'missing',
+      note: envOn('TRACKER_OAUTH_FILE') && envOn('TRACKER_SPREADSHEET_ID')
+        ? (paneFileStatus('TRACKER_OAUTH_FILE') === 'ready' ? 'The hub holds the OAuth file and sheet id.' : 'The hub holds the OAuth file and sheet id, but the pane user cannot read the file.')
+        : 'Not set up on this hub.',
     },
   ];
 }
@@ -5339,6 +5353,16 @@ function startServer() {
         clientSecret: CFG.oauth.clientSecret,
         sandboxUid: CFG.paneSandboxUid,
         sandboxGid: CFG.paneSandboxGid,
+        log,
+      }),
+      // Team secret files (OAuth and friends) the hub holds at host paths the pane user cannot reach:
+      // an owner-only copy per pane, repointed env vars, personal connections still win afterwards.
+      teamFiles: async (handle, ctx) => teamSecretCopies(process.env, {
+        dir: ctx.dir,
+        visibleDir: ctx.visibleDir,
+        sandboxUid: CFG.paneSandboxUid,
+        sandboxGid: CFG.paneSandboxGid,
+        repoRoot: REPO_ROOT,
         log,
       }),
     },
