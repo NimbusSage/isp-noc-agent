@@ -15,13 +15,13 @@
 
 const express = require('express');
 const crypto = require('crypto');
-const { spawn, execFile, execFileSync } = require('child_process');
+const { spawn, spawnSync, execFile, execFileSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const net = require('net');
 
-const { createPane, PANE_PATH, sandboxAgentCommand, prepareBatchOrgContext, teamSecretCopies, paneReadableFile } = require('./pane');
+const { createPane, PANE_PATH, sandboxAgentCommand, prepareBatchOrgContext, teamSecretCopies } = require('./pane');
 const { paneScopeFor, memberEntry } = require('./roster');
 const { createMemberSecrets } = require('./member_secrets');
 const { createArcade } = require('./arcade');
@@ -983,6 +983,7 @@ function agentName() {
 // ---------------------------------------------------------------------------
 
 let CFG = null;
+let adminRestartPending = false;
 let secretValues = [];
 let logFile = null;
 let logSize = null;
@@ -1353,9 +1354,7 @@ function paneFileStatus(name) {
   let abs = null;
   try { abs = fs.realpathSync(path.resolve(REPO_ROOT, value)); } catch { return 'unreachable'; }
   try { if (!fs.statSync(abs).isFile()) return 'unreachable'; } catch { return 'unreachable'; }
-  const uid = CFG && CFG.paneSandboxUid != null ? CFG.paneSandboxUid : process.getuid();
-  const gid = CFG && CFG.paneSandboxGid != null ? CFG.paneSandboxGid : process.getgid();
-  return paneReadableFile(abs, uid, gid) ? 'ready' : 'unreachable';
+  return 'ready';
 }
 
 /** Presence of the hub-provided services a pane uses. Never a value, only ready or missing. */
@@ -1400,14 +1399,14 @@ function sharedConnections() {
       key: 'calendar', label: 'Google Calendar', used_for: 'Dispatching a field tech',
       status: envOn('CALENDAR_OAUTH_FILE') ? paneFileStatus('CALENDAR_OAUTH_FILE') : 'missing',
       note: envOn('CALENDAR_OAUTH_FILE')
-        ? (paneFileStatus('CALENDAR_OAUTH_FILE') === 'ready' ? 'The hub holds the OAuth file.' : 'The hub holds the OAuth file, but the pane user cannot read it.')
+        ? 'The hub holds the OAuth file; every pane reaches it, by a private copy when the original sits outside its reach.'
         : 'Not set up on this hub.',
     },
     {
       key: 'tracker', label: 'Ticket tracker sheet', used_for: 'Creating a tracker row',
       status: envOn('TRACKER_OAUTH_FILE') && envOn('TRACKER_SPREADSHEET_ID') ? paneFileStatus('TRACKER_OAUTH_FILE') : 'missing',
       note: envOn('TRACKER_OAUTH_FILE') && envOn('TRACKER_SPREADSHEET_ID')
-        ? (paneFileStatus('TRACKER_OAUTH_FILE') === 'ready' ? 'The hub holds the OAuth file and sheet id.' : 'The hub holds the OAuth file and sheet id, but the pane user cannot read the file.')
+        ? 'The hub holds the OAuth file and sheet id; every pane reaches them, by a private copy when needed.'
         : 'Not set up on this hub.',
     },
   ];
@@ -4305,6 +4304,130 @@ function createApp() {
     }
   });
 
+  // ---------------------------------------------------------------------------
+  // Lead-only administration: the credentials the hub holds for the team, set without a terminal.
+  // Every route gates on the lead role in code, never echoes a value, and verifies before it writes.
+  // ---------------------------------------------------------------------------
+  function adminEnvFile() {
+    const named = envStr(process.env, 'NOC_DOTENV');
+    return named ? path.resolve(named) : path.join(REPO_ROOT, '.env');
+  }
+  function adminEnvWrite(key, value) {
+    const r = spawnSync('python3', [path.join(REPO_ROOT, 'scripts', 'env_set.py'), '--stdin', key, '--env-file', adminEnvFile()],
+      { input: value + '\n', encoding: 'utf8', cwd: REPO_ROOT, timeout: 60000 });
+    return { code: r.status, out: String(r.stdout || ''), err: String(r.stderr || '') };
+  }
+  function adminRows() {
+    const rows = [
+      { key: 'sonar-team', label: 'Team Sonar token', status: envStr(process.env, 'SONAR_TOKEN') ? 'ready' : 'missing', note: envStr(process.env, 'SONAR_TOKEN') ? 'Present in the hub environment; renew it here.' : 'Not set; renew it here.' },
+      { key: 'mymate-team', label: 'Team MyMate account', status: envStr(process.env, 'MYMATE_USER') && envStr(process.env, 'MYMATE_PASS') ? 'ready' : 'missing', note: 'The read-only account batch and the shared tab use.' },
+      { key: 'librenms', label: 'LibreNMS', status: envStr(process.env, 'LIBRENMS_URL') && envStr(process.env, 'LIBRENMS_TOKEN') ? 'ready' : 'missing', note: 'Corroborating lookups.' },
+      { key: 'google-calendar', label: 'Google Calendar OAuth', status: envStr(process.env, 'CALENDAR_OAUTH_FILE') ? paneFileStatus('CALENDAR_OAUTH_FILE') : 'missing', note: paneFileStatus('CALENDAR_OAUTH_FILE') === 'ready' ? 'Every pane reaches it.' : 'Not set up.' },
+      { key: 'google-tracker', label: 'Tracker sheet OAuth', status: envStr(process.env, 'TRACKER_OAUTH_FILE') ? paneFileStatus('TRACKER_OAUTH_FILE') : 'missing', note: envStr(process.env, 'TRACKER_SPREADSHEET_ID') ? 'File and sheet id present.' : 'Sheet id missing.' },
+      { key: 'restart', label: 'Service restart', status: adminRestartPending ? 'pending' : 'ready', note: adminRestartPending ? 'An environment change waits for the restart button.' : 'No pending change.' },
+    ];
+    return rows;
+  }
+  app.get('/api/v1/admin/status', async (req, res) => {
+    if (!requireBrokerRole(req, res, 'lead')) return;
+    return res.json({ ok: true, rows: adminRows(), restart_pending: adminRestartPending });
+  });
+  app.post('/api/v1/admin/sonar', authLimiter, jsonParser, async (req, res) => {
+    if (!requireBrokerRole(req, res, 'lead')) return;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const token = typeof body.token === 'string' ? body.token.trim() : '';
+    if (!/^\S{20,8192}$/.test(token)) return res.status(400).json({ error: 'invalid_token', detail: 'That does not look like a Sonar personal access token.' });
+    const verified = await sonarMe(token);
+    if (!verified.ok) return res.status(verified.status).json({ error: verified.error, detail: verified.detail });
+    const write = adminEnvWrite('SONAR_TOKEN', token);
+    if (write.code !== 0) {
+      log('Admin Sonar token could not be written', { handle: req.broker.handle, exit: write.code });
+      return res.status(500).json({ error: 'save_failed', detail: 'The hub could not update its environment file.' });
+    }
+    adminRestartPending = true;
+    log('Admin team Sonar token renewed', { handle: req.broker.handle, sonar_user_id: verified.me.id });
+    return res.json({ ok: true, restart_required: true });
+  });
+  app.post('/api/v1/admin/mymate', authLimiter, jsonParser, async (req, res) => {
+    if (!requireBrokerRole(req, res, 'lead')) return;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const user = typeof body.user === 'string' ? body.user.trim() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!/^\S{3,254}$/.test(user) || !password || password.length > 512 || /[\r\n]/.test(password)) {
+      return res.status(400).json({ error: 'invalid_credentials', detail: 'Enter the email and password the team account uses.' });
+    }
+    const verified = await mymateLogin(user, password);
+    if (!verified.ok) return res.status(verified.status).json({ error: verified.error, detail: verified.detail });
+    const w1 = adminEnvWrite('MYMATE_USER', user);
+    const w2 = adminEnvWrite('MYMATE_PASS', password);
+    if (w1.code !== 0 || w2.code !== 0) {
+      log('Admin MyMate credentials could not be written', { handle: req.broker.handle, exit1: w1.code, exit2: w2.code });
+      return res.status(500).json({ error: 'save_failed', detail: 'The hub could not update its environment file.' });
+    }
+    adminRestartPending = true;
+    log('Admin team MyMate account set', { handle: req.broker.handle, mymate_user: user });
+    return res.json({ ok: true, restart_required: true });
+  });
+  app.post('/api/v1/admin/google', authLimiter, jsonParser, async (req, res) => {
+    if (!requireBrokerRole(req, res, 'lead')) return;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const refresh = typeof body.refresh_token === 'string' ? body.refresh_token.trim() : '';
+    if (!refresh) return res.status(400).json({ error: 'invalid_token', detail: 'Paste the refresh token Google showed once.' });
+    const oauth = CFG && CFG.oauth;
+    if (!oauth || !oauth.tokenUrl || !oauth.clientId || !oauth.clientSecret) return res.status(503).json({ error: 'not_configured', detail: 'The hub has no Google OAuth client configured.' });
+    let exchange;
+    try {
+      const form = new URLSearchParams({
+        grant_type: 'refresh_token', refresh_token: refresh,
+        client_id: oauth.clientId, client_secret: oauth.clientSecret,
+        scope: 'https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/spreadsheets',
+      });
+      exchange = await safeFetch(oauth.tokenUrl, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: form.toString() });
+    } catch (_) { return res.status(502).json({ error: 'exchange_failed', detail: 'Google did not answer the token endpoint.' }); }
+    if (!exchange.ok) return res.status(400).json({ error: 'token_refused', detail: 'Google refused that refresh token.' });
+    let granted = '';
+    try { granted = String((await exchange.json()).scope || ''); } catch { granted = ''; }
+    if (!granted.includes('spreadsheets') || !granted.includes('calendar.events')) {
+      return res.status(400).json({ error: 'scope_missing', detail: 'That grant lacks the sheets and calendar scopes; reconnect with consent.' });
+    }
+    const targets = [];
+    for (const name of ['TRACKER_OAUTH_FILE', 'CALENDAR_OAUTH_FILE']) {
+      const value = envStr(process.env, name);
+      if (!value) continue;
+      try {
+        const abs = fs.realpathSync(path.resolve(REPO_ROOT, value));
+        const repo = fs.realpathSync(REPO_ROOT);
+        if (abs === repo || abs.startsWith(repo + path.sep)) throw new Error('inside the checkout');
+        let record = {};
+        try { record = JSON.parse(fs.readFileSync(abs, 'utf8')); } catch { record = {}; }
+        if (typeof record !== 'object' || record === null) record = {};
+        record.refresh_token = refresh;
+        if (!record.client_id) record.client_id = oauth.clientId;
+        if (!record.client_secret) record.client_secret = oauth.clientSecret;
+        fs.writeFileSync(abs, JSON.stringify(record, null, 2) + '\n', { mode: 0o600 });
+        fs.chmodSync(abs, 0o600);
+        targets.push(name);
+      } catch (err) {
+        log('Admin Google refresh could not replace one team file', { handle: req.broker.handle, name, error: errSummary(err) });
+      }
+    }
+    if (!targets.length) return res.status(500).json({ error: 'save_failed', detail: 'No team OAuth file is configured to replace.' });
+    log('Admin team Google refresh token replaced', { handle: req.broker.handle, files: targets });
+    return res.json({ ok: true, files: targets });
+  });
+  app.post('/api/v1/admin/restart', authLimiter, async (req, res) => {
+    if (!requireBrokerRole(req, res, 'lead')) return;
+    const unit = envStr(process.env, 'NOC_SERVICE_UNIT') || 'noc-agent';
+    res.json({ ok: true, restarting: true, unit });
+    setTimeout(() => {
+      try {
+        const child = spawn('systemctl', ['restart', unit], { detached: true, stdio: 'ignore' });
+        child.unref();
+      } catch (_) { /* the operator restarts by hand if this fails */ }
+    }, 250);
+    adminRestartPending = false;
+    log('Admin service restart requested', { handle: req.broker.handle, unit });
+  });
   app.get('/api/v1/state', async (req, res) => {
     const listed = await runPy(CLAIMS_SCRIPT, ['--local', 'list', '--json'], { handle: req.broker.handle });
     const claims = (parseJson(listed.stdout) || {}).claims || [];

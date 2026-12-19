@@ -840,6 +840,46 @@ its own matches.</p>
           <p id="tokens-empty" class="muted empty" hidden>No tokens issued yet.</p>
         </article>
       </section>
+
+      <section id="view-admin" class="view" hidden>
+        <h2 class="view-title">Hub administration</h2>
+        <p class="muted small">Lead only. Connections the hub holds for the team; values are never shown.</p>
+        <article class="card">
+          <div class="card-head"><h2>Team credentials</h2><span class="muted small">presence only</span></div>
+          <table class="table">
+            <thead><tr><th>Item</th><th>Status</th><th>Note</th></tr></thead>
+            <tbody id="admin-body"></tbody>
+          </table>
+        </article>
+        <article class="card">
+          <div class="card-head"><h2>Renew the team Sonar token</h2></div>
+          <p class="muted small">Create a personal access token in Sonar and paste it. It replaces the token in
+            the hub environment; the service restarts afterwards.</p>
+          <input id="admin-sonar" type="password" autocomplete="off" spellcheck="false" placeholder="new Sonar token" aria-label="Sonar token" size="48">
+          <button id="admin-sonar-button" type="button" class="button">Renew</button>
+          <p id="admin-sonar-error" class="error" role="alert" hidden></p>
+        </article>
+        <article class="card">
+          <div class="card-head"><h2>Set the team MyMate account</h2></div>
+          <input id="admin-mymate-user" type="email" autocomplete="off" spellcheck="false" placeholder="MyMate email" aria-label="MyMate email" size="28">
+          <input id="admin-mymate-pass" type="password" autocomplete="off" spellcheck="false" placeholder="MyMate password" aria-label="MyMate password" size="24">
+          <button id="admin-mymate-button" type="button" class="button">Set</button>
+          <p id="admin-mymate-error" class="error" role="alert" hidden></p>
+        </article>
+        <article class="card">
+          <div class="card-head"><h2>Replace the team Google refresh token</h2></div>
+          <p class="muted small">Paste the refresh token Google showed once; it must grant sheets and calendar events.</p>
+          <input id="admin-google" type="password" autocomplete="off" spellcheck="false" placeholder="refresh token" aria-label="Google refresh token" size="48">
+          <button id="admin-google-button" type="button" class="button">Replace</button>
+          <p id="admin-google-error" class="error" role="alert" hidden></p>
+        </article>
+        <article class="card">
+          <div class="card-head"><h2>Restart the service</h2></div>
+          <p class="muted small" id="admin-restart-note">Use after an environment change so panes and batch pick it up.</p>
+          <button id="admin-restart-button" type="button" class="button">Restart noc-agent</button>
+          <p id="admin-restart-error" class="error" role="alert" hidden></p>
+        </article>
+      </section>
     </main>
 
     <footer class="foot">

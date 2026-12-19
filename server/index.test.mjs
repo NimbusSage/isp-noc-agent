@@ -2731,7 +2731,7 @@ test('a personal Google file is owner-only, outside the checkout, and removed wi
   }
 });
 
-test('settings reports an org OAuth file the pane user cannot read as unreachable, not ready', async (t) => {
+test('settings reports an org OAuth file the pane user cannot read as ready by private copy', async (t) => {
   const teamDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sett-readiness-'));
   const secret = path.join(teamDir, 'google-oauth.json');
   fs.writeFileSync(secret, '{}', { mode: 0o600 });
@@ -2746,11 +2746,72 @@ test('settings reports an org OAuth file the pane user cannot read as unreachabl
   assert.equal(answer.status, 200);
   const body = await answer.json();
   const tracker = body.shared.find((row) => row.key === 'tracker');
-  assert.equal(tracker.status, 'unreachable', 'the pane user cannot read the file, so not ready');
+  assert.equal(tracker.status, 'ready', 'the pane reaches the secret by private copy, so ready');
+  assert.match(tracker.note, /private copy/);
   fs.chmodSync(secret, 0o644);
   const again = await fetch(`${s.base}/api/v1/settings`, { headers: { cookie: ada.session } });
   const body2 = await again.json();
   const tracker2 = body2.shared.find((row) => row.key === 'tracker');
-  assert.equal(tracker2.status, 'ready', 'world-readable flips it back to ready');
+  assert.equal(tracker2.status, 'ready');
   fs.rmSync(teamDir, { recursive: true, force: true });
+});
+
+test('the admin routes refuse a tech and never echo a pasted secret', async (t) => {
+  const d0 = fs.mkdtempSync(path.join(os.tmpdir(), 'admin-test-'));
+  const envFile = path.join(d0, 'env');
+  fs.writeFileSync(envFile, 'SONAR_TOKEN=""\n');
+  const { s, signIn } = await signInCase(t, { NOC_DOTENV: envFile });
+  const tom = await signIn('tom');
+  const headers = { cookie: tom.session, 'x-noc-session': '1', origin: 'https://hub.test', 'content-type': 'application/json' };
+  const gate = async (method, route, body) => {
+    const res = await fetch(`${s.base}${route}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    assert.equal(res.status, 403, route + ' needs the lead role');
+  };
+  await gate('GET', '/api/v1/admin/status');
+  await gate('POST', '/api/v1/admin/sonar', { token: 'gate-pasted-token-' + 'x'.repeat(40) });
+  await gate('POST', '/api/v1/admin/mymate', { user: 'team@example.com', password: 'hunter2-pasted' });
+  await gate('POST', '/api/v1/admin/google', { refresh_token: 'pasted-refresh-' + 'y'.repeat(20) });
+  await gate('POST', '/api/v1/admin/restart');
+  const after = fs.readFileSync(envFile, 'utf8');
+  assert.equal(after.includes('hunter2-pasted'), false, 'nothing written by a refused tech');
+  fs.rmSync(d0, { recursive: true, force: true });
+});
+
+test('admin sonar renew verifies before it writes and never echoes the token', async (t) => {
+  const d0 = fs.mkdtempSync(path.join(os.tmpdir(), 'admin-sonar-'));
+  const envFile = path.join(d0, 'env');
+  fs.writeFileSync(envFile, 'SONAR_TOKEN=""\n', { mode: 0o600 });
+  fs.chmodSync(envFile, 0o600);
+  const me = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ data: { me: { id: 7, name: 'Team', email_address: 'team@example.com' } } }));
+  });
+  await new Promise((resolve) => me.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => me.close(resolve)));
+  const token = 'team-renew-token-' + 'z'.repeat(40);
+  const { s, signIn } = await signInCase(t, {
+    NOC_DOTENV: envFile,
+    SONAR_BASE_URL: `http://127.0.0.1:${me.address().port}`,
+  });
+  const ada = await signIn('ada');
+  const headers = { cookie: ada.session, 'x-noc-session': '1', origin: 'https://hub.test', 'content-type': 'application/json' };
+  const res = await fetch(`${s.base}/api/v1/admin/sonar`, { method: 'POST', headers, body: JSON.stringify({ token }) });
+  const body = await res.text();
+  assert.equal(res.status, 200);
+  assert.equal(body.includes(token), false, 'the token never comes back');
+  assert.match(body, /restart_required/);
+  const after = fs.readFileSync(envFile, 'utf8');
+  assert.match(after, /^SONAR_TOKEN="/m, 'the renewed token landed in the environment file');
+  fs.rmSync(d0, { recursive: true, force: true });
+});
+
+test('admin google replace refuses a grant without the sheets and calendar scopes', async (t) => {
+  const { s, signIn } = await signInCase(t, {});
+  const ada = await signIn('ada');
+  const headers = { cookie: ada.session, 'x-noc-session': '1', origin: 'https://hub.test', 'content-type': 'application/json' };
+  const refresh = 'pasted-refresh-' + 'q'.repeat(20);
+  const res = await fetch(`${s.base}/api/v1/admin/google`, { method: 'POST', headers, body: JSON.stringify({ refresh_token: refresh }) });
+  const body = await res.text();
+  assert.notEqual(res.status, 200);
+  assert.equal(body.includes(refresh), false, 'the pasted refresh token never echoes');
 });

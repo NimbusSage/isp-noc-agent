@@ -1290,6 +1290,32 @@ function renderSettings() {
         item.status === 'ready' ? 'ready' : item.status === 'unreachable' ? 'unreachable' : 'missing')),
       el('td', { class: 'muted small' }, text(item.note, ''))));
   }
+  renderAdmin();
+}
+
+async function renderAdmin() {
+  const section = $('view-admin');
+  let out;
+  try {
+    out = await api('/api/v1/admin/status');
+  } catch (err) {
+    hide(section);
+    return;
+  }
+  const role = state.who && state.who.role;
+  if (role !== 'lead') { hide(section); return; }
+  show(section);
+  const body = $('admin-body');
+  clear(body);
+  for (const row of out.rows || []) {
+    body.appendChild(el('tr', null,
+      el('td', null, text(row.label)),
+      el('td', null, badge(row.status === 'ready' ? 'ok' : 'warn', row.status === 'pending' ? 'pending' : row.status)),
+      el('td', { class: 'muted small' }, text(row.note, ''))));
+  }
+  const note = $('admin-restart-note');
+  if (out.restart_pending) note.textContent = 'An environment change waits for the restart button below.';
+  else note.textContent = 'Use after an environment change so panes and batch pick it up.';
 }
 
 async function connectSonar() {
@@ -3284,6 +3310,10 @@ document.addEventListener('DOMContentLoaded', () => {
   $('mymate-disconnect').addEventListener('click', disconnectMyMate);
   $('google-connect').addEventListener('click', connectGoogle);
   $('google-disconnect').addEventListener('click', disconnectGoogle);
+  $('admin-sonar-button').addEventListener('click', adminRenewSonar);
+  $('admin-mymate-button').addEventListener('click', adminSetMyMate);
+  $('admin-google-button').addEventListener('click', adminReplaceGoogle);
+  $('admin-restart-button').addEventListener('click', adminRestart);
   $('member-add').addEventListener('click', addMember);
   $('member-name').addEventListener('keydown', (event) => { if (event.key === 'Enter') addMember(); });
   $('token-handle').addEventListener('keydown', (event) => { if (event.key === 'Enter') issueToken(); });
@@ -3341,3 +3371,58 @@ document.addEventListener('DOMContentLoaded', () => {
 
   boot();
 });
+
+async function adminRenewSonar() {
+  const input = $('admin-sonar');
+  const token = input.value.trim();
+  hide($('admin-sonar-error'));
+  if (!token) { $('admin-sonar-error').textContent = 'Paste the new Sonar token.'; show($('admin-sonar-error')); return; }
+  try {
+    await api('/api/v1/admin/sonar', { method: 'POST', body: { token } });
+    input.value = '';
+    toast('Team Sonar token renewed; restart the service to pick it up.');
+    renderAdmin();
+  } catch (err) {
+    $('admin-sonar-error').textContent = (err.payload && err.payload.detail) || 'Could not renew: ' + err.message;
+    show($('admin-sonar-error'));
+  }
+}
+async function adminSetMyMate() {
+  const user = $('admin-mymate-user').value.trim();
+  const password = $('admin-mymate-pass').value;
+  hide($('admin-mymate-error'));
+  try {
+    await api('/api/v1/admin/mymate', { method: 'POST', body: { user, password } });
+    $('admin-mymate-user').value = '';
+    $('admin-mymate-pass').value = '';
+    toast('Team MyMate account set; restart the service to pick it up.');
+    renderAdmin();
+  } catch (err) {
+    $('admin-mymate-error').textContent = (err.payload && err.payload.detail) || 'Could not set: ' + err.message;
+    show($('admin-mymate-error'));
+  }
+}
+async function adminReplaceGoogle() {
+  const input = $('admin-google');
+  const refresh = input.value.trim();
+  hide($('admin-google-error'));
+  try {
+    await api('/api/v1/admin/google', { method: 'POST', body: { refresh_token: refresh } });
+    input.value = '';
+    toast('Team Google refresh token replaced.');
+    renderAdmin();
+  } catch (err) {
+    $('admin-google-error').textContent = (err.payload && err.payload.detail) || 'Could not replace: ' + err.message;
+    show($('admin-google-error'));
+  }
+}
+async function adminRestart() {
+  hide($('admin-restart-error'));
+  try {
+    await api('/api/v1/admin/restart', { method: 'POST' });
+    toast('Restarting the service…');
+  } catch (err) {
+    $('admin-restart-error').textContent = (err.payload && err.payload.detail) || 'Could not restart: ' + err.message;
+    show($('admin-restart-error'));
+  }
+}
