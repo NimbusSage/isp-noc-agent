@@ -6,7 +6,7 @@ const manifest = loadManifest(manifestPath({} as NodeJS.ProcessEnv));
 describe('script manifest', () => {
   it('loads the repo manifest and names each script with a minimum role', () => {
     expect(manifestPath({} as NodeJS.ProcessEnv).endsWith('scripts/broker_scripts.json')).toBe(true);
-    expect(manifest.scripts.map((s) => s.name).sort()).toEqual(['path-analyzer', 'rain-fade-readiness', 'wave-read']);
+    expect(manifest.scripts.map((s) => s.name).sort()).toEqual(['mymate-dev', 'path-analyzer', 'rain-fade-readiness', 'wave-read']);
     for (const spec of manifest.scripts) {
       expect(spec.argv.length).toBeGreaterThan(0);
       expect(['viewer', 'tech', 'lead']).toContain(spec.min_role);
