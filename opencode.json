@@ -11,6 +11,11 @@
       "enabled": true,
       "environment": {
         "NOC_MCP_PASSPHRASE": "{env:NOC_MCP_PASSPHRASE}",
+        "SONAR_TOKEN": "{env:SONAR_TOKEN}",
+        "SONAR_BASE_URL": "{env:SONAR_BASE_URL}",
+        "MYMATE_USER": "{env:MYMATE_USER}",
+        "MYMATE_PASS": "{env:MYMATE_PASS}",
+        "MYMATE_URL": "{env:MYMATE_URL}",
         "LIBRENMS_TOKEN": "{env:LIBRENMS_TOKEN}",
         "LIBRENMS_URL": "{env:LIBRENMS_URL}",
         "TEMP_SITE_WPA_KEYS": "{env:TEMP_SITE_WPA_KEYS}",
