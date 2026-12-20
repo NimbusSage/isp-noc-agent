@@ -1305,6 +1305,10 @@ async function renderAdmin() {
   const role = state.who && state.who.role;
   if (role !== 'lead') { hide(section); return; }
   show(section);
+  const hostCard = $('settings-who');
+  if (hostCard && !hostCard.querySelector('[data-goto="admin"]')) {
+    hostCard.appendChild(el('button', { type: 'button', class: 'button ghost small', 'data-goto': 'admin' }, text('Hub administration')));
+  }
   const body = $('admin-body');
   clear(body);
   for (const row of out.rows || []) {
@@ -3409,7 +3413,7 @@ async function adminReplaceGoogle() {
   try {
     await api('/api/v1/admin/google', { method: 'POST', body: { refresh_token: refresh } });
     input.value = '';
-    toast('Team Google refresh token replaced.');
+    toast('Team Google refresh token replaced. Panes already open keep their per-session copy until reopened.');
     renderAdmin();
   } catch (err) {
     $('admin-google-error').textContent = (err.payload && err.payload.detail) || 'Could not replace: ' + err.message;

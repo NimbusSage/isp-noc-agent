@@ -841,3 +841,24 @@ test('a second opener of the shared tab keeps their own connections per session'
     fs.rmSync(sharedHome, { recursive: true, force: true });
   }
 });
+
+test('teamSecretCopies clears stale private copies from the pane .noc', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'team-stale-'));
+  const visible = path.join(dir, 'noc');
+  fs.mkdirSync(visible, { recursive: true });
+  fs.writeFileSync(path.join(visible, 'team-oauth-tracker_oauth_file.json'), 'old');
+  fs.writeFileSync(path.join(visible, 'team-oauth-gone.json'), 'stale');
+  const teamFile = path.join(dir, 'secret.json');
+  fs.writeFileSync(teamFile, '{}', { mode: 0o600 });
+  const previous = process.env.TRACKER_OAUTH_FILE;
+  process.env.TRACKER_OAUTH_FILE = teamFile;
+  try {
+    const out = teamSecretCopies(process.env, { dir, visibleDir: visible, sandboxUid: 999, sandboxGid: 995 });
+    assert.ok(out.TRACKER_OAUTH_FILE);
+    assert.equal(fs.existsSync(path.join(visible, 'team-oauth-tracker_oauth_file.json')), true);
+    assert.equal(fs.existsSync(path.join(visible, 'team-oauth-gone.json')), false, 'stale copy removed');
+  } finally {
+    if (previous === undefined) delete process.env.TRACKER_OAUTH_FILE; else process.env.TRACKER_OAUTH_FILE = previous;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

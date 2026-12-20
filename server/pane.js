@@ -285,6 +285,17 @@ function teamSecretCopies(srcEnv, opts = {}) {
     }
     out[name] = target;
   }
+  // Housekeeping: a secret that moved or was renamed leaves its old private copy behind; drop every
+  // team copy in this pane's .noc that this session did not just (re)write, so nothing stale lingers.
+  try {
+    const keep = new Set(Object.values(out));
+    for (const entry of fs.readdirSync(visibleDir)) {
+      if (!entry.startsWith('team-oauth-')) continue;
+      const stale = path.join(visibleDir, entry);
+      if (keep.has(stale)) continue;
+      try { fs.unlinkSync(stale); } catch { /* another session may own it; leave it */ }
+    }
+  } catch { /* best effort */ }
   return out;
 }
 

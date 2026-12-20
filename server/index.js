@@ -984,6 +984,7 @@ function agentName() {
 
 let CFG = null;
 let adminRestartPending = false;
+let adminRestartFailed = '';
 let secretValues = [];
 let logFile = null;
 let logSize = null;
@@ -1399,14 +1400,14 @@ function sharedConnections() {
       key: 'calendar', label: 'Google Calendar', used_for: 'Dispatching a field tech',
       status: envOn('CALENDAR_OAUTH_FILE') ? paneFileStatus('CALENDAR_OAUTH_FILE') : 'missing',
       note: envOn('CALENDAR_OAUTH_FILE')
-        ? 'The hub holds the OAuth file; every pane reaches it, by a private copy when the original sits outside its reach.'
+        ? 'The hub holds the OAuth file; every pane reaches it, by a private copy refreshed each session (a failure is logged at session start) when the original sits outside its reach.'
         : 'Not set up on this hub.',
     },
     {
       key: 'tracker', label: 'Ticket tracker sheet', used_for: 'Creating a tracker row',
       status: envOn('TRACKER_OAUTH_FILE') && envOn('TRACKER_SPREADSHEET_ID') ? paneFileStatus('TRACKER_OAUTH_FILE') : 'missing',
       note: envOn('TRACKER_OAUTH_FILE') && envOn('TRACKER_SPREADSHEET_ID')
-        ? 'The hub holds the OAuth file and sheet id; every pane reaches them, by a private copy when needed.'
+        ? 'The hub holds the OAuth file and sheet id; every pane reaches them, by a private copy refreshed each session (a failure is logged at session start) when needed.'
         : 'Not set up on this hub.',
     },
   ];
@@ -4324,7 +4325,7 @@ function createApp() {
       { key: 'librenms', label: 'LibreNMS', status: envStr(process.env, 'LIBRENMS_URL') && envStr(process.env, 'LIBRENMS_TOKEN') ? 'ready' : 'missing', note: 'Corroborating lookups.' },
       { key: 'google-calendar', label: 'Google Calendar OAuth', status: envStr(process.env, 'CALENDAR_OAUTH_FILE') ? paneFileStatus('CALENDAR_OAUTH_FILE') : 'missing', note: paneFileStatus('CALENDAR_OAUTH_FILE') === 'ready' ? 'Every pane reaches it.' : 'Not set up.' },
       { key: 'google-tracker', label: 'Tracker sheet OAuth', status: envStr(process.env, 'TRACKER_OAUTH_FILE') ? paneFileStatus('TRACKER_OAUTH_FILE') : 'missing', note: envStr(process.env, 'TRACKER_SPREADSHEET_ID') ? 'File and sheet id present.' : 'Sheet id missing.' },
-      { key: 'restart', label: 'Service restart', status: adminRestartPending ? 'pending' : 'ready', note: adminRestartPending ? 'An environment change waits for the restart button.' : 'No pending change.' },
+      { key: 'restart', label: 'Service restart', status: adminRestartFailed ? 'failed' : adminRestartPending ? 'pending' : 'ready', note: adminRestartFailed || (adminRestartPending ? 'An environment change waits for the restart button.' : 'No pending change.') },
     ];
     return rows;
   }
@@ -4434,9 +4435,17 @@ function createApp() {
       try {
         const child = spawn('systemctl', ['restart', unit], { detached: true, stdio: 'ignore' });
         child.unref();
-      } catch (_) { /* the operator restarts by hand if this fails */ }
+        child.on('exit', (code) => {
+          adminRestartPending = false;
+          if (code !== 0) adminRestartFailed = 'systemctl restart exited ' + code;
+          else adminRestartFailed = '';
+        });
+      } catch (err) {
+        adminRestartPending = false;
+        adminRestartFailed = 'the restart could not be started';
+        log('Admin service restart spawn failed', { handle: req.broker.handle, unit, error: errSummary(err) });
+      }
     }, 250);
-    adminRestartPending = false;
     log('Admin service restart requested', { handle: req.broker.handle, unit });
   });
   app.get('/api/v1/state', async (req, res) => {
