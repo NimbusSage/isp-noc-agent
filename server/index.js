@@ -15,7 +15,7 @@
 
 const express = require('express');
 const crypto = require('crypto');
-const { spawn, spawnSync, execFile, execFileSync } = require('child_process');
+const { spawn, execFile, execFileSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -4313,7 +4313,7 @@ function createApp() {
     return named ? path.resolve(named) : path.join(REPO_ROOT, '.env');
   }
   function adminEnvWrite(key, value) {
-    const r = spawnSync('python3', [path.join(REPO_ROOT, 'scripts', 'env_set.py'), '--stdin', key, '--env-file', adminEnvFile()],
+    const r = require('child_process').spawnSync('python3', [path.join(REPO_ROOT, 'scripts', 'env_set.py'), '--stdin', key, '--env-file', adminEnvFile()],
       { input: value + '\n', encoding: 'utf8', cwd: REPO_ROOT, timeout: 60000 });
     return { code: r.status, out: String(r.stdout || ''), err: String(r.stderr || '') };
   }
@@ -4358,11 +4358,22 @@ function createApp() {
     }
     const verified = await mymateLogin(user, password);
     if (!verified.ok) return res.status(verified.status).json({ error: verified.error, detail: verified.detail });
+    const prevUser = envStr(process.env, 'MYMATE_USER');
     const w1 = adminEnvWrite('MYMATE_USER', user);
     const w2 = adminEnvWrite('MYMATE_PASS', password);
-    if (w1.code !== 0 || w2.code !== 0) {
-      log('Admin MyMate credentials could not be written', { handle: req.broker.handle, exit1: w1.code, exit2: w2.code });
+    if (w1.code !== 0) {
+      log('Admin MyMate credentials could not be written', { handle: req.broker.handle, exit1: w1.code });
       return res.status(500).json({ error: 'save_failed', detail: 'The hub could not update its environment file.' });
+    }
+    if (w2.code !== 0) {
+      // Half-written: the user landed but the password did not. Roll the user back to what the
+      // environment held before this request so no mixed pair ever serves, and flag a restart only
+      // if even the rollback could not be written.
+      let rolled = true;
+      if (prevUser) rolled = adminEnvWrite('MYMATE_USER', prevUser).code === 0;
+      if (!rolled) adminRestartPending = true;
+      log('Admin MyMate password could not be written; user rolled back', { handle: req.broker.handle, exit2: w2.code, rolled });
+      return res.status(500).json({ error: 'save_failed', detail: 'The password could not be written; the previous account was restored. Try again.' });
     }
     adminRestartPending = true;
     log('Admin team MyMate account set', { handle: req.broker.handle, mymate_user: user });

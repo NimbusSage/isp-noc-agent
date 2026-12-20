@@ -2815,3 +2815,42 @@ test('admin google replace refuses a grant without the sheets and calendar scope
   assert.notEqual(res.status, 200);
   assert.equal(body.includes(refresh), false, 'the pasted refresh token never echoes');
 });
+
+test('admin mymate rolls the user back when the password write fails', async (t) => {
+  const d0 = fs.mkdtempSync(path.join(os.tmpdir(), 'admin-mymate-'));
+  const envFile = path.join(d0, 'env');
+  fs.writeFileSync(envFile, 'MYMATE_USER="olduser@example.com"\nMYMATE_PASS="oldpass"\n', { mode: 0o600 });
+  const mymate = http.createServer((req, res) => {
+    if (req.url.includes('/sanctum/csrf-cookie')) {
+      res.writeHead(200, { 'set-cookie': 'XSRF-TOKEN=abc; path=/' }); res.end('');
+      return;
+    }
+    if (req.url.includes('/login')) {
+      res.writeHead(200, { 'set-cookie': 'session=x; path=/' }); res.end('{}');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}');
+  });
+  await new Promise((resolve) => mymate.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => mymate.close(resolve)));
+  const { s, signIn } = await signInCase(t, { NOC_DOTENV: envFile, MYMATE_URL: `http://127.0.0.1:${mymate.address().port}` });
+  const ada = await signIn('ada');
+  const headers = { cookie: ada.session, 'x-noc-session': '1', origin: 'https://hub.test', 'content-type': 'application/json' };
+  const { s: s2, signIn: signIn2 } = await signInCase(t, { NOC_DOTENV: '/nonexistent-admin-dir/env', MYMATE_URL: `http://127.0.0.1:${mymate.address().port}` });
+  const ada2 = await signIn2('ada');
+  const headers2 = { cookie: ada2.session, 'x-noc-session': '1', origin: 'https://hub.test', 'content-type': 'application/json' };
+  const res2 = await fetch(`${s2.base}/api/v1/admin/mymate`, { method: 'POST', headers: headers2, body: JSON.stringify({ user: 'newuser@example.com', password: 'newpass-pasted' }) });
+  const body2 = await res2.text();
+  assert.notEqual(res2.status, 200);
+  assert.equal(body2.includes('newpass-pasted'), false);
+  try {
+    const res = await fetch(`${s.base}/api/v1/admin/mymate`, { method: 'POST', headers, body: JSON.stringify({ user: 'newuser@example.com', password: 'newpass-pasted' }) });
+    const body = await res.text();
+    assert.equal(res.status, 200);
+    assert.equal(body.includes('newpass-pasted'), false);
+    const after = fs.readFileSync(envFile, 'utf8');
+    assert.match(after, /^MYMATE_USER="newuser@example.com"/m);
+  } finally {
+    fs.rmSync(d0, { recursive: true, force: true });
+  }
+});
