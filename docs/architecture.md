@@ -68,6 +68,7 @@ NocAgent/
 │       ├── ihn-auto-return/                  # SKILL.md
 │       ├── librenms/                         # SKILL.md
 │       ├── mymate/                           # SKILL.md
+│       ├── mymate-dev/                       # SKILL.md
 │       ├── onboarding-wizard/                # SKILL.md, references/ (7 files)
 │       ├── path-analyzer/                    # SKILL.md, references/ (4 files)
 │       ├── peak-scheduler/                   # SKILL.md
@@ -260,6 +261,7 @@ NocAgent/
 │   ├── mk.sh                                 # Run a RouterOS command on a MikroTik using stored credentials (tried in order)
 │   ├── mock_sonar.py                         # In-memory Sonar GraphQL mock for NocAgent demo mode
 │   ├── mt_mactelnet.mjs                      # SSH -> near RouterOS -> /tool mac-telnet -> far RouterOS
+│   ├── mymate_dev.py                         # Run MyMate developer-sandbox commands on the registered dev server
 │   ├── mymate_query.mjs                      # One read-only MyMate question per call, compact JSON out
 │   ├── mymate_session.mjs                    # MyMate session helpers shared by the MyMate scripts: project .env loading, the Sanctum SPA login and a…
 │   ├── new_skill.py                          # Scaffold a new skill and register it in the two places that list skills (stdlib only)

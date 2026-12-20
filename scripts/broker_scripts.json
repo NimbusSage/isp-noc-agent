@@ -43,6 +43,19 @@
       "args": {
         "url": { "flag": "--url", "type": "string", "required": true, "maxLength": 200, "help": "Radio web UI URL, https://host[:port]" }
       }
+    },
+    {
+      "name": "mymate-dev",
+      "description": "Operate the MyMate dev sandbox on the registered dev server as the agent personal account: status/start/stop/restart, logs, migrate, seed, login, test, lint, check, sync, url, reset. Never touches production MyMate and cannot deploy.",
+      "argv": ["scripts/mymate_dev.py"],
+      "min_role": "tech",
+      "timeout_seconds": 900,
+      "args": {
+        "action": { "flag": "--action", "type": "enum", "required": true, "values": ["status", "start", "stop", "restart", "logs", "migrate", "seed", "login", "test", "lint", "check", "sync", "url", "reset"], "help": "dev sandbox action" },
+        "service": { "flag": "--service", "type": "string", "maxLength": 32, "help": "service name for logs/stop (app, vite, reverb, redis, agent-hub, horizon, loop)" },
+        "lines": { "flag": "--lines", "type": "int", "min": 1, "max": 1000, "help": "number of log lines for logs" },
+        "filter": { "flag": "--filter", "type": "string", "maxLength": 128, "help": "PHPUnit --filter value for test" }
+      }
     }
   ]
 }

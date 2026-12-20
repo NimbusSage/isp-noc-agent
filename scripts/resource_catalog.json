@@ -81,6 +81,19 @@
         "mymate"
       ]
     },
+    "mymate_dev": {
+      "kind": "url",
+      "purpose": "MyMate dev sandbox server (SSH target for the per-developer dev sandbox; not production MyMate)",
+      "env": [
+        "MYMATE_DEV_URL"
+      ],
+      "legacy": [],
+      "credential": [],
+      "hint_names": [
+        "mymate-dev",
+        "mymate dev"
+      ]
+    },
     "oxidized": {
       "kind": "url",
       "purpose": "Oxidized: device configuration backups",

@@ -77,6 +77,7 @@ Load when the trigger applies.
 - `google-chat` — NOC notifications (`scripts/chat_alert.py`)
 - `sonar-api` — Sonar GraphQL: tickets, accounts, inventory, mutations
 - `mymate` — MyMate monitor API: status, outages, links, notes, ticket links
+- `mymate-dev` — MyMate dev server sandbox: per-user checkout/ports/DB/Redis, remote edits, logs, tests, pre-PR check
 - `librenms` — LibreNMS corroboration (not site truth) and the gated device add (`librenms-add-device`, SNMPv1 for airOS/airMAX)
 - `tracker-sheet` — "create a ticket" / "create an alert": one validated NOC Ticket Tracker row (`scripts/tracker_sheet.mjs`) plus follow-through
 - `schedule-field-tech` — dispatch a tech from a ticket to Google Calendar (`scripts/schedule_dispatch.mjs`)
