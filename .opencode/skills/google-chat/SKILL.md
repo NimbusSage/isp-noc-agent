@@ -82,7 +82,7 @@ What it does for you:
 - Resolves the Sonar base URL from `site-pack/profile.json` (`org.sonar_base_url`) so the **VIEW TICKET** button is a real link — override with `ORG_SONAR_BASE_URL` if running outside the pack
 - Maps status → header icon + title: `needs_human`/warnings → amber warning, bad duplicates → content-copy, errors → red error, resolved → green check
 - Carries `--evidence` rows, `--confidence`, and structured rows (`--row Key:value`) into decorated rows
-- Always includes a plain `text` fallback body for notification previews and mobile
+- Sends only `cardsV2` — no top-level `text`, which Google Chat would display as a second message
 
 Optional flags: `--analysis` path-analysis one-liner (e.g. `✓ complete — DEGRADED, bottlenecks: 1`), `--ticket-created true|false` (drives the `Created in` vs `Transferred to` wording), `--button "Label:url"` extras.
 
@@ -114,13 +114,12 @@ The helper produces this shape (shown for reference / debugging only — do not 
         ]}
       ]
     }
-  }],
-  "text": "NOC alert: ticket #12345 — Needs Human Review — (town) ap pppoe - slow tower"
+  }]
 }
 ```
 
 Rules for any hand-built card (avoid unless the helper truly can't express something):
-- **cardsV2 only** — never `cards` (v1); include `cardId` and a plain `text` fallback
+- **cardsV2 only** — never `cards` (v1); include `cardId`. Never add a top-level `text` next to `cardsV2`: Google Chat shows it as a second message
 - Rows are `textParagraph` with `<b>` labels — never `decoratedText` + `knownIcon` (blank square rendering)
 - Header images only from verified-live URLs (`fonts.gstatic.com/s/i/materialicons/<name>/v1/24px.svg`); status emoji in the title so the card reads even with no icon
 - Escape `&` `<` `>` in user-derived text (subjects/descriptions) before inserting into HTML-ish fields

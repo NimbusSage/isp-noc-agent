@@ -42,8 +42,7 @@ GOLDEN_TICKET = (
     '"sections": [{"widgets": [{"textParagraph": {"text": "<b>Source:</b> Transferred to NOC group"}}, '
     '{"textParagraph": {"text": "<b>Priority:</b> HIGH"}}, {"textParagraph": {"text": "<b>Issue:</b> i"}}]}, '
     '{"widgets": [{"buttonList": {"buttons": [{"text": "VIEW TICKET", "onClick": {"openLink": {"url": '
-    '"https://sonar.example.com/app#/tickets/show/12"}}}]}}]}]}}], "text": "NOC ticket #12 \\u2014 '
-    'Needs Human Review \\u2014 s"}'
+    '"https://sonar.example.com/app#/tickets/show/12"}}}]}}]}]}}]}'
 )
 
 

@@ -2271,7 +2271,6 @@ async function sendBreakerTripAlert(triggerTicketId, detail) {
         ],
       },
     }],
-    text: `Circuit breaker OPENED (ticket #${String(triggerTicketId).slice(0, 64)}) - autonomous bounces suspended`,
   };
   try {
     await safeFetch(webhookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(card) });
@@ -2842,7 +2841,6 @@ async function sendFallbackNotification(batch, error) {
           sections: [{ widgets }],
         },
       }],
-      text: `Agent processing failed for ${batch.length} ticket(s) - manual review needed`,
     };
     await safeFetch(webhookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(card) });
     log('Fallback notification sent', { ticket_count: batch.length });
@@ -2884,7 +2882,6 @@ async function sendRestartDropAlert(scenario, ticketIds) {
         ] }],
       },
     }],
-    text: `Ticket processing dropped ${scenario === 'shutdown' ? 'on shutdown' : 'after restart'}: ${ticketIds.map((id) => `#${id}`).join(', ')}`,
   };
 
   try {

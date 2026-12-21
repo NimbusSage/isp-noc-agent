@@ -585,7 +585,13 @@ def render_report(facts: Dict[str, Any], scenario: str, checks: List[Tuple[str, 
     out.append(render_table(["#", "Mutation", "Ticket", "Effect"], arows) if arows else "(none)")
     out += ["", "Chat cards captured by the mock (nothing was sent anywhere)"]
     for c in facts["chat"]:
-        out.append(f"  {c['payload'].get('text', '')}")
+        payload = c.get("payload") or {}
+        try:
+            header = payload["cardsV2"][0]["card"].get("header") or {}
+        except (KeyError, IndexError, TypeError, AttributeError):
+            header = {}
+        card_line = " \u2014 ".join(v for v in (header.get("title"), header.get("subtitle")) if v)
+        out.append(f"  {card_line or payload.get('text', '')}")
     if not facts["chat"]:
         out.append("  (none)")
     out += ["", "Bounce gate records"]

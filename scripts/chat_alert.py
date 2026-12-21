@@ -327,10 +327,8 @@ def build_ticket_card(**kw) -> dict:
     if buttons:
         sections.append({"widgets": [{"buttonList": {"buttons": buttons}}]})
 
-    desc_bits = [f"NOC ticket #{ticket_id}", status_label, subject]
     return {
         "cardsV2": [{"cardId": f"noc-ticket-{ticket_id}", "card": {"header": h, "sections": sections}}],
-        "text": " — ".join(desc_bits),
     }
 
 
