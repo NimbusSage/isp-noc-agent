@@ -1673,8 +1673,10 @@ function scriptEnv() {
 // Shared log/state paths the sandboxed batch agent legitimately writes: claims, breaker state,
 // peak queue, notifications record, decisions and locks. The hub creates them as root, while the
 // agent runs as the unprivileged batch user. Give the batch user exactly what the scripts need,
-// keep the shared directory sticky and setgid so it can create its own files but cannot delete or
-// replace root-owned hub logs (webhook.log, tokens.json, audit.log, inbound.jsonl, ...).
+// keep the shared directory sticky so it can create its own files but cannot delete or replace
+// root-owned hub logs (webhook.log, tokens.json, audit.log, inbound.jsonl, ...). Do not set the
+// setgid bit: the hub unit runs with RestrictSUIDSGID=yes, which makes chmod with setgid fail with
+// EPERM, and the batch user's own files already inherit its primary group.
 function prepareBatchSharedPaths(cfg) {
   const repo = cfg.paneRepoDir || REPO_ROOT;
   const logDir = cfg.logDir;
@@ -1698,7 +1700,7 @@ function prepareBatchSharedPaths(cfg) {
     if (!st || !st.isDirectory()) return;
     if (st.gid !== gid) fs.chownSync(dir, st.uid, gid);
     let mode = (st.mode & 0o7777) | 0o0070;
-    if (sticky) mode |= 0o1000 | 0o2000; // sticky + setgid
+    if (sticky) mode |= 0o1000; // sticky only (RestrictSUIDSGID blocks setgid)
     fs.chmodSync(dir, mode);
   };
   const groupFile = (p, st, bits) => {
