@@ -451,7 +451,7 @@ setTimeout(() => { fs.appendFileSync(trace, 'end ' + Date.now() + '\\n'); }, 400
 // 3. Agent spawn: env allowlist, prompt fencing, argv delivery, process groups
 // ---------------------------------------------------------------------------
 
-test('agent child env is an allowlist: no passphrase, webhook token or notification URL; needed vars survive', async () => {
+test('agent child env is an allowlist: no passphrase or webhook token; needed vars and the chat webhook survive', async () => {
   const extra = {
     NOC_MCP_PASSPHRASE: `pass-${fakeToken()}`,
     NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL: 'http://127.0.0.1:9/chat?key=abc',
@@ -466,24 +466,24 @@ test('agent child env is an allowlist: no passphrase, webhook token or notificat
   assert.equal((await post(s, '/webhook/ticket', { body: { ticket_id: 'e1', subject: 'env test' } })).status, 202);
   const out = JSON.parse(await until(() => (fs.existsSync(s.out) ? fs.readFileSync(s.out, 'utf8') : null)));
   const names = Object.keys(out.env);
-  for (const banned of ['NOC_MCP_PASSPHRASE', 'TICKET_WEBHOOK_AUTH_TOKEN', 'NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL', 'UNRELATED_SECRET_THING', 'WEBHOOK_PORT', 'NOC_SKIP_DOTENV_X']) {
+  for (const banned of ['NOC_MCP_PASSPHRASE', 'TICKET_WEBHOOK_AUTH_TOKEN', 'UNRELATED_SECRET_THING', 'WEBHOOK_PORT', 'NOC_SKIP_DOTENV_X']) {
     assert.ok(!names.includes(banned), `${banned} leaked to the agent`);
   }
   assert.ok(!JSON.stringify(out.env).includes(s.token));
   assert.ok(!JSON.stringify(out.env).includes(extra.NOC_MCP_PASSPHRASE));
-  for (const kept of ['PATH', 'HOME', 'SONAR_TOKEN', 'LIBRENMS_TOKEN', 'TEMP_SITE_WRITE_ENABLED', 'BOUNCE_AUTONOMOUS_ENABLED', 'ANTHROPIC_API_KEY', 'OPENCODE_MODEL', 'NOC_AGENT_LOG_DIR', 'PEAK_QUEUE_FILE']) {
+  for (const kept of ['PATH', 'HOME', 'SONAR_TOKEN', 'LIBRENMS_TOKEN', 'TEMP_SITE_WRITE_ENABLED', 'BOUNCE_AUTONOMOUS_ENABLED', 'ANTHROPIC_API_KEY', 'OPENCODE_MODEL', 'NOC_AGENT_LOG_DIR', 'PEAK_QUEUE_FILE', 'NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL']) {
     assert.ok(names.includes(kept), `${kept} should reach the agent`);
   }
   assert.equal(out.env.NOC_AGENT_LOG_DIR, s.logs);
 });
 
 test('AGENT_ENV_PASSTHROUGH forwards extra names/prefixes, but a denied name stays denied', async () => {
-  const s = await startServer({ AGENT_ENV_PASSTHROUGH: 'DEMO_*,MY_EXTRA,NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL', DEMO_ONE: '1', MY_EXTRA: 'two', NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL: 'http://127.0.0.1:9/c', NOT_FORWARDED: 'no' });
+  const s = await startServer({ AGENT_ENV_PASSTHROUGH: 'DEMO_*,MY_EXTRA,UNRELATED_WEBHOOK_URL', DEMO_ONE: '1', MY_EXTRA: 'two', UNRELATED_WEBHOOK_URL: 'explicit-passthrough-secret', NOT_FORWARDED: 'no' });
   await post(s, '/webhook/ticket', { body: { ticket_id: 'p1' } });
   const out = JSON.parse(await until(() => (fs.existsSync(s.out) ? fs.readFileSync(s.out, 'utf8') : null)));
   assert.equal(out.env.DEMO_ONE, '1');
   assert.equal(out.env.MY_EXTRA, 'two');
-  assert.equal(out.env.NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL, undefined, 'a denied name is dropped even when explicitly passed through (Finding 2)');
+  assert.equal(out.env.UNRELATED_WEBHOOK_URL, undefined, 'a denied name is dropped even when explicitly passed through (Finding 2)');
   assert.equal(out.env.NOT_FORWARDED, undefined);
   assert.match(s.stdout(), /will NOT be forwarded to the agent process/);
 });
@@ -686,8 +686,8 @@ test('buildAgentEnv: allowlist + deny regex + explicit passthrough', () => {
   };
   const { cfg } = srv.collectChecks(baseEnv(d, fakeToken(), { AGENT_ENV_PASSTHROUGH: 'RANDOM' }));
   const env = srv.buildAgentEnv(src, cfg);
-  for (const n of ['PATH', 'HOME', 'LANG', 'SONAR_TOKEN', 'LIBRENMS_URL', 'LIBRENMS_TOKEN', 'UISP_BASE_URL', 'MYMATE_PASS', 'TEMP_SITE_ALLOWED_HOSTS', 'NOC_WRITE_ENABLED', 'PEAK_WINDOW_TZ', 'GOOGLE_APPLICATION_CREDENTIALS', 'OPENAI_API_KEY', 'NOC_DOTENV', 'RANDOM']) assert.ok(n in env, n);
-  for (const n of ['NOC_MCP_PASSPHRASE', 'NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL', 'TICKET_WEBHOOK_AUTH_TOKEN', 'GOVERNANCE_AUTH_TOKEN', 'FOO_API_KEY', 'NOC_MIKROTIK_SSH_PASSWORD', 'NOC_SNMP_COMMUNITY', 'RANDOM_TOKEN', 'INVOCATION_ID', 'JOURNAL_STREAM']) assert.ok(!(n in env), n);
+  for (const n of ['PATH', 'HOME', 'LANG', 'SONAR_TOKEN', 'LIBRENMS_URL', 'LIBRENMS_TOKEN', 'UISP_BASE_URL', 'MYMATE_PASS', 'TEMP_SITE_ALLOWED_HOSTS', 'NOC_WRITE_ENABLED', 'PEAK_WINDOW_TZ', 'GOOGLE_APPLICATION_CREDENTIALS', 'OPENAI_API_KEY', 'NOC_DOTENV', 'RANDOM', 'NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL']) assert.ok(n in env, n);
+  for (const n of ['NOC_MCP_PASSPHRASE', 'TICKET_WEBHOOK_AUTH_TOKEN', 'GOVERNANCE_AUTH_TOKEN', 'FOO_API_KEY', 'NOC_MIKROTIK_SSH_PASSWORD', 'NOC_SNMP_COMMUNITY', 'RANDOM_TOKEN', 'INVOCATION_ID', 'JOURNAL_STREAM']) assert.ok(!(n in env), n);
   assert.equal(env.NOC_UNATTENDED, '1');                                  // batch agents may not register services
   assert.equal(srv.buildAgentEnv({ ...src, NOC_UNATTENDED: '' }, cfg).NOC_UNATTENDED, '1');
   assert.equal(env.NOC_OPERATOR, 'batch');                                // audit records name the run, never a person
@@ -744,16 +744,66 @@ test('applyBatchSandboxGuestPaths: repo log/state paths become guest paths, .noc
   assert.equal(out.NOC_MCP_PASSPHRASE, 'test-passphrase-value');
   assert.equal(out.NOC_REPO_DIR, path.join(mount, 'repo'));
   assert.equal(out.NOC_AGENT_LOG_DIR, cfg.logDir, 'log dir outside the repo stays a host path');
-  // A log dir inside the repo maps under <mount>/repo/logs.
+  // A log dir inside the repo maps under <mount>/repo/logs; config paths map into the guest checkout
+  // and the guest node bin comes first on PATH so node and MCP children use the hub runtime.
   const repoCfg = { ...guest, paneRepoDir: cfg.paneRepoDir, logDir: path.join(cfg.paneRepoDir, 'logs') };
   repoCfg.stateDir = repoCfg.logDir;
-  const out2 = srv.buildAgentEnv({ PATH: '/bin' }, repoCfg);
+  const hostProfile = path.join(cfg.paneRepoDir, 'deploy', 'opencode-batch.json');
+  const hostConfigDir = path.join(cfg.paneRepoDir, 'deploy', 'opencode-batch-home');
+  const out2 = srv.buildAgentEnv({ PATH: '/usr/bin', OPENCODE_CONFIG: hostProfile, OPENCODE_CONFIG_DIR: hostConfigDir }, repoCfg);
   assert.equal(out2.NOC_AGENT_LOG_DIR, path.join(mount, 'repo', 'logs'));
+  assert.equal(out2.PATH.split(path.delimiter)[0], path.join(mount, 'node', 'bin'));
+  assert.equal(out2.OPENCODE_CONFIG, path.join(mount, 'repo', 'deploy', 'opencode-batch.json'));
+  assert.equal(out2.OPENCODE_CONFIG_DIR, path.join(mount, 'repo', 'deploy', 'opencode-batch-home'));
+  assert.equal(out2.NOC_SITE_PACK_DIR, path.join(mount, 'repo', 'site-pack'));
+  assert.throws(() => srv.buildAgentEnv({ PATH: '/usr/bin', OPENCODE_CONFIG: '/etc/opencode.json' }, repoCfg), /outside the sandboxed checkout/);
   // Without batchSandboxGuest the env is untouched (today's behaviour).
   const plain = srv.buildAgentEnv({ PATH: '/bin', HOME: '/root' }, cfg);
   assert.equal(plain.HOME, '/root');
   assert.ok(!('NOC_MCP_CONFIG' in plain));
   assert.ok(!('NOC_MCP_PASSPHRASE' in plain) || plain.NOC_MCP_PASSPHRASE === undefined);
+});
+
+test('applyBatchSandbox spawns the wrapper from the host batch home and uses the guest checkout context', async () => {
+  const d = mkdirs();
+  const repo = d.ws;
+  const logs = path.join(repo, 'logs');
+  fs.mkdirSync(logs, { recursive: true });
+  fs.writeFileSync(path.join(logs, 'batch_job1.json'), '[]');
+  const { cfg } = srv.collectChecks(baseEnv(d, fakeToken(), {}));
+  const sandCfg = {
+    ...cfg, batchSandbox: true, batchSandboxHome: path.join(d.dir, 'batch-home'),
+    batchSandboxUser: 'root', batchSandboxUid: 0, batchSandboxGid: 0,
+    paneSandboxMount: path.join(d.dir, 'mnt'), paneSandboxRoot: d.dir,
+    paneCredentialsFile: path.join(d.dir, 'no-store.enc'), panePassphrase: '', paneRepoDir: repo,
+    batchSandboxScript: path.join(d.dir, 'wrapper.sh'),
+    logDir: logs, stateDir: logs, harness: 'opencode',
+    permissionProfile: path.join(repo, 'deploy', 'opencode-batch.json'),
+    opencodeConfigDir: path.join(repo, 'deploy', 'opencode-batch-home'),
+  };
+  const guestCfg = {
+    ...sandCfg,
+    batchSandboxGuest: {
+      homeGuest: path.join(sandCfg.paneSandboxMount, 'home'),
+      repoGuest: path.join(sandCfg.paneSandboxMount, 'repo'),
+    },
+  };
+  const env = srv.buildAgentEnv({
+    PATH: '/usr/bin', HOME: '/root', OPENCODE_CONFIG: sandCfg.permissionProfile,
+    OPENCODE_CONFIG_DIR: sandCfg.opencodeConfigDir,
+  }, guestCfg);
+  const out = await srv.applyBatchSandbox({ cmd: '/bin/true', args: ['ticket prompt'], env, cleanup: () => {} }, sandCfg);
+  assert.equal(out.cwd, sandCfg.batchSandboxHome, 'the wrapper must start in an existing host directory');
+  assert.ok(fs.statSync(out.cwd).isDirectory());
+  assert.equal(out.cwdGuest, undefined, 'no guest-only path is passed to spawn');
+  assert.equal(out.cmd, sandCfg.batchSandboxScript);
+  assert.deepEqual(out.args.slice(0, 3), ['batch', sandCfg.batchSandboxHome, repo]);
+  assert.equal(out.env.PATH.split(path.delimiter)[0], path.join(sandCfg.paneSandboxMount, 'node', 'bin'));
+  assert.equal(out.env.OPENCODE_CONFIG, path.join(sandCfg.paneSandboxMount, 'repo', 'deploy', 'opencode-batch.json'));
+  assert.equal(out.env.OPENCODE_CONFIG_DIR, path.join(sandCfg.paneSandboxMount, 'repo', 'deploy', 'opencode-batch-home'));
+  assert.equal(out.env.NOC_MCP_CONFIG, path.join(sandCfg.paneSandboxMount, 'home', '.noc', 'server.json'));
+  assert.equal(out.env.NOC_AGENT_LOG_DIR, path.join(sandCfg.paneSandboxMount, 'repo', 'logs'));
+  assert.equal(out.env.NOC_SITE_PACK_DIR, path.join(sandCfg.paneSandboxMount, 'repo', 'site-pack'));
 });
 
 test('applyBatchSandbox fails closed when the credential store copy cannot land', async () => {

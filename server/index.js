@@ -1474,11 +1474,13 @@ const ENV_ALLOW_PREFIX = [
 const ENV_DENY_RE = /(WEBHOOK|PASSPHRASE|SECRET|GOVERNANCE|BROKER|HUB_|PASSWORD|COMMUNIT|_TOKEN|AUTH_TOKEN|_KEY|PRIVATE|^PASS$|_PASS$)/i;
 // The only secret-shaped names a batch agent may carry, by exact name. Provider keys are the
 // harness's own credentials (the model call is the job); SONAR_/LIBRENMS_ tokens are the ticket
-// systems the job posts back to; BTEST_PASSWORD is the dedicated bandwidth-test account the
-// path-analyzer skill reads from the environment. Nothing else secret-shaped passes, whatever
-// prefix matched, and AGENT_ENV_PASSTHROUGH cannot add one.
+// systems the job posts back to; NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL is the write-only Google Chat
+// notification channel that the google-chat skill posts Step 4 alerts to; BTEST_PASSWORD is the
+// dedicated bandwidth-test account the path-analyzer skill reads from the environment. Nothing else
+// secret-shaped passes, whatever prefix matched, and AGENT_ENV_PASSTHROUGH cannot add one.
 const ENV_ALLOW_SECRET_EXACT = new Set([
-  'SONAR_TOKEN', 'LIBRENMS_TOKEN', 'NOC_UBNT_UISP_API_TOKEN', 'BTEST_PASSWORD', 'MYMATE_PASS',
+  'SONAR_TOKEN', 'LIBRENMS_TOKEN', 'NOC_UBNT_UISP_API_TOKEN', 'NOC_TICKETS_GOOGLE_CHAT_WEBHOOK_URL',
+  'BTEST_PASSWORD', 'MYMATE_PASS',
   'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'OPENROUTER_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_API_KEY',
   'AZURE_OPENAI_API_KEY', 'CODEX_API_KEY',
 ]);
@@ -1495,17 +1497,24 @@ function applyBatchSandboxGuestPaths(out, cfg) {
   const g = cfg && cfg.batchSandboxGuest;
   if (!g) return out;
   const repo = cfg.paneRepoDir || REPO_ROOT;
+  const insideRepo = (h) => h === repo || String(h).startsWith(repo + path.sep);
   const rwHost = (host) => {
     const h = String(host);
     if (h === repo) return g.repoGuest;
     if (h.startsWith(repo + path.sep)) {
       const rel = h.slice(repo.length + 1);
-      if (rel === 'site-pack' || rel.startsWith('site-pack' + path.sep)) return path.join(g.repoGuest, rel);
-      if (rel === 'logs' || rel.startsWith('logs' + path.sep)) return path.join(g.repoGuest, rel);
       return path.join(g.repoGuest, rel);
     }
     return h;
   };
+  // Config files the harness must read inside the namespace: the host checkout is not mounted, so an
+  // unreachable path would either disable the permission profile (fail open) or start the CLI without
+  // its config. Require them to be inside the checkout and point at the guest copy.
+  for (const name of ['OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'NOC_PROFILE_FILE', 'NOC_TEAM_FILE']) {
+    if (typeof out[name] !== 'string' || !out[name]) continue;
+    if (!insideRepo(out[name])) throw new Error(`${name} is outside the sandboxed checkout: ${out[name]}`);
+    out[name] = rwHost(out[name]);
+  }
   for (const name of ['NOC_AGENT_LOG_DIR', 'PEAK_QUEUE_FILE', 'DECISION_LOG_DIR', 'BREAKER_STATE_FILE', 'NOC_REPO_DIR']) {
     if (typeof out[name] === 'string' && out[name]) out[name] = rwHost(out[name]);
   }
@@ -1519,6 +1528,15 @@ function applyBatchSandboxGuestPaths(out, cfg) {
   out.USER = cfg.batchSandboxUser || out.USER;
   out.LOGNAME = out.USER;
   out.TMPDIR = '/tmp';
+  // The node runtime is bound read-only at <mount>/node; put its bin first so `node` resolves to the
+  // hub's v22 runtime (the host node path under /root is unreachable, and /usr/bin/node may be older).
+  const mount = cfg.paneSandboxMount || path.dirname(g.repoGuest);
+  const nodeBin = path.join(mount, 'node', 'bin');
+  const pathParts = String(out.PATH || '').split(path.delimiter).filter(Boolean);
+  if (!pathParts.includes(nodeBin)) pathParts.unshift(nodeBin);
+  out.PATH = pathParts.join(path.delimiter);
+  // The site pack lives in the writable bind inside the checkout, never at a host path.
+  out.NOC_SITE_PACK_DIR = path.join(g.repoGuest, 'site-pack');
   out.NOC_REPO_DIR = g.repoGuest;
   return out;
 }
@@ -1652,9 +1670,91 @@ function scriptEnv() {
   return env;
 }
 
+// Shared log/state paths the sandboxed batch agent legitimately writes: claims, breaker state,
+// peak queue, notifications record, decisions and locks. The hub creates them as root, while the
+// agent runs as the unprivileged batch user. Give the batch user exactly what the scripts need,
+// keep the shared directory sticky and setgid so it can create its own files but cannot delete or
+// replace root-owned hub logs (webhook.log, tokens.json, audit.log, inbound.jsonl, ...).
+function prepareBatchSharedPaths(cfg) {
+  const repo = cfg.paneRepoDir || REPO_ROOT;
+  const logDir = cfg.logDir;
+  const uid = cfg.batchSandboxUid;
+  const gid = cfg.batchSandboxGid;
+  if (!logDir || !(logDir === repo || String(logDir).startsWith(repo + path.sep))) return;
+  if (uid == null || gid == null || uid === 0) return; // root sandbox user needs no extra grant
+  const lstat = (p) => { try { return fs.lstatSync(p); } catch (_) { return null; } };
+  const walk = (dir, fn) => {
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch (_) { return; }
+    for (const name of names) {
+      const p = path.join(dir, name);
+      const st = lstat(p);
+      if (!st || st.isSymbolicLink()) continue;
+      fn(p, st);
+      if (st.isDirectory()) walk(p, fn);
+    }
+  };
+  const groupDir = (dir, st, sticky) => {
+    if (!st || !st.isDirectory()) return;
+    if (st.gid !== gid) fs.chownSync(dir, st.uid, gid);
+    let mode = (st.mode & 0o7777) | 0o0070;
+    if (sticky) mode |= 0o1000 | 0o2000; // sticky + setgid
+    fs.chmodSync(dir, mode);
+  };
+  const groupFile = (p, st, bits) => {
+    if (!st || !st.isFile()) return;
+    if (st.gid !== gid) fs.chownSync(p, st.uid, gid);
+    fs.chmodSync(p, (st.mode & 0o7777) | bits);
+  };
+  const ownFile = (name) => {
+    const p = path.join(logDir, name);
+    const st = lstat(p);
+    if (!st || !st.isFile()) return;
+    fs.chownSync(p, uid, gid);
+  };
+  try {
+    const rootStat = lstat(logDir);
+    if (!rootStat || !rootStat.isDirectory()) throw new Error('log directory is not a directory');
+    groupDir(logDir, rootStat, true);
+    // Files replaced atomically (temp + rename) must be owned by the agent so sticky allows replace.
+    for (const name of ['claims.json', 'circuit_breaker.json', 'pending_peak_checks.json', 'chat_alert_sent.json',
+      'tracker_sheet_audit.jsonl', 'mymate-device-index.json']) ownFile(name);
+    // Lock files are opened in place; group write is enough.
+    for (const name of ['claims.json.lock', 'circuit_breaker.json.lock']) {
+      const p = path.join(logDir, name);
+      groupFile(p, lstat(p), 0o0060);
+    }
+    // Append-only state and per-ticket bounce locks: group write, root-owned files stay protected.
+    for (const name of ['decisions', 'locks']) {
+      const dir = path.join(logDir, name);
+      const st = lstat(dir);
+      if (!st || !st.isDirectory()) continue;
+      groupDir(dir, st, true);
+      walk(dir, (p, pst) => (pst.isDirectory() ? groupDir(p, pst, true) : groupFile(p, pst, 0o0060)));
+    }
+    // Generated skill output folders (RSSI charts, wave-gui artifacts, caches).
+    for (const name of ['charts', 'gui', 'cache']) {
+      const dir = path.join(logDir, name);
+      const st = lstat(dir);
+      if (!st || !st.isDirectory()) continue;
+      groupDir(dir, st, false);
+      walk(dir, (p, pst) => (pst.isDirectory() ? groupDir(p, pst, false) : groupFile(p, pst, 0o0060)));
+    }
+    // Batch input files are written by the hub and only read by the agent (group read, no write).
+    for (const name of fs.readdirSync(logDir)) {
+      if (!/^batch_[A-Za-z0-9._-]+\.json$/.test(name)) continue;
+      const p = path.join(logDir, name);
+      groupFile(p, lstat(p), 0o0040);
+    }
+  } catch (err) {
+    throw new Error(`batch sandbox log permissions failed for ${logDir}: ${err && err.message ? err.message : err}`);
+  }
+}
+
 // BATCH_SANDBOX=1: wrap a batch spec in the pane mount namespace. Async because the admin-scope
 // credential-store copy is written by prepareBatchOrgContext (same .noc layout as a pane). Returns
-// a spec whose cmd/args are the wrapper's and whose env/cwd are the guest paths; cleanup removes
+// a spec whose cmd/args are the wrapper's, whose env names guest paths, and whose spawn cwd is the
+// existing host batch home (the wrapper mounts the checkout and enters it); cleanup removes
 // nothing extra (the store copy is refreshed at the next run, like a pane's). Fails closed: a
 // missing sandbox user/script/store copy throws, so the run is refused rather than run unsandboxed.
 async function applyBatchSandbox(spec, cfg) {
@@ -1665,10 +1765,14 @@ async function applyBatchSandbox(spec, cfg) {
   const home = cfg.batchSandboxHome;
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
   try { fs.chownSync(home, cfg.batchSandboxUid, cfg.batchSandboxGid); } catch (_) { /* root hub owns it; wrapper drops privs inside */ }
-  for (const d of ['home', 'tmp', 'work']) {
-    const sub = path.join(home, d === 'home' ? '.' : d);
-    try { fs.mkdirSync(sub, { recursive: true, mode: 0o700 }); } catch (_) {}
+  for (const d of ['tmp', 'work']) {
+    const sub = path.join(home, d);
+    try {
+      fs.mkdirSync(sub, { recursive: true, mode: 0o700 });
+      fs.chownSync(sub, cfg.batchSandboxUid, cfg.batchSandboxGid);
+    } catch (_) {}
   }
+  prepareBatchSharedPaths(cfg);
   await prepareBatchOrgContext(home, homeGuest, {
     credentialsFile: cfg.paneCredentialsFile, passphrase: cfg.panePassphrase,
     uid: cfg.batchSandboxUid, gid: cfg.batchSandboxGid,
@@ -1697,11 +1801,14 @@ async function applyBatchSandbox(spec, cfg) {
   };
   addRw(path.join(cfg.paneRepoDir, 'logs'));
   addRw(path.join(cfg.paneRepoDir, 'site-pack'));
+  for (const dir of [cfg.logDir, cfg.stateDir]) {
+    if (dir && dir.startsWith(cfg.paneRepoDir + path.sep)) addRw(dir);
+  }
   env.PANE_SANDBOX_RW = rw.join(';');
   return {
     cmd: cfg.batchSandboxScript,
     args: ['batch', home, cfg.paneRepoDir, inside.command, ...spec.args],
-    env, cleanup: spec.cleanup, cwdGuest: repoGuest,
+    env, cleanup: spec.cleanup, cwd: home,
   };
 }
 
@@ -1812,7 +1919,7 @@ function runAgent(prompt, jobId, source, referenceId) {
 
     let child;
     try {
-      child = spawn(spec.cmd, spec.args, { cwd: spec.cwdGuest || CFG.workspace, env: spec.env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+      child = spawn(spec.cmd, spec.args, { cwd: spec.cwd || CFG.workspace, env: spec.env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     } catch (err) {
       spec.cleanup();
       log('Agent spawn threw', { job_id: jobId, source, error: errSummary(err) });
@@ -2629,9 +2736,13 @@ function tryParseResultFile(jobId) {
   for (const p of candidates) {
     try {
       // Refuse anything that is not a regular file we own (the fallback directory may be a shared /tmp).
+      // Under BATCH_SANDBOX the agent runs as the unprivileged batch user, so its result file in the
+      // shared log dir is owned by that configured uid; no other user's file is accepted.
       const st = fs.lstatSync(p);
       if (!st.isFile() || st.size > 5 * 1024 * 1024) continue;
-      if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      const allowedUids = typeof process.getuid === 'function' ? [process.getuid()] : [];
+      if (CFG.batchSandbox && CFG.batchSandboxUid != null) allowedUids.push(CFG.batchSandboxUid);
+      if (typeof process.getuid === 'function' && !allowedUids.includes(st.uid)) {
         log('Ignoring result file owned by another user', { job_id: jobId });
         continue;
       }
