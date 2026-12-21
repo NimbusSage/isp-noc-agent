@@ -59,6 +59,8 @@ GOOGLE_API_KEY  # model provider key the server copies into the agent env at run
 OPENAI_API_KEY  # model provider key the server copies into the agent env at run time
 OPENROUTER_API_KEY  # model provider key the server copies into the agent env at run time
 NOC_REPO_DIR  # the server points the sandboxed agent at its visible checkout path; never set by hand
+OPENCODE_CONFIG  # OpenCode config-file path the server sets for batch runs (from AGENT_PERMISSION_PROFILE); never set by hand
+OPENCODE_CONFIG_DIR  # OpenCode config-dir path the server sets for batch runs (from AGENT_OPENCODE_CONFIG_DIR); never set by hand
 STORE_COPY_FAILED  # error code string in pane.js when the batch credential store copy fails, not an env var
 
 # --- status and enum strings that look like env names ---
