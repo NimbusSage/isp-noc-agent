@@ -110,65 +110,69 @@ def send_chat(report: dict) -> None:
         print("NOTE: chat webhook must be an https:// URL — report not sent", file=sys.stderr)
         return
     m = report["metrics"]
-    lines = [
-        f"*{AGENT} — Weekly Metrics*",
-        f"Window: {report['window']['since'][:10]} → {report['window']['until'][:10]}",
-        "",
-        f"• Processed: *{m['total_processed']}* "
-        f"(dup {m['by_status'].get('handled_duplicate', 0)}, "
-        f"categorized {m['by_status'].get('categorized', 0)}, "
-        f"auto-closed {sum(v for k, v in m['by_status'].items() if k.startswith('auto_closed'))}, "
-        f"bounced {m['bounces']}, escalated {m['escalated']})",
-        f"• Straight-through: *{m['straight_through_rate']}*  • Escalation: *{m['needs_human_rate']}*  • Bounce: *{m['bounce_rate']}*",
-        f"• Bounce reverts: *{m['bounce_reverts']}*  • Analysis failures: *{m['analysis_failures']}*",
-        f"• Breaker: {'🔴 OPEN — bounces blocked' if m['breaker_open'] else '🟢 closed'} "
-        f"(window error rate {m['breaker_window_rate']}, {m['breaker_window_failures']}/{m['breaker_window_total']} runs)",
+    window = f"{report['window']['since'][:10]} \u2013 {report['window']['until'][:10]}"
+    by_status = m["by_status"]
+    auto_closed = sum(v for k, v in by_status.items() if k.startswith("auto_closed"))
+    breakdown = "  \u2022  ".join([
+        f"Duplicate: <b>{by_status.get('handled_duplicate', 0)}</b>",
+        f"Categorized: <b>{by_status.get('categorized', 0)}</b>",
+        f"Auto-closed: <b>{auto_closed}</b>",
+        f"Bounced: <b>{m['bounces']}</b>",
+        f"Escalated: <b>{m['escalated']}</b>",
+    ])
+    breaker = ("\U0001f534 <b>OPEN</b> \u2014 bounces blocked" if m["breaker_open"]
+               else "\U0001f7e2 <b>Closed</b>")
+    health_widgets = [
+        {"textParagraph": {"text": f"<b>Circuit breaker:</b> {breaker}"}},
+        {"textParagraph": {"text": f"<b>Window error rate:</b> {m['breaker_window_rate']} "
+                                    f"({m['breaker_window_failures']}/{m['breaker_window_total']} runs)"}},
     ]
     if report.get("incident_testcases"):
-        lines.append(f"• New golden-set stubs from incidents: {', '.join('#' + t for t in report['incident_testcases'])}")
-    lines.append("")
-    lines.append("_Files: logs/metrics/ · logs/decisions/ · site-pack/evals/_ · _Runbook: docs/incident-runbook.md_")
+        ids = ", ".join("#" + t for t in report["incident_testcases"])
+        health_widgets.append({"textParagraph": {"text": f"<b>New golden-set stubs:</b> {ids}"}})
     card = {
         "cardsV2": [{
             "cardId": "noc-weekly-metrics",
             "card": {
                 "header": {
-                    "title": f"\u2705 {AGENT} \u2014 Weekly Metrics",
-                    "subtitle": f"{report['window']['since'][:10]} \u2014 {report['window']['until'][:10]}",
+                    "title": f"\U0001f4ca {AGENT} \u2014 Weekly Metrics",
+                    "subtitle": window,
                     "imageUrl": "https://fonts.gstatic.com/s/i/materialicons/check_circle/v1/24px.svg",
-                    "imageAltText": "Resolved",
+                    "imageAltText": "Weekly metrics",
                     "imageType": "CIRCLE",
                 },
                 "sections": [
                     {
                         "header": "Totals",
                         "widgets": [
-                            {"textParagraph": {"text": "<b>\U0001f4ca Processed:</b> " + str(m["total_processed"])}},
-                            {"textParagraph": {"text": "<b>By status:</b> " + ", ".join(f"{k}: {v}" for k, v in sorted(m["by_status"].items()))}},
+                            {"textParagraph": {"text": f"<b>Processed:</b> {m['total_processed']} tickets"}},
+                            {"textParagraph": {"text": breakdown}},
                         ],
                     },
                     {
                         "header": "Rates",
                         "widgets": [
-                            {"textParagraph": {"text": "<b>Straight-through:</b> " + str(m["straight_through_rate"])
-                                     + " \u2022 <b>Escalation:</b> " + str(m["needs_human_rate"])
-                                     + " \u2022 <b>Bounce:</b> " + str(m["bounce_rate"])}},
-                            {"textParagraph": {"text": "<b>Bounce reverts:</b> " + str(m["bounce_reverts"])
-                                     + " \u2022 <b>Analysis failures:</b> " + str(m["analysis_failures"])}},
-                            {"textParagraph": {"text": "<b>Breaker:</b> " + ("OPEN \u2014 bounces blocked" if m["breaker_open"] else "closed")
-                                     + " (window " + str(m["breaker_window_rate"]) + ", "
-                                     + str(m["breaker_window_failures"]) + "/" + str(m["breaker_window_total"]) + " runs)"}},
+                            {"textParagraph": {"text": f"<b>Straight-through:</b> {m['straight_through_rate']} "
+                                                        f"  \u2022  <b>Escalation:</b> {m['needs_human_rate']} "
+                                                        f"  \u2022  <b>Bounce:</b> {m['bounce_rate']}"}},
+                            {"textParagraph": {"text": f"<b>Bounce reverts:</b> {m['bounce_reverts']} "
+                                                        f"  \u2022  <b>Analysis failures:</b> {m['analysis_failures']}"}},
                         ],
                     },
                     {
+                        "header": "Health",
+                        "widgets": health_widgets,
+                    },
+                    {
                         "widgets": [
-                            {"decoratedText": {"text": "Files: logs/metrics/ \u2022 logs/decisions/ \u2022 site-pack/evals/<br>Runbook: docs/incident-runbook.md"}},
+                            {"textParagraph": {"text": '<font color="#6b7280">Files: logs/metrics/ '
+                                                        '\u2022 logs/decisions/ \u2022 site-pack/evals/'
+                                                        '<br>Runbook: docs/incident-runbook.md</font>'}},
                         ],
                     },
                 ],
             },
         }],
-        "text": "\n".join(lines),  # plain-text fallback (mobile / notification preview)
     }
     try:
         # urllib: the webhook URL (it embeds key+token) never appears in argv / `ps`.
