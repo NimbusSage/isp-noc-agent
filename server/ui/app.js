@@ -2553,7 +2553,6 @@ function paintInspector() {
   let actionSelect = null;
   let ticketField = null;
   let siteField = null;
-  let messageField = null;
   let actionParams = {};
 
   if (node.type === 'ticket') {
@@ -2620,7 +2619,7 @@ function paintInspector() {
     const save = el('button', { type: 'button', class: 'button small', text: 'Save' });
     save.addEventListener('click', async () => {
       save.disabled = true;
-      const ok = await boardPatchNode(node, collect());
+      await boardPatchNode(node, collect());
       // Either way the held-back stream updates are released and the fresh node is shown.
       state.board.draft = null;
       state.board.inspectorEditing = null;

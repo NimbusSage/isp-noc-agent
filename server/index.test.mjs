@@ -1749,7 +1749,7 @@ test('every button that opens a view names a view the console has, and every vie
 });
 
 test('the sign-in redirect carries PKCE, the allowed domain and an unguessable state', async (t) => {
-  const { s, signIn, clientId } = await signInCase(t);
+  const { signIn, clientId } = await signInCase(t);
   const { authorize, pending } = await signIn('ada');
   assert.equal(authorize.origin + authorize.pathname, 'https://accounts.google.com/o/oauth2/v2/auth');
   assert.equal(authorize.searchParams.get('client_id'), clientId);
@@ -1767,7 +1767,7 @@ test('the sign-in redirect carries PKCE, the allowed domain and an unguessable s
 });
 
 test('a lead signs in, gets the dashboard, and the roster shows linked addresses', async (t) => {
-  const { s, signIn, asBrowser, idp } = await signInCase(t);
+  const { signIn, asBrowser, idp } = await signInCase(t);
   const { session } = await signIn('ada');
   assert.ok(session, 'a session cookie is set');
   assert.ok(idp.lastBody.code_verifier, 'the code exchange sends the PKCE verifier');
@@ -1788,7 +1788,7 @@ test('a lead signs in, gets the dashboard, and the roster shows linked addresses
 });
 
 test('a tech can claim a ticket from the browser but cannot read the roster', async (t) => {
-  const { s, signIn, asBrowser } = await signInCase(t);
+  const { signIn, asBrowser } = await signInCase(t);
   const { session } = await signIn('tom');
   assert.equal((await asBrowser(session, 'GET', '/api/v1/members')).status, 403);
   const claim = await asBrowser(session, 'POST', '/api/v1/claims', { ticket_id: '4242' });
@@ -1798,7 +1798,7 @@ test('a tech can claim a ticket from the browser but cannot read the roster', as
 });
 
 test('a lead edits a member from the Team page: role, pane scope, address, active', async (t) => {
-  const { s, signIn, asBrowser, pack } = await signInCase(t);
+  const { signIn, asBrowser, pack } = await signInCase(t);
   const { session } = await signIn('ada');
 
   const saved = await asBrowser(session, 'PATCH', '/api/v1/members/tom', {
@@ -1825,7 +1825,7 @@ test('a lead edits a member from the Team page: role, pane scope, address, activ
 });
 
 test('a lead adds a member from the Team page and a tech cannot edit the roster', async (t) => {
-  const { s, signIn, asBrowser, pack } = await signInCase(t);
+  const { signIn, asBrowser, pack } = await signInCase(t);
   const { session } = await signIn('ada');
   const added = await asBrowser(session, 'POST', '/api/v1/members', {
     handle: 'newbie', name: 'New Bie', role: 'tech', email: 'newbie@example.com',
@@ -1863,7 +1863,7 @@ test('a browser write without the session header is refused (no cookie-riding)',
 });
 
 test('someone at the company who is not on the roster sees only the basic session', async (t) => {
-  const { s, signIn, asBrowser } = await signInCase(t);
+  const { signIn, asBrowser } = await signInCase(t);
   const { session } = await signIn('stranger');
   assert.ok(session, 'they still get a session: the address is verified, it just grants nothing');
   const who = await (await asBrowser(session, 'GET', '/api/v1/session')).json();

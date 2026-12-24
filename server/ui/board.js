@@ -31,8 +31,6 @@
   let lastPresence = { x: 0, y: 0, node_id: null, editing: false };
   let lastPresenceSent = 0;
 
-  const $ = (id) => document.getElementById(id);
-
   function el(tag, cls, text) {
     const node = document.createElement(tag);
     if (cls) node.className = cls;

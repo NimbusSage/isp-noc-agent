@@ -11,6 +11,7 @@
     "start": "node index.js",
     "dev": "node index.js",
     "check-config": "node index.js --check-config",
+    "lint": "eslint .",
     "test": "node --test *.test.mjs"
   },
   "dependencies": {
@@ -19,5 +20,10 @@
     "node-pty": "^1.1.0",
     "ws": "^8.23.1"
   },
-  "private": true
+  "private": true,
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "eslint": "^9.39.5",
+    "globals": "^17.15.1"
+  }
 }

@@ -1035,7 +1035,7 @@ function redactString(s) {
   for (const secret of secretValues) {
     if (out.includes(secret)) out = out.split(secret).join('[REDACTED]');
   }
-  out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]{8,}/g, '$1 [REDACTED]')
+  out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/g, '$1 [REDACTED]')
     .replace(/([?&](?:key|token|access_token|api_key)=)[^&\s"']+/gi, '$1[REDACTED]');
   return out.length > 2000 ? `${out.slice(0, 2000)}...[truncated ${out.length - 2000} chars]` : out;
 }
@@ -1437,7 +1437,7 @@ function oneLine(text, max) {
 }
 
 function safeInline(text, max = 80) {
-  return String(text === undefined || text === null ? '' : text).replace(/[^\w .,&'()\/-]/g, '').slice(0, max);
+  return String(text === undefined || text === null ? '' : text).replace(/[^\w .,&'()/-]/g, '').slice(0, max);
 }
 
 function fillTemplate(template, map) {
@@ -1575,10 +1575,6 @@ function buildAgentEnv(srcEnv, cfg) {
     if (!srcEnv.BREAKER_STATE_FILE) out.BREAKER_STATE_FILE = cfg.breakerStateFile;
   }
   return applyBatchSandboxGuestPaths(out, cfg);
-}
-
-function batchAgentEnv() {
-  return buildAgentEnv(process.env, CFG);
 }
 
 // ---------------------------------------------------------------------------
@@ -1895,28 +1891,28 @@ function tailOf(text, n) {
   return s.length > n ? s.slice(-n) : s;
 }
 
-function runAgent(prompt, jobId, source, referenceId) {
-  return new Promise(async (resolve, reject) => {
-    if (shuttingDown) return reject(new Error('Server is shutting down'));
-    const approxTokens = Math.ceil(prompt.length / 4);
-    if (approxTokens > 180000) {
-      // Token guard - warn when a prompt already exceeds a small-model context; prevents 256k context errors
-      log('Prompt token guard triggered', { job_id: jobId, source, approx_tokens: approxTokens, prompt_chars: prompt.length, model: CFG.model });
+async function runAgent(prompt, jobId, source, referenceId) {
+  if (shuttingDown) throw new Error('Server is shutting down');
+  const approxTokens = Math.ceil(prompt.length / 4);
+  if (approxTokens > 180000) {
+    // Token guard - warn when a prompt already exceeds a small-model context; prevents 256k context errors
+    log('Prompt token guard triggered', { job_id: jobId, source, approx_tokens: approxTokens, prompt_chars: prompt.length, model: CFG.model });
+  }
+  let spec;
+  try {
+    spec = buildAgentCommand(prompt, CFG, process.env);
+    if (CFG.batchSandbox) {
+      // Guest env must be built with the guest paths: rebuild the env with batchSandboxGuest set,
+      // keeping the same cmd/args the harness adapter produced.
+      const guestCfg = { ...CFG, batchSandboxGuest: { homeGuest: path.join(CFG.paneSandboxMount, 'home'), repoGuest: path.join(CFG.paneSandboxMount, 'repo') } };
+      spec.env = buildAgentEnv(process.env, guestCfg);
+      spec = await applyBatchSandbox(spec, CFG);
     }
-    let spec;
-    try {
-      spec = buildAgentCommand(prompt, CFG, process.env);
-      if (CFG.batchSandbox) {
-        // Guest env must be built with the guest paths: rebuild the env with batchSandboxGuest set,
-        // keeping the same cmd/args the harness adapter produced.
-        const guestCfg = { ...CFG, batchSandboxGuest: { homeGuest: path.join(CFG.paneSandboxMount, 'home'), repoGuest: path.join(CFG.paneSandboxMount, 'repo') } };
-        spec.env = buildAgentEnv(process.env, guestCfg);
-        spec = await applyBatchSandbox(spec, CFG);
-      }
-    } catch (err) {
-      log('Agent command build failed', { job_id: jobId, source, error: errSummary(err) });
-      return reject(err);
-    }
+  } catch (err) {
+    log('Agent command build failed', { job_id: jobId, source, error: errSummary(err) });
+    throw err;
+  }
+  return new Promise((resolve, reject) => {
     log('Spawning agent', { job_id: jobId, source, reference_id: referenceId, harness: CFG.harness, model: CFG.model, approx_tokens: approxTokens, prompt_bytes: Buffer.byteLength(prompt) });
 
     let child;
