@@ -6,7 +6,7 @@ const mockEnd = vi.fn();
 const mockExec = vi.fn();
 
 vi.mock('ssh2', () => ({
-  Client: vi.fn(() => {
+  Client: vi.fn(function () {
     const handlers: Record<string, (...args: unknown[]) => void> = {};
     return {
       on: vi.fn((event: string, handler: (...args: unknown[]) => void) => {

@@ -25,13 +25,13 @@ beforeEach(() => {
   }));
   vi.doMock('../src/devices/factory.js', () => ({ createDeviceClient }));
   vi.doMock('../src/credentials/store.js', () => ({
-    CredentialStore: vi.fn().mockImplementation(() => ({
+    CredentialStore: vi.fn(function () { return {
       load: vi.fn().mockResolvedValue({
         version: 1,
         deviceTypes: [{ deviceType: 'mikrotik-ssh', credentials: [{ name: 'p', username: 'admin', password: SECRET_PW, priority: 0, tags: [] }] }],
         exactDeviceCredentials: [{ deviceType: 'mikrotik-ssh', deviceId: 'sw-1', host: '10.0.1.5', credential: { name: 'x', username: 'admin', password: SECRET_PW, priority: 0, tags: [] } }],
       }),
-    })),
+    }; }),
   }));
 });
 afterEach(() => {
@@ -223,7 +223,7 @@ describe('bandwidth-test credentials come from the pool, never from the caller',
   const PW_B = 'Pool-B-secret-2';
   beforeEach(() => {
     vi.doMock('../src/credentials/store.js', () => ({
-      CredentialStore: vi.fn().mockImplementation(() => ({
+      CredentialStore: vi.fn(function () { return {
         load: vi.fn().mockResolvedValue({
           version: 1,
           deviceTypes: [{ deviceType: 'mikrotik-ssh', credentials: [
@@ -232,7 +232,7 @@ describe('bandwidth-test credentials come from the pool, never from the caller',
           ] }],
           exactDeviceCredentials: [],
         }),
-      })),
+      }; }),
     }));
   });
 

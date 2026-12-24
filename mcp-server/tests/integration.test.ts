@@ -68,7 +68,7 @@ describe('NocMcpServer', () => {
     vi.resetModules();
     mkdirSync(TEST_DIR, { recursive: true });
     vi.doMock('../src/credentials/store.js', () => ({
-      CredentialStore: vi.fn().mockImplementation(() => ({
+      CredentialStore: vi.fn(function () { return {
         load: vi.fn().mockResolvedValue({
           version: 1,
           deviceTypes: [{
@@ -76,7 +76,7 @@ describe('NocMcpServer', () => {
             credentials: [{ name: 'shared', username: 'ubnt', password: 'shared-password', priority: 0, tags: [] }],
           }],
         }),
-      })),
+      }; }),
     }));
     const createDeviceClient = vi.fn();
     vi.doMock('../src/devices/factory.js', () => ({ createDeviceClient }));
@@ -132,7 +132,7 @@ describe('Output size limit enforcement', () => {
     const largeData = { entries: 'x'.repeat(1500) };
 
     vi.doMock('../src/credentials/store.js', () => ({
-      CredentialStore: vi.fn().mockImplementation(() => ({
+      CredentialStore: vi.fn(function () { return {
         load: vi.fn().mockResolvedValue({
           version: 1,
           deviceTypes: [{
@@ -146,7 +146,7 @@ describe('Output size limit enforcement', () => {
             }],
           }],
         }),
-      })),
+      }; }),
     }));
 
     vi.doMock('../src/devices/factory.js', () => ({
@@ -195,7 +195,7 @@ describe('Output size limit enforcement', () => {
     const smallData = { s: 1 };
 
     vi.doMock('../src/credentials/store.js', () => ({
-      CredentialStore: vi.fn().mockImplementation(() => ({
+      CredentialStore: vi.fn(function () { return {
         load: vi.fn().mockResolvedValue({
           version: 1,
           deviceTypes: [{
@@ -209,7 +209,7 @@ describe('Output size limit enforcement', () => {
             }],
           }],
         }),
-      })),
+      }; }),
     }));
 
     vi.doMock('../src/devices/factory.js', () => ({
