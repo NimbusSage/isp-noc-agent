@@ -43,6 +43,8 @@ With the server running and sign-in configured, the hub serves a console at `/ui
 working the queue. It is part of Mode B: turn it on with `HUB_*` sign-in, `PANE_ENABLED=1` and the
 sandbox account, as [docs/central-hub.md](docs/central-hub.md) describes.
 
+![The NocAgent console overview page showing tickets waiting, current agent activity, one ticket that needs a person, a feed of the latest activity, and who has claimed which ticket, with example data.](docs/images/console-overview.png)
+
 | View | What it is |
 |---|---|
 | Overview, Inbox, Activity, Sites | the open NOC queue, a live event stream, and what is happening per site |
@@ -57,6 +59,8 @@ roles named in their audience; a board outside your audience is absent from the 
 not 403, so it does not even confirm it exists. **Hand to my agent** writes the board as a plan file
 into the caller's own pane workspace and pre-fills the prompt: the hub hands a file to one person's
 agent, and never shares a session, a context or a transcript between people.
+
+![A shared board for one outage in the NocAgent console, with notes in three lanes: what we learned, what we suspect, and the next step, with example data.](docs/images/console-board.png)
 
 A pane runs as an unprivileged account inside its own mount namespace: the checkout is read-only,
 `.env` and the credential store are masked, every other pane's directory is masked, `/tmp` is

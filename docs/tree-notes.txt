@@ -20,6 +20,7 @@ SECURITY.md :: How to report a vulnerability or a leaked secret
 deploy/ :: systemd templates for the services and timers, plus the host hardening files (nftables, auditd, sshd)
 deploy/opencode-batch-home/ :: Empty OpenCode config directory for batch runs, so the operator's global plugins and skills stay out
 docs/ :: Operator manual pages
+docs/images/ :: README screenshots of the console
 docs/n8n/ :: Importable n8n workflow JSON
 docs/setup/ :: NOC ticket tracker Google Sheet template
 evals/ :: Regression evaluation of the ticket classifier against a golden set

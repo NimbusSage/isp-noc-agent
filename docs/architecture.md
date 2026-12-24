@@ -112,6 +112,9 @@ NocAgent/
 │   ├── pane-sandbox.sh
 │   └── sshd-hardening.conf
 ├── docs/                                     # Operator manual pages
+│   ├── images/                               # README screenshots of the console
+│   │   ├── console-board.png
+│   │   └── console-overview.png
 │   ├── n8n/                                  # Importable n8n workflow JSON
 │   │   └── workflow-template.json
 │   ├── setup/                                # NOC ticket tracker Google Sheet template
