@@ -2808,7 +2808,7 @@ test('settings reports an org OAuth file the pane user cannot read as ready by p
   fs.chownSync(secret, 0, 0);
   fs.chmodSync(teamDir, 0o755);
   const { s, signIn } = await signInCase(t, {
-    PANE_SANDBOX: '1', PANE_SANDBOX_USER: 'nocpane', PANE_ENABLED: '1',
+    PANE_SANDBOX: '1', PANE_SANDBOX_USER: 'nobody', PANE_ENABLED: '1',
     TRACKER_OAUTH_FILE: secret, TRACKER_SPREADSHEET_ID: 'sheet123',
   });
   const ada = await signIn('ada');

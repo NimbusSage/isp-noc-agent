@@ -15,13 +15,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node-version: [20, 22]
+        node-version: [20, 22, 24]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
       - run: node --test scripts/*.test.mjs
+
+  server-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - run: npm ci
+        working-directory: server
+      - run: npm run lint
+        working-directory: server
+      # The hub runs as root and hands work to a sandbox account, so its tests need root too.
+      - run: sudo env "PATH=$PATH" npm test
+        working-directory: server
 
   mcp-tests:
     runs-on: ubuntu-latest

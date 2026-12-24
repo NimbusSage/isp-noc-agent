@@ -343,6 +343,7 @@ NocAgent/
 │   ├── batch_prompt_template.md
 │   ├── boards.js
 │   ├── duel.js
+│   ├── eslint.config.js
 │   ├── index.js
 │   ├── member_secrets.js
 │   ├── package-lock.json
