@@ -2,7 +2,7 @@
 // Every server instance runs as a child on an ephemeral 127.0.0.1 port with its logs/state in a temp dir,
 // a clean environment (NOC_SKIP_DOTENV=1) and tokens generated at runtime. Nothing here touches port 65333
 // or the repo's logs/.env.
-import test, { after } from 'node:test';
+import test, { after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -58,6 +58,15 @@ setInterval(() => {}, 1000);
 const ECHO = path.join(ROOT, 'echo.js');
 fs.writeFileSync(ECHO, `process.stdout.write(JSON.stringify(process.argv.slice(2)));`);
 
+// Preloaded into every server: its stdin is a pipe from this process. When this process goes away, even by a
+// hard kill that runs no hooks, the pipe closes and the server shuts down instead of staying behind for good.
+const LEASH = path.join(ROOT, 'leash.js');
+fs.writeFileSync(LEASH, `process.stdin.on('end', () => process.kill(process.pid, 'SIGTERM')).resume().unref();`);
+
+function spawnServer(env) {
+  return spawn(process.execPath, ['--require', LEASH, SERVER], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+}
+
 function mkdirs() {
   const dir = path.join(ROOT, `case-${++seq}`);
   const ws = path.join(dir, 'ws');
@@ -90,32 +99,32 @@ async function startServer(extra = {}, opts = {}) {
   const d = opts.d || mkdirs();
   const token = fakeToken();
   const env = baseEnv(d, token, extra);
-  const child = spawn(process.execPath, [SERVER], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawnServer(env);
   let stdout = '';
   let stderr = '';
   child.stdout.on('data', (c) => { stdout += c; });
   child.stderr.on('data', (c) => { stderr += c; });
   const exited = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })));
+  const stop = async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+    return Promise.race([exited, sleep(8000).then(() => { child.kill('SIGKILL'); return exited; })]);
+  };
+  if (opts.keep !== true) running.push(stop);   // before the wait below, so a server that never listens is stopped too
   let info = null;
   await until(() => {
     const m = /\{"event":"listening","host":"([^"]+)","port":(\d+)\}/.exec(stdout);
     if (m) info = { host: m[1], port: Number(m[2]) };
     return info;
   }, 10000);
-  const s = {
-    ...d, token, env, child, exited, host: info.host, port: info.port,
+  return {
+    ...d, token, env, child, exited, stop, host: info.host, port: info.port,
     base: `http://127.0.0.1:${info.port}`,
     stdout: () => stdout, stderr: () => stderr,
-    async stop() {
-      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
-      return Promise.race([exited, sleep(8000).then(() => { child.kill('SIGKILL'); return exited; })]);
-    },
   };
-  if (opts.keep !== true) servers.push(s);
-  return s;
 }
-const servers = [];
-after(async () => { await Promise.all(servers.map((s) => s.stop())); });
+// A server lives as long as its test. Stopping them all at the end of the file kept dozens alive at once.
+const running = [];
+afterEach(async () => { await Promise.all(running.splice(0).map((stop) => stop())); });
 
 function post(s, route, { body, headers = {}, auth = 'bearer', raw } = {}) {
   const h = { 'content-type': 'application/json', ...headers };
@@ -1105,7 +1114,7 @@ test('peak drain: a failed retest stays queued with attempts+1, then is abandone
   fs.rmSync(path.join(s.logs, 'peak_state.json'), { force: true });
   const d2 = { dir: s.dir, ws: s.ws, logs: s.logs, out: s.out };
   const env2 = { ...baseEnv(d2, s.token, peakEnv(d2, { PEAK_MAX_ATTEMPTS: '2' })), AGENT_COMMAND_TEMPLATE: `${sq(process.execPath)} ${sq(FAIL_STUB)} {prompt}` };
-  const child = spawn(process.execPath, [SERVER], { env: env2, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawnServer(env2);
   try {
     await until(() => readQueue(s).length === 0, 20000);
     assert.match(fs.readFileSync(path.join(s.logs, 'webhook.log'), 'utf8'), /Peak item abandoned after max attempts/);
@@ -1137,7 +1146,7 @@ setTimeout(() => { fs.appendFileSync(${JSON.stringify(trace)}, (isPeak ? 'peak' 
   // Start with the scheduler off, queue a batch, then restart-equivalent: use a long window so the batch is running when the drain fires.
   fs.writeFileSync(path.join(d.logs, 'pending_peak_checks.json'), JSON.stringify([peakItem('P400')]));
   const env = baseEnv(d, fakeToken(), { ...peakEnv(d), WINDOW_DURATION_MS: '10', AGENT_COMMAND_TEMPLATE: `${sq(process.execPath)} ${sq(slow)} {prompt}` });
-  const child = spawn(process.execPath, [SERVER], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawnServer(env);
   let out = '';
   child.stdout.on('data', (c) => { out += c; });
   try {
