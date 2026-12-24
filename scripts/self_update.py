@@ -325,7 +325,7 @@ def run(args) -> tuple:
             return {"status": "throttled", "checked": f"{(time.time() - last) / 60:.0f} min ago",
                     "branch": state.get("branch", "")}, 0
     try:
-        facts = preconditions()
+        preconditions()
         remote_name, branch = target_of(remote_name)
         with lock() if args.apply else no_lock():
             found = inspect(remote_name, branch, args.require_signature)

@@ -122,7 +122,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 SERVER_NAME = "network-troubleshooter"
 PASS_THROUGH = ("NOC_MCP_PASSPHRASE", "LIBRENMS_TOKEN", "LIBRENMS_URL")

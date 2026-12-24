@@ -4,6 +4,11 @@
   "description": "MCP server for secure network device diagnostics",
   "type": "module",
   "license": "GPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NimbusSage/isp-noc-agent.git",
+    "directory": "mcp-server"
+  },
   "engines": {
     "node": ">=20"
   },

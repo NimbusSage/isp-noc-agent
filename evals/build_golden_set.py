@@ -165,7 +165,6 @@ def derive_expected(t: dict) -> dict:
     cats = {c["id"]: c["name"] for c in (t.get("ticket_categories") or {}).get("entities", [])}
     cat_ids = set(cats.keys())
     group_id = ((t.get("ticket_group") or {}).get("id"))
-    status = t.get("status", "")
     subject = (t.get("subject") or "")
     desc = re.sub(r"<[^>]*>", "", (t.get("description") or ""))
 

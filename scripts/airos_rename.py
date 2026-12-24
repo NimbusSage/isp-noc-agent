@@ -30,7 +30,6 @@ Usage:
   airos_rename.py assoc <host> --pool ...               # AP station table
   airos_rename.py restore <host> --pool ... --dir ...   # snapshot restore
 """
-import json
 import os
 import re
 import subprocess

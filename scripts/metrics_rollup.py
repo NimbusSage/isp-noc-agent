@@ -34,7 +34,6 @@ No org ids are hard-coded: group ids come from env/.env or site-pack/profile.jso
 
 import argparse
 import json
-import os
 import subprocess
 import sys
 import urllib.parse

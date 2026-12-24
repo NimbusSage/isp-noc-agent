@@ -49,7 +49,6 @@ a yes, 3 no pack repository here, 4 refused (unattended).
 from __future__ import annotations
 
 import argparse
-import copy
 import fnmatch
 import json
 import os

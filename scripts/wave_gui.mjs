@@ -231,7 +231,6 @@ async function main() {
     }
 
     for (const c of CLICKS) {
-      const clickStart = Date.now();
       log(`click: "${c}"`);
       const el = await page.evaluateHandle((txt) => {
         const norm = s => (s || '').trim().toLowerCase();

@@ -19,7 +19,7 @@ TRACE = """ # ADDRESS                          LOSS SENT    LAST     AVG    BEST
 
 
 def btest_text(tx, rx, lcpu=40, rcpu=20):
-    run = f"status: running\n tx-current: 50Mbps\n tx-10-second-average: 1Mbps\n rx-10-second-average: 1Mbps\n"
+    run = "status: running\n tx-current: 50Mbps\n tx-10-second-average: 1Mbps\n rx-10-second-average: 1Mbps\n"
     return run + (f"status: done testing\n tx-10-second-average: {tx}Mbps\n rx-10-second-average: {rx}Mbps\n"
                   f" local-cpu-load: {lcpu}%\n remote-cpu-load: {rcpu}%\n")
 

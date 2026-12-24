@@ -9,7 +9,6 @@ import {
   columnLabel,
   findHeaderIndex,
   inspectSheet,
-  makeServiceAssertion,
   markSubnetInUse,
   pairedHosts,
   planReservation,

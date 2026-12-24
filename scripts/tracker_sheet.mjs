@@ -145,10 +145,6 @@ export async function readValues(cfg, range, fetchImpl = fetch) {
   return body.values || [];
 }
 
-function col(values, i) {
-  return (values || []).map((r) => (r[i] ?? '')).filter((v) => String(v).trim() !== '');
-}
-
 export async function fetchDropdowns(cfg, fetchImpl = fetch) {
   const [statusRaw, issueRaw, priRaw, towersRaw] = await Promise.all([
     readValues(cfg, `'${cfg.pickTab}'!J11:J21`, fetchImpl),
