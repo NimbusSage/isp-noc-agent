@@ -53,6 +53,8 @@ const VIEWS = [
   { id: 'arcade', label: 'Arcade', icon: 'game', title: 'Arcade', sub: 'Four small games for between tickets. Scores are yours, nothing here is operational.' },
   { id: 'leaderboard', label: 'Hall of Fame', icon: 'trophy', title: 'Hall of Fame', sub: 'Best runs, duel records and recent finishes from the break room.' },
   { id: 'roster', label: 'Team', icon: 'people', min: 'lead', title: 'Team and access', sub: 'Who signs in as what, what their pane may do, and the tokens their agents use.' },
+  // Opened from Settings, so it has no entry of its own in the navigation.
+  { id: 'admin', nav: false, min: 'lead', title: 'Hub administration', sub: 'Lead only. Connections the hub holds for the team; values are never shown.' },
 ];
 
 const state = {
@@ -291,7 +293,7 @@ function navViews() {
 function buildNav() {
   const nav = $('nav');
   clear(nav);
-  for (const view of navViews()) {
+  for (const view of navViews().filter((v) => v.nav !== false)) {
     const count = view.id === 'inbox' ? el('span', { class: 'count', id: 'nav-count', hidden: true }) : null;
     const button = el('button', {
       type: 'button',
@@ -338,6 +340,7 @@ function setView(id, arg) {
   if (view.id === 'arcade') renderArcade();
   if (view.id === 'leaderboard') renderLeaderboard();
   if (view.id === 'roster') loadRoster();
+  if (view.id === 'admin') renderAdmin();
 }
 
 /** The hash carries the open item, so a tech can paste a link to the ticket or site they mean. */
@@ -456,6 +459,7 @@ function refreshCurrent() {
   if (state.view === 'leaderboard') return loadArcade().then(paintHall);
   if (state.view === 'settings') return loadSettings();
   if (state.view === 'roster') return loadRoster();
+  if (state.view === 'admin') return renderAdmin();
   return Promise.resolve();
 }
 
@@ -1290,24 +1294,17 @@ function renderSettings() {
         item.status === 'ready' ? 'ready' : item.status === 'unreachable' ? 'unreachable' : 'missing')),
       el('td', { class: 'muted small' }, text(item.note, ''))));
   }
-  renderAdmin();
+  show($('settings-admin'), can('lead'));
 }
 
 async function renderAdmin() {
-  const section = $('view-admin');
   let out;
   try {
     out = await api('/api/v1/admin/status');
   } catch (err) {
-    hide(section);
+    if (err.message === 'unauthorized' || err.message === 'not_registered') return;
+    setStatus('Could not load your settings: ' + err.message);
     return;
-  }
-  const role = state.who && state.who.role;
-  if (role !== 'lead') { hide(section); return; }
-  show(section);
-  const hostCard = $('settings-who');
-  if (hostCard && !hostCard.querySelector('[data-goto="admin"]')) {
-    hostCard.appendChild(el('button', { type: 'button', class: 'button ghost small', 'data-goto': 'admin' }, text('Hub administration')));
   }
   const body = $('admin-body');
   clear(body);
@@ -3379,8 +3376,8 @@ document.addEventListener('DOMContentLoaded', () => {
 async function adminRenewSonar() {
   const input = $('admin-sonar');
   const token = input.value.trim();
-  hide($('admin-sonar-error'));
-  if (!token) { $('admin-sonar-error').textContent = 'Paste the new Sonar token.'; show($('admin-sonar-error')); return; }
+  show($('admin-sonar-error'), false);
+  if (!token) { $('admin-sonar-error').textContent = 'Paste the new Sonar token.'; show($('admin-sonar-error'), true); return; }
   try {
     await api('/api/v1/admin/sonar', { method: 'POST', body: { token } });
     input.value = '';
@@ -3388,13 +3385,13 @@ async function adminRenewSonar() {
     renderAdmin();
   } catch (err) {
     $('admin-sonar-error').textContent = (err.payload && err.payload.detail) || 'Could not renew: ' + err.message;
-    show($('admin-sonar-error'));
+    show($('admin-sonar-error'), true);
   }
 }
 async function adminSetMyMate() {
   const user = $('admin-mymate-user').value.trim();
   const password = $('admin-mymate-pass').value;
-  hide($('admin-mymate-error'));
+  show($('admin-mymate-error'), false);
   try {
     await api('/api/v1/admin/mymate', { method: 'POST', body: { user, password } });
     $('admin-mymate-user').value = '';
@@ -3403,13 +3400,13 @@ async function adminSetMyMate() {
     renderAdmin();
   } catch (err) {
     $('admin-mymate-error').textContent = (err.payload && err.payload.detail) || 'Could not set: ' + err.message;
-    show($('admin-mymate-error'));
+    show($('admin-mymate-error'), true);
   }
 }
 async function adminReplaceGoogle() {
   const input = $('admin-google');
   const refresh = input.value.trim();
-  hide($('admin-google-error'));
+  show($('admin-google-error'), false);
   try {
     await api('/api/v1/admin/google', { method: 'POST', body: { refresh_token: refresh } });
     input.value = '';
@@ -3417,16 +3414,16 @@ async function adminReplaceGoogle() {
     renderAdmin();
   } catch (err) {
     $('admin-google-error').textContent = (err.payload && err.payload.detail) || 'Could not replace: ' + err.message;
-    show($('admin-google-error'));
+    show($('admin-google-error'), true);
   }
 }
 async function adminRestart() {
-  hide($('admin-restart-error'));
+  show($('admin-restart-error'), false);
   try {
     await api('/api/v1/admin/restart', { method: 'POST' });
     toast('Restarting the service…');
   } catch (err) {
     $('admin-restart-error').textContent = (err.payload && err.payload.detail) || 'Could not restart: ' + err.message;
-    show($('admin-restart-error'));
+    show($('admin-restart-error'), true);
   }
 }

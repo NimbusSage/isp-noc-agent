@@ -1737,6 +1737,17 @@ test('/ui needs a session once sign-in is configured, but its assets stay public
   }
 });
 
+test('every button that opens a view names a view the console has, and every view has its section', () => {
+  const ui = (name) => fs.readFileSync(path.join(path.dirname(SERVER), 'ui', name), 'utf8');
+  const html = ui('index.html');
+  const app = ui('app.js');
+  const views = [...app.matchAll(/^ {2}\{ id: '([a-z]+)',.*\btitle: '/gm)].map((m) => m[1]);
+  const targets = [...(html + app).matchAll(/data-goto'?[=:] ?["']([a-z]+)["']/g)].map((m) => m[1]);
+  assert.ok(views.length > 5 && targets.length > 0, 'the patterns above still find something');
+  for (const id of targets) assert.ok(views.includes(id), `a button opens "${id}", which is not a view`);
+  for (const id of views) assert.ok(html.includes(`id="view-${id}"`), `the view "${id}" has no section`);
+});
+
 test('the sign-in redirect carries PKCE, the allowed domain and an unguessable state', async (t) => {
   const { s, signIn, clientId } = await signInCase(t);
   const { authorize, pending } = await signIn('ada');
