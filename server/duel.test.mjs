@@ -87,11 +87,14 @@ test('a card play is checked against the hand, the turn and the energy, and the 
   assert.equal(typeof out.room.link.them, 'number');
   assert.ok(out.room.log.at(-1).text.includes(card.name));
 
-  // A browser cannot seat itself as the bot, and cannot play once the energy is gone.
-  const asGuest = duel.play(code, 'ada', 0);
-  assert.equal(asGuest.ok, true);
-  const remaining = duel.play(code, 'ada', 0);
-  if (remaining.ok === false) assert.equal(remaining.error, 'not_enough_energy');
+  // Play whatever the energy still pays for, in any hand the deck deals. After that every card must be refused.
+  let { room } = out;
+  for (let i; (i = room.hand.findIndex((c) => c.cost <= room.energy)) >= 0;) {
+    const next = duel.play(code, 'ada', i);
+    assert.equal(next.ok, true);
+    room = next.room;
+  }
+  if (room.hand.length > 0) assert.equal(duel.play(code, 'ada', 0).error, 'not_enough_energy');
 });
 
 test('a play line carries the card and resolved numbers the table animates', () => {
