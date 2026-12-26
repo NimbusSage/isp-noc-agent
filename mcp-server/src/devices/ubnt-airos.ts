@@ -125,7 +125,7 @@ export class UBNTAirosClient implements DeviceClient {
    * airOS 8 (LBE/LiteAP/LiteBeam gen2 firmware) gates CGI endpoints behind a
    * session cookie, not Basic auth: a plain authenticated GET of /status.cgi
    * returns 403 even with CORRECT credentials (verified live 2026-11-01:
-   * Zellman5n, airOS 8.5.12). The documented exchange is POST /login.cgi with
+   * Golf5n, airOS 8.5.12). The documented exchange is POST /login.cgi with
    * form-encoded username/password; the response sets AIROS_SESSIONID, which
    * all subsequent CGI requests must carry. One login per client, one retry.
    */

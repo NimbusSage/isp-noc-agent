@@ -440,8 +440,8 @@ export function normalizeName(value) {
 }
 
 // The sheet automation names a tracker ticket "<City>, <ST> - <device or tower>:
-// <Issue>" (live examples: "Hutchinson,  MN - Luethens: Recover",
-// "Teutopolis,  IL - T-Town 2 Wente: Link Misaligned"). The city half comes from
+// <Issue>" (for example "Springfield,  MN - Juliet: Recover",
+// "Fairview,  IL - H-Town 2 India: Link Misaligned"). The city half comes from
 // the Tower Directory, so the helper matches the part the row owns, by token:
 // the whole issue, plus either a full tower name or enough of the row's
 // town_device to identify the same link (abbreviations like AP/WaveLR differ).

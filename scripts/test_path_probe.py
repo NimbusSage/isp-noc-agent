@@ -87,7 +87,7 @@ class Parsers(unittest.TestCase):
     def test_wrapped_routeros_values_are_joined(self):
         wrapped = "name: j\r\n        o\r\n        r\r\n         \r\n        p\r\n        p"
         self.assertEqual(path_probe.field_value(wrapped, "name"), "jor pp")
-        self.assertEqual(path_probe.field_value("  name: walerak backhauls\r\n", "name"), "walerak backhauls")
+        self.assertEqual(path_probe.field_value("  name: victor backhauls\r\n", "name"), "victor backhauls")
         self.assertEqual(path_probe.field_value("uptime: 1w\n cpu-load: 5%\n", "cpu-load"), "5%")
 
     def test_fiber_table_lookup(self):
@@ -127,7 +127,7 @@ class Probe(unittest.TestCase):
         class Named(FakeMcp):
             def __call__(self, tool, args, timeout):
                 if tool == "run-diagnostics" and args["command"] == "system-identity" and args["host"] == H2:
-                    return {"ok": True, "data": {"status": "success", "result": "name: Walerak Fiber", "warnings": []}, "text": ""}
+                    return {"ok": True, "data": {"status": "success", "result": "name: Victor Fiber", "warnings": []}, "text": ""}
                 return super().__call__(tool, args, timeout)
         fake = Named(rates={}, direct={})
         out = path_probe.probe(args(fiber="10.0.77.1", no_btest=True), run=fake)

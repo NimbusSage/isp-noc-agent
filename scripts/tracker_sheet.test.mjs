@@ -499,7 +499,7 @@ test('resend refuses a row that already produced a ticket unless explicitly allo
 });
 
 test('resend refuses when Sonar already has an open ticket for the same towers + issue', async () => {
-  const open = [{ id: 117154, subject: ' Wente,  MN - TownA to TowerX: Link Misaligned', status: 'OPEN' }];
+  const open = [{ id: 117154, subject: ' Springfield,  MN - TownA to TowerX: Link Misaligned', status: 'OPEN' }];
   const f = mockFetch({ grid: [BLANK], single: RESEND_ROW });
   await assert.rejects(
     resendRow(CFG, 7, RESEND_DATA, { confirmWrite: true, sonar: { token: 't', base: 'https://sonar.test', fetchImpl: sonarFetchMock(open) } }, f),
@@ -510,7 +510,7 @@ test('resend refuses when Sonar already has an open ticket for the same towers +
 test('resend proceeds past an open similar ticket only with --allow-open-similar', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tracker-resend-ok-'));
   process.env.TRACKER_AUDIT_FILE = join(dir, 'audit.jsonl');
-  const open = [{ id: 117154, subject: ' Wente,  MN - TownA to TowerX: Link Misaligned', status: 'OPEN' }];
+  const open = [{ id: 117154, subject: ' Springfield,  MN - TownA to TowerX: Link Misaligned', status: 'OPEN' }];
   const out = await resendRow(CFG, 7, RESEND_DATA, {
     confirmWrite: true,
     allowOpenSimilar: true,
@@ -522,24 +522,24 @@ test('resend proceeds past an open similar ticket only with --allow-open-similar
 });
 
 test('subjectMatches follows the real automation naming (town_device, not "Tower1 to Tower2")', () => {
-  const live = 'Teutopolis,  IL - T-Town 2 Wente: Link Misaligned';
+  const live = 'Fairview,  IL - H-Town 2 India: Link Misaligned';
   assert.equal(subjectMatches(live, {
-    tower1: 'T-Town', tower2: 'Wente', town_device: 'T-Town 2 Wente AP WaveLR', issue: 'Link Misaligned',
+    tower1: 'H-Town', tower2: 'India', town_device: 'H-Town 2 India AP WaveLR', issue: 'Link Misaligned',
   }), true);
   // town_device alone identifies the link even when the tower names differ
   assert.equal(subjectMatches(live, {
-    tower1: 'Somewhere Else', town_device: 'T-Town 2 Wente AP WaveLR', issue: 'Link Misaligned',
+    tower1: 'Somewhere Else', town_device: 'H-Town 2 India AP WaveLR', issue: 'Link Misaligned',
   }), true);
   // same device, different issue is NOT a duplicate
-  assert.equal(subjectMatches(live, { tower1: 'T-Town', town_device: 'T-Town 2 Wente AP WaveLR', issue: 'No Power' }), false);
+  assert.equal(subjectMatches(live, { tower1: 'H-Town', town_device: 'H-Town 2 India AP WaveLR', issue: 'No Power' }), false);
   // same issue elsewhere is NOT a duplicate
-  assert.equal(subjectMatches(live, { tower1: 'Luethens', town_device: 'Luethens 2 OneNet AP', issue: 'Link Misaligned' }), false);
+  assert.equal(subjectMatches(live, { tower1: 'Juliet', town_device: 'Juliet 2 Kilo AP', issue: 'Link Misaligned' }), false);
 });
 
 test('similarOpenTickets needs BOTH a tower and the issue in the subject', () => {
   const tickets = [
-    { id: 1, subject: ' Wente,  MN - TownA to TowerX: Link Misaligned', status: 'OPEN' },
-    { id: 2, subject: ' Wente,  MN - TownA: No Power', status: 'OPEN' },
+    { id: 1, subject: ' Springfield,  MN - TownA to TowerX: Link Misaligned', status: 'OPEN' },
+    { id: 2, subject: ' Springfield,  MN - TownA: No Power', status: 'OPEN' },
     { id: 3, subject: 'Elsewhere,  MN - SiteD: Link Misaligned', status: 'OPEN' },
     { id: 4, subject: 'towna LINK MISALIGNED', status: 'PENDING_INTERNAL' },
   ];

@@ -23,7 +23,7 @@ live end-to-end on a new fiber-cabinet site).
      pin first, then create the records from it, so the map stays the reference
      for the next person. A **fiber cabinet is pinned with the yellow computer
      icon**; other site kinds keep the icon they already use. The pin's name
-     must be the site's final name (`Grand Meadow Fiber Cab 258`), because
+     must be the site's final name (`Golf Fiber Cab 12`), because
      column A and the Sonar/UISP/MyMate names are copied from it. Never delete
      or reposition another site's pin to make room; a pin that physically moved
      is an operator call (it may be a `rename-site`). Slot C of the Tower

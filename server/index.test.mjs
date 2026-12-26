@@ -1947,19 +1947,19 @@ test('a lead issues a token from the dashboard, and it works as that tech', asyn
 
 const CONSOLE_ROWS = [
   { ts: '2026-12-01T09:00:00+00:00', kind: 'batch_result', ticket_id: '117551', operator: 'batch',
-    status: 'needs_human', confidence: 72, tower_site: 'McCray', analyzer_site: 'McCray Router',
+    status: 'needs_human', confidence: 72, tower_site: 'Kilo', analyzer_site: 'Kilo Router',
     bottleneck_analysis: 'completed', requires_human_review: true,
     escalation_reason: 'degraded_bottleneck_identified',
     classification: { category: 'slow_speeds', complexity: 'medium', priority: 'P3' },
-    evidence: ['tower:McCray', 'path:9 hops'] },
+    evidence: ['tower:Kilo', 'path:9 hops'] },
   { ts: '2026-12-01T10:00:00+00:00', kind: 'batch_result', ticket_id: '117559', operator: 'batch',
-    status: 'needs_human', tower_site: 'Ann Bowman', requires_human_review: true,
+    status: 'needs_human', tower_site: 'Lima Hill', requires_human_review: true,
     escalation_reason: 'outage_needs_human_verification', classification: { category: 'outage' }, evidence: [] },
   { ts: '2026-12-01T11:00:00+00:00', kind: 'bounce', ticket_id: '117120', operator: 'batch',
     action: 'BOUNCED', reason: 'IHN', confidence: 100, requires_human_review: false, escalation_reason: null },
   // The same ticket, settled later: its latest record is what keeps it off the inbox.
   { ts: '2026-12-01T12:00:00+00:00', kind: 'batch_result', ticket_id: '117559', operator: 'batch',
-    status: 'auto_bounced_ihn', tower_site: 'Ann Bowman', requires_human_review: false,
+    status: 'auto_bounced_ihn', tower_site: 'Lima Hill', requires_human_review: false,
     escalation_reason: null, classification: { category: 'slow_speeds' } },
 ];
 
@@ -1976,7 +1976,7 @@ function consoleCase() {
   fs.writeFileSync(path.join(d.logs, 'governance_audit.jsonl'),
     JSON.stringify({ ts: '2026-12-01T14:00:00.000Z', action: 'breaker-open' }) + '\n');
   fs.writeFileSync(path.join(d.logs, 'pending_peak_checks.json'), JSON.stringify([
-    { ticket_id: '117551', tower_site: 'McCray', enqueued_at: '2026-12-01T09:30:00+00:00', subject: 'slow' },
+    { ticket_id: '117551', tower_site: 'Kilo', enqueued_at: '2026-12-01T09:30:00+00:00', subject: 'slow' },
   ]));
   return { d, pack, tokens };
 }
@@ -1985,7 +1985,7 @@ test('console reads need a personal token and are open to a viewer', async () =>
   const { d, pack, tokens } = consoleCase();
   const s = await startServer({ NOC_SITE_PACK_DIR: pack }, { d });
 
-  for (const route of ['/api/v1/activity', '/api/v1/inbox', '/api/v1/sites', '/api/v1/site/McCray']) {
+  for (const route of ['/api/v1/activity', '/api/v1/inbox', '/api/v1/sites', '/api/v1/site/Kilo']) {
     assert.equal((await api(s, 'GET', route)).status, 401, route + ' must need a token');
   }
   assert.equal((await api(s, 'GET', '/api/v1/activity', { token: tokens.vic.token })).status, 200, 'a viewer may read');
@@ -2044,11 +2044,11 @@ test('the inbox holds the latest human decision per ticket and drops settled one
   assert.equal(payload.total, 1);
   const item = payload.items[0];
   assert.equal(item.ticket_id, '117551');
-  assert.equal(item.site, 'McCray');
+  assert.equal(item.site, 'Kilo');
   assert.equal(item.escalation_reason, 'degraded_bottleneck_identified');
   assert.equal(item.confidence, 72);
   assert.equal(item.category, 'slow_speeds');
-  assert.deepEqual(item.evidence, ['tower:McCray', 'path:9 hops']);
+  assert.deepEqual(item.evidence, ['tower:Kilo', 'path:9 hops']);
   assert.ok(Number.isFinite(item.age_s));
   assert.ok(!('_e' in item), 'internal sort key is not exposed');
   assert.equal(payload.open_checked, false, 'a test hub never reaches a real Sonar');
@@ -2069,19 +2069,19 @@ test('sites roll up per tower and a site page carries its outcomes and peak queu
 
   const list = await (await api(s, 'GET', '/api/v1/sites', { token: tokens.tom.token })).json();
   assert.equal(list.total, 2);
-  const mcCray = list.sites.find((site) => site.site === 'McCray');
-  const bowman = list.sites.find((site) => site.site === 'Ann Bowman');
-  assert.equal(mcCray.tickets, 1);
-  assert.equal(mcCray.needing_human, 1);
-  assert.equal(mcCray.last_status, 'needs_human');
-  assert.equal(bowman.needing_human, 0, 'the later settled record clears it');
-  assert.equal(bowman.last_status, 'auto_bounced_ihn');
+  const kilo = list.sites.find((site) => site.site === 'Kilo');
+  const lima = list.sites.find((site) => site.site === 'Lima Hill');
+  assert.equal(kilo.tickets, 1);
+  assert.equal(kilo.needing_human, 1);
+  assert.equal(kilo.last_status, 'needs_human');
+  assert.equal(lima.needing_human, 0, 'the later settled record clears it');
+  assert.equal(lima.last_status, 'auto_bounced_ihn');
 
-  const filtered = await (await api(s, 'GET', '/api/v1/sites?q=mcc', { token: tokens.tom.token })).json();
+  const filtered = await (await api(s, 'GET', '/api/v1/sites?q=kil', { token: tokens.tom.token })).json();
   assert.equal(filtered.sites.length, 1);
 
-  const site = await (await api(s, 'GET', '/api/v1/site/McCray', { token: tokens.tom.token })).json();
-  assert.equal(site.site, 'McCray');
+  const site = await (await api(s, 'GET', '/api/v1/site/Kilo', { token: tokens.tom.token })).json();
+  assert.equal(site.site, 'Kilo');
   assert.equal(site.counts.tickets, 1);
   assert.equal(site.counts.needing_human, 1);
   assert.equal(site.counts.peak_queued, 1);
@@ -2113,7 +2113,7 @@ test('the live stream greets the page and then pushes a new decision', async () 
 
   fs.appendFileSync(path.join(d.logs, 'decisions', '2026-12.jsonl'), JSON.stringify({
     ts: '2026-12-02T00:00:00+00:00', kind: 'batch_result', ticket_id: '998877',
-    status: 'categorized', tower_site: 'McCray',
+    status: 'categorized', tower_site: 'Kilo',
   }) + '\n');
   // The server polls its logs every 8s, so this one assertion is deliberately slow.
   await until(() => body().includes('998877'), 14000, 250);
