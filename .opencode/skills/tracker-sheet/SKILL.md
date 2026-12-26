@@ -143,12 +143,26 @@ limited-scope event — usually `LOW` or `MEDIUM`, not `HIGH`.
 
 `create a ticket ...` selects the ticket path; `create an alert ...` (grid outages, planned or prearranged power events, anything the operator wants alerted without a ticket) selects the alert-only path. The helper's `create_ticket` flag carries that intent and sets the sheet's `Create Ticket` column (R, col 17), which is what the sheet automation reads to create the real Sonar ticket and backfill `Ticket #` (column F): TRUE requests a real ticket, FALSE is alert-only. An omitted `create_ticket` means `true`. `Tech Who Reached Out to TH` is always `NOC Agent`. `send: false` stages a row without sending (`Send Count` blank); use it only when the operator says stage/draft/hold, and confirm which `Create Ticket` value the staged row should carry. End states: §10. Live duplicates: §11 rule 2.
 
+## 7a. One ticket, several links on one site (operator method)
+
+The operator files links anchored at the SAME tower site as ONE ticket: each
+link gets its own row, but only one row creates the real ticket. Staging
+rows are alert-only (`create_ticket:false` — `Create Ticket=FALSE`, Send
+Count=1; never `ticket:` here, this is NOT a §11-rule-2 duplicate row). On
+the ticket row (`create_ticket:true`) each staged row's `Copy Cell` text is
+pasted verbatim into the Notes, formatted as per-link blocks under
+`LINK #1`, `LINK #2` … headings — one block per link, every fact for a
+single link inside its own block, in the operator's manual-ticket form.
+Full step-by-step, notes format and the per-link §12/§13 follow-through:
+`references/multi-link-tickets.md`.
+
 ## 8. Notes standards (with verification evidence)
 
 Per-issue wording, worked examples and the port-comment stamp: `references/notes-standards.md` (read it before writing any `notes` value). Non-negotiable:
 
 - Notes carry what the NOC tech verified, terse: problem + down-since time + contact facts the operator actually gave. Never invent contact instructions (`contact TH in AM`, `before dispatching`). No IP lists, device counts, coordinates, analysis prose, timelines or `(Prompt: …)` quoting; the sheet copies the Notes cell into the real ticket description.
 - Link tickets: pull live signals + reported capacity first and cite both sides (dBm + Mbps); a turned-link claim needs §9.
+- Multi-link ticket rows (§7a): one block per link under a `LINK #N` heading; a staged row's Copy Cell rides inside its block VERBATIM; details for other links never bleed into another block. NO analysis prose inside a block — same per-link standards as §8 (signals + operator's own prose + bare counts only; no timelines, no `(Prompt: …)`).
 - No Ether notes always carry the customer count (`3x cx offline` style, `0 cx` when none), never in the AP IP column.
 - No Power: never write `power outage` / `grid outage` unless the TH confirmed it; write `no power observed to our devices`.
 - Ether 100mbps: resolve the exact switch port before filing (MyMate interfaces + live SSH verify); add the forced-PoE sentence when `poe-out=forced-on`; stamp the port comment only after the Ticket # is backfilled.
@@ -171,6 +185,7 @@ node scripts/tracker_sheet.mjs inspect
 node scripts/tracker_sheet.mjs plan-append --data '{...}'
 node scripts/tracker_sheet.mjs append --data '{...}' --confirm-write true
 node scripts/tracker_sheet.mjs resend --row <n> --data '{...}' --confirm-write true
+node scripts/tracker_sheet.mjs set-notes --row <n> --notes '<text>' --confirm-write true
 node scripts/tracker_sheet.mjs wait-for-ticket --row <n> [--interval-ms 60000] [--timeout-ms 600000]
 node scripts/tracker_sheet.mjs export-training [--out file]
 ```
@@ -220,7 +235,14 @@ for changes: new tickets write `U=1`. The `Send to Auto Tracker` checkbox
 already went out is `resend` — it increments the existing `U` value (never
 resets it to 1) so N8N sees a change.
 
-Gates (append needs ALL): `TRACKER_ACCESS=write` +
+`set-notes` updates ONLY the Notes cell (Q) on a row that has already sent
+(Send Count ≥ 1) — the post-filing fix-up path for §7a per-link reformatting
+and clarity edits: never re-fires the alert (Send Count untouched), never
+fights the automation (Ticket #/Create Ticket untouched), refuses empty rows
+and rows whose Send Count is still blank (those belong to plan/append),
+audits old/new note lengths.
+
+Gates (append and set-notes need ALL): `TRACKER_ACCESS=write` +
 `TRACKER_WRITE_ENABLED=true` + `--confirm-write true`. The helper checks the
 header signature, validates Status/Issue/Priority/Towers against the live
 Pick List, refuses a **second ticket** on live duplicates (same towers +
@@ -302,11 +324,17 @@ After the row sends and the Sonar `Ticket #` comes back (`wait-for-ticket --row 
 
 1. Link the Sonar ticket to the site (site-wide issue) or to the problem device's InventoryItem (single-device issue); exact normalized name match only, ambiguous = ask. A **device ticket also gets its parent site** (`ticketable_type`/`ticketable_id`) — MyMate's auto-linker resolves by site, so a parentless device ticket reads as site-less to it. Ticket rows only.
 2. MyMate device note on the direct problem device (every down device for site-wide power), idempotent (`GET /api/devices/{id}/notes` first). Format `{M/D/YYYY} {issue-short}, {contact-note}, ticket #{n} -<agent name>`; every agent-written note ends with ` -<agent name>`, where `<agent name>` is this install's `AGENT_NAME` (default `NOC Agent`, e.g. `-Ethans Agent`) — never a hard-coded literal, so a hub's agent and a tech's own agent stay distinguishable.
-3. Link the Sonar ticket in MyMate exactly ONCE. Full-link tickets link the ST-side device, never the AP side (unless the AP side is dead/red, then link the AP device and say so in the report). A link is the lock: GET the target subject **and** the ticket's site before POSTing, never add a second link, and resolve the site by `sonar_site_id` (`?sonar_site_id=<id>`) with name only as fallback.
+3. Link the Sonar ticket in MyMate exactly ONCE (only a §7a ticket gets one per `LINK #N`). Full-link tickets link the ST-side device, never the AP side (unless the AP side is dead/red, then link the AP device and say so in the report). A link is the lock: GET the target subject **and** the ticket's site before POSTing, never add a second link, and resolve the site by `sonar_site_id` (`?sonar_site_id=<id>`) with name only as fallback.
 
 MyMate's Tower Dispatch auto-linker runs every 5 min, ignores tickets under 10 min old, skips any ticket carrying a link, and retries unlinked tickets for 48 h — so our link wins if posted promptly, and a failed link self-heals while a wrong one does not. `GET /api/sonar-tickets/autolink-skips` is our fallback queue. Full rules: `references/post-filing-links.md` §12.4.
 
 Alert-only rows skip steps 1 and 3, including duplicate alert-only rows that carry an existing Ticket # (§11 rule 2). Alert-only GRID OUTAGE rows still get the step 2 notes on every down device, in the form `{M/D/YYYY} grid outage, alert only — no ticket, ticket # —` plus the suffix. Other alert-only rows have no standing note rule: ask the operator.
+
+A ticket covering several links (§7a) runs step 1 ONCE (the shared site is
+the ticket's parent) and steps 2 and 3 once PER LINK (each link keeps its own
+problem device and its own ST-side symbol; all reference the single Ticket #). §7a staged rows (alert-only, no ticket)
+skip §12 exactly like other alert-only rows — their content rides the
+single ticket on which the Copy Cell was pasted.
 
 ## 13. RSSI evidence chart for misaligned / chain-imbalance / turned link tickets
 
@@ -327,4 +355,6 @@ For every filed row whose Issue is Link Misaligned (turned), Chain Imbalance, Fa
   buckets) but it is the only view that contains a months-old step.
 - AP side, unless only the ST exists or has good data. Step-drop of 6 dB or more that stays down = turned; slow decline with recovery = foliage; unavailable history = `unknown history`.
 - Fail closed on an unvalidated PNG. Sonar strips inline `data:` images: upload with `POST /api/files` (multipart field `files[0]`), attach to the comment, embed `<img src="files/<id>">`.
+- A ticket covering several links (§7a) gets ONE chart PER LINK — each link's own AP-side render, all attached to the SAME ticket; a single chart standing in for both is wrong (worked miss: a two-link ticket carried only the ticket row's chart and its second link had none). Reference each chart back to its `LINK #N` block in the row notes, in that same order.
+- Watch the `--series` flag: the renderer's default series keys are the 60 GHz ones (`signal60g,remoteSignal60g`); an airMax 5 GHz radio needs `--series signal,remoteSignal` (worked miss: default keys on a 5 GHz device gave an empty series and a crash).
 

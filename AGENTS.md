@@ -79,7 +79,7 @@ Load when the trigger applies.
 - `mymate` — MyMate monitor API: status, outages, links, notes, ticket links
 - `mymate-dev` — MyMate dev server sandbox: per-user checkout/ports/DB/Redis, remote edits, logs, tests, pre-PR check
 - `librenms` — LibreNMS corroboration (not site truth) and the gated device add (`librenms-add-device`, SNMPv1 for airOS/airMAX)
-- `tracker-sheet` — "create a ticket" / "create an alert": one validated NOC Ticket Tracker row (`scripts/tracker_sheet.mjs`) plus follow-through
+- `tracker-sheet` — "create a ticket" / "create an alert": one validated NOC Ticket Tracker row (`scripts/tracker_sheet.mjs`) plus follow-through; several links on one site → ONE ticket (§7a)
 - `schedule-field-tech` — dispatch a tech from a ticket to Google Calendar (`scripts/schedule_dispatch.mjs`)
 - `create-site` — a NEW site across Tower Directory, Sonar, UISP, MyMate
 - `program-new-device` — brand-new device bring-up: IPs, programming, monitoring registration

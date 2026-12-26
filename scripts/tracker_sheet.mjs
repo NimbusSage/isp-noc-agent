@@ -34,6 +34,7 @@
 //                                    ticket, corrected row). Extra guards: the row's
 //                                    own Ticket #, and open Sonar tickets whose subject
 //                                    carries this row's tower + issue.
+//   set-notes --row <n> --notes '<text>' --confirm-write true       gated Notes-cell update on a sent row
 //   export-training [--out file]     labeled JSONL of real rows (future local classifier)
 //
 // Two intents today, both still send via Send Count so N8N picks them up:
@@ -621,9 +622,9 @@ export async function resendRow(cfg, row, data, {
 
 const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export function parseRowArg(v) {
+export function parseRowArg(v, command = 'wait-for-ticket') {
   const n = Number(v);
-  if (!v || !Number.isInteger(n) || n <= 0) throw new Error('wait-for-ticket requires --row <positive integer>');
+  if (!v || !Number.isInteger(n) || n <= 0) throw new Error(`${command} requires --row <positive integer>`);
   return n;
 }
 
@@ -692,6 +693,74 @@ export async function inspectSheet(cfg, fetchImpl = fetch) {
   };
 }
 
+// set-notes — post-filing Notes-cell update (operator method: reformatting a
+// multi-link row's notes into per-link LINK #N blocks happens AFTER the ticket
+// is created, so the row must be edited in place, not re-appended).
+// Updates ONLY column Q on a row that has already sent (Send Count >= 1): a
+// note edit must never re-fire the alert (Send Count U untouched) or fight the
+// sheet automation (Ticket # F / Create Ticket R untouched). Empty rows and
+// rows that have not sent yet are refused — those belong to plan-append.
+export async function setNotes(cfg, rowNumber, notes, { confirmWrite = false } = {}, fetchImpl = fetch) {
+  if (cfg.access !== 'write') throw new Error('TRACKER_ACCESS is not write; escalate to Editor grant + ACCESS=write first');
+  if (!cfg.writeEnabled) throw new Error('TRACKER_WRITE_ENABLED is not true; write kill switch is off');
+  if (!confirmWrite) throw new Error('set-notes requires --confirm-write true (deliberate CLI gate)');
+  if (!Number.isInteger(rowNumber) || rowNumber <= 0) throw new Error('set-notes requires --row <positive integer>');
+  if (!String(notes ?? '').trim()) throw new Error('set-notes refuses an empty notes value (a blank note is never a fix)');
+  const headerRows = await readValues(cfg, `'${cfg.tab}'!A1:AT1`, fetchImpl);
+  const mismatches = checkHeaderSignature(headerRows[0] || []);
+  if (mismatches.length) throw new Error(`Header signature drift — refusing to write: ${JSON.stringify(mismatches)}`);
+  const sheetRow = await readValues(cfg, `'${cfg.tab}'!A${rowNumber}:U${rowNumber}`, fetchImpl);
+  const before = sheetRow[0] || [];
+  if (isRowEmpty(before)) {
+    throw new Error(`Row ${rowNumber} is empty — set-notes only edits rows a filer already sent; use plan-append to add a row`);
+  }
+  // Clearing a row for a resend leaves its Send Count, so that alone does not make it a filed row.
+  if (!String(before[0] ?? '').trim() && !String(before[6] ?? '').trim()) {
+    throw new Error(`Row ${rowNumber} has no Status and no Issue — it was cleared; put the notes into the resend instead`);
+  }
+  if (String(before[20] ?? '').trim() === '') {
+    throw new Error(`Row ${rowNumber} has blank Send Count — it has not sent yet; edit it in plan/append instead (a set-notes on an unsent row fights the filer)`);
+  }
+  const oldNotes = String(before[16] ?? '');
+  const newNotes = String(notes);
+  if (oldNotes.trim() === newNotes.trim()) {
+    return { ok: true, sheet_row: rowNumber, ticket: String(before[5] ?? '').trim(), changed: false, old_notes_chars: oldNotes.length, new_notes_chars: newNotes.length, audit_file: 'logs/tracker_sheet_audit.jsonl' };
+  }
+  const token = await tokenFor(cfg, GOOGLE_SHEETS, fetchImpl);
+  const res = await fetchImpl(
+    `${SHEETS_API}/${cfg.spreadsheetId}/values:batchUpdate`,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        valueInputOption: 'USER_ENTERED',
+        data: [{ range: `'${cfg.tab}'!Q${rowNumber}:Q${rowNumber}`, values: [[guardFormulaCell(newNotes)]] }],
+      }),
+      signal: AbortSignal.timeout(30_000),
+    },
+  );
+  if (!res.ok) throw new Error(`Sheets notes write failed (HTTP ${res.status})`);
+  // Readback verify: exactly the Notes cell changed.
+  const readback = await readValues(cfg, `'${cfg.tab}'!A${rowNumber}:U${rowNumber}`, fetchImpl);
+  const after = readback[0] || [];
+  if (!cellMatches(after[16], newNotes)) {
+    throw new Error(`Readback mismatch on Notes: read ${JSON.stringify(String(after[16] ?? '').slice(0, 60))}`);
+  }
+  const entry = {
+    ts: new Date().toISOString(),
+    action: 'set_notes',
+    sheet_row: rowNumber,
+    ticket: String(before[5] ?? '').trim(),
+    tower1: String(before[1] ?? '').trim(),
+    tower2: String(before[2] ?? '').trim(),
+    issue: String(before[6] ?? '').trim(),
+    old_notes_chars: oldNotes.length,
+    new_notes_chars: newNotes.length,
+  };
+  audit(entry);
+  return { ok: true, ...entry, changed: true, send_count: String(before[20] ?? '').trim(), audit_file: 'logs/tracker_sheet_audit.jsonl' };
+}
+
 export async function exportTraining(cfg, outFile, fetchImpl = fetch) {
   const rows = await readValues(cfg, `'${cfg.tab}'!A2:R1000`, fetchImpl);
   const lines = [];
@@ -721,9 +790,10 @@ export async function exportTraining(cfg, outFile, fetchImpl = fetch) {
 }
 
 function parseArgs(argv) {
-  const out = { command: argv[2] || '', data: null, confirmWrite: false, outFile: '', row: '', intervalMs: '', timeoutMs: '', allowTicketExists: false, allowOpenSimilar: false };
+  const out = { command: argv[2] || '', data: null, confirmWrite: false, outFile: '', row: '', intervalMs: '', timeoutMs: '', notes: '', allowTicketExists: false, allowOpenSimilar: false };
   for (let i = 3; i < argv.length; i++) {
     if (argv[i] === '--data') out.data = JSON.parse(argv[++i]);
+    else if (argv[i] === '--notes') out.notes = argv[++i];
     else if (argv[i] === '--confirm-write') out.confirmWrite = String(argv[++i]).toLowerCase() === 'true';
     else if (argv[i] === '--out') out.outFile = argv[++i];
     else if (argv[i] === '--row') out.row = argv[++i];
@@ -750,7 +820,7 @@ async function main() {
     console.log(JSON.stringify(await appendTicket(cfg, args.data, { confirmWrite: args.confirmWrite }), null, 2));
   } else if (args.command === 'resend') {
     if (!args.data) throw new Error("resend requires --data '{...}'");
-    const row = parseRowArg(args.row);
+    const row = parseRowArg(args.row, 'resend');
     console.log(JSON.stringify(await resendRow(cfg, row, args.data, {
       confirmWrite: args.confirmWrite,
       allowTicketExists: args.allowTicketExists,
@@ -764,8 +834,12 @@ async function main() {
     console.log(JSON.stringify(await waitForTicket(cfg, row, opts)));
   } else if (args.command === 'export-training') {
     console.log(JSON.stringify(await exportTraining(cfg, args.outFile || ''), null, 2));
+  } else if (args.command === 'set-notes') {
+    const row = parseRowArg(args.row, 'set-notes');
+    if (!String(args.notes || '').trim()) throw new Error("set-notes requires --notes '<text>'");
+    console.log(JSON.stringify(await setNotes(cfg, row, args.notes, { confirmWrite: args.confirmWrite }), null, 2));
   } else {
-    throw new Error('Usage: node scripts/tracker_sheet.mjs inspect | plan-append --data \'{...}\' | append --data \'{...}\' --confirm-write true | resend --row <n> --data \'{...}\' --confirm-write true [--allow-ticket-exists true] [--allow-open-similar true] | wait-for-ticket --row <n> [--interval-ms <ms>] [--timeout-ms <ms>] | export-training [--out file]');
+    throw new Error('Usage: node scripts/tracker_sheet.mjs inspect | plan-append --data \'{...}\' | append --data \'{...}\' --confirm-write true | resend --row <n> --data \'{...}\' --confirm-write true [--allow-ticket-exists true] [--allow-open-similar true] | set-notes --row <n> --notes \'<text>\' --confirm-write true | wait-for-ticket --row <n> [--interval-ms <ms>] [--timeout-ms <ms>] | export-training [--out file]');
   }
 }
 

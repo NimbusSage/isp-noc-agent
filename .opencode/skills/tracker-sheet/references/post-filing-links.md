@@ -88,7 +88,8 @@ so the map shows what is broken and which ticket owns it.
    (GeoMap ticket symbol — this is separate from device notes; notes are
    per-device text, the link is what renders the symbol over the site/device
    while the ticket is open). One ticket = one link, never both ends of a
-   link or every noted device. Target rule (operator SOP): direct device
+   link or every noted device. Only exception: a §7a ticket covers several
+   links and gets one per `LINK #N` (`multi-link-tickets.md`). Target rule (operator SOP): direct device
    for device/slowness issues, site for site-wide power. Whole-link
    (two-site) tickets:
    - The link target is the DEVICE THE OPERATOR NAMED AS THE PROBLEM
@@ -207,4 +208,5 @@ must do.
   job had to guess from.
 - **Ownership**: the job owns site links for tickets we never touched; we own
   the link for every ticket we file, including device-level ones. A ticket
-  carrying two links is always a defect, never a richer record.
+  carrying two links is always a defect, never a richer record, unless it is
+  a §7a ticket with one link per `LINK #N`.
