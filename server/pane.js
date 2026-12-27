@@ -70,6 +70,7 @@ async function prepareBatchOrgContext(orgHome, visibleHome, opts = {}) {
     }
     owned.push(storeFile);
   }
+  copyKnownHosts(opts.knownHostsFile, path.join(nocDir, 'known_hosts.json'), owned, { log: opts.log });
   const mcpConfig = {
     credentialStore: { path: path.join(visibleNoc, 'credentials.enc') },
     auditLog: { path: path.join(visibleNoc, 'mcp-audit.log') },
@@ -85,7 +86,30 @@ async function prepareBatchOrgContext(orgHome, visibleHome, opts = {}) {
       for (const file of owned) fs.chownSync(file, opts.uid, opts.gid);
     } catch (err) { (opts.log || (() => {}))('Batch org context chown failed', { error: err && err.message }); }
   }
-  return { nocDir, visibleNoc, store };
+  return { nocDir, visibleNoc, store, knownHosts: fs.existsSync(path.join(nocDir, 'known_hosts.json')) };
+}
+
+/**
+ * Give an org context its own writable copy of the hub's SSH host-key pins. The sandbox masks
+ * mcp-server/config, so the MCP default path is missing there and tofu mode cannot save a new host key
+ * (EACCES), which then blocks the connection as "Host denied (verification failed)". Best effort: an
+ * install with no pin file yet still gets a writable path under .noc, where the tool records first use.
+ */
+function copyKnownHosts(src, dest, owned, opts = {}) {
+  try { fs.rmSync(dest, { force: true }); } catch (_) { /* refreshed below, or created on first use */ }
+  if (!src) return false;
+  let st = null;
+  try { st = fs.statSync(src); } catch (_) { /* no pin file yet: first use is recorded in the writable copy */ }
+  if (!st || !st.isFile()) return false;
+  try {
+    fs.writeFileSync(dest, fs.readFileSync(src), { mode: 0o600 });
+    fs.chmodSync(dest, 0o600);
+    if (owned) owned.push(dest);
+    return true;
+  } catch (err) {
+    (opts.log || (() => {}))('Known hosts copy failed', { error: err && err.message });
+    return false;
+  }
 }
 
 const PANE_TERM = 'xterm-256color';
@@ -176,8 +200,8 @@ const PANE_ORG_WRITE = /^NOC_WRITE_/;
 const DRIVER_FIELDS = new Set(['SONAR_TOKEN', 'MYMATE_USER', 'MYMATE_PASS']);
 // Names the hub itself rewrites to pane-local paths after the org context is prepared; a host path under
 // these names must never be copied over the pane's own.
-const PANE_HUB_OWNED = new Set(['NOC_CREDENTIALS_ENC', 'NOC_MCP_CONFIG', 'NOC_STATE_DIR', 'NOC_LOG_DIR',
-  'NOC_SITE_PACK_DIR', 'NOC_PANE_REPO', 'NOC_PANE_CONTEXT', 'NOC_PANE_SCOPE', 'NOC_HUB_URL', 'NOC_HUB_TOKEN']);
+const PANE_HUB_OWNED = new Set(['NOC_CREDENTIALS_ENC', 'NOC_MCP_CONFIG', 'NOC_KNOWN_HOSTS_FILE', 'NOC_STATE_DIR',
+  'NOC_LOG_DIR', 'NOC_SITE_PACK_DIR', 'NOC_PANE_REPO', 'NOC_PANE_CONTEXT', 'NOC_PANE_SCOPE', 'NOC_HUB_URL', 'NOC_HUB_TOKEN']);
 // Masked inside the sandbox even where host permissions would allow a read (deploy/pane-sandbox.sh).
 const PANE_MASKED_SUBTREES = ['.secrets', 'backups', 'mcp-server/config', 'logs/pane'];
 
@@ -535,6 +559,9 @@ function createPane(opts) {
       });
       if (store) owned.push(storeFile);
     } catch (_) { /* an install without a store still analyses; the tool says why */ }
+    // Host-key pins live beside the store: the sandbox masks mcp-server/config, so the tool writes its
+    // own copy here (see copyKnownHosts) and the hub's pin file stays untouched.
+    copyKnownHosts(cfg.knownHostsFile, path.join(nocDir, 'known_hosts.json'), owned, { log });
     // `NOC_MCP_CONFIG` is the MCP server's own config file, and its paths are the namespace's: the pane has
     // no other name for this directory.
     const mcpConfig = {
@@ -552,7 +579,7 @@ function createPane(opts) {
         for (const file of owned) fs.chownSync(file, cfg.sandboxUid, cfg.sandboxGid);
       } catch (err) { log('Pane org context chown failed', { error: err && err.message }); }
     }
-    return { nocDir, visibleNoc, store };
+    return { nocDir, visibleNoc, store, knownHosts: fs.existsSync(path.join(nocDir, 'known_hosts.json')) };
   }
 
   /**
@@ -805,6 +832,7 @@ function createPane(opts) {
       env.NOC_PANE_CONTEXT = 'org';
       env.NOC_PANE_SCOPE = scope;
       env.NOC_CREDENTIALS_ENC = path.join(orgContext.visibleNoc, 'credentials.enc');
+      env.NOC_KNOWN_HOSTS_FILE = path.join(orgContext.visibleNoc, 'known_hosts.json');
       env.NOC_MCP_CONFIG = path.join(orgContext.visibleNoc, 'server.json');
       env.NOC_STATE_DIR = path.join(orgContext.visibleNoc, 'state');
       env.NOC_LOG_DIR = path.join(orgContext.visibleNoc, 'logs');

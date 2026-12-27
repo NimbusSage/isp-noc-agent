@@ -601,6 +601,9 @@ function collectChecks(env, opts = {}) {
   cfg.paneOrgWriteMode = ['1', 'true', 'yes', 'on'].includes(paneWriteRaw) ? 'on'
     : ['0', 'false', 'no', 'off'].includes(paneWriteRaw) ? 'off' : 'auto';
   cfg.paneCredentialsFile = path.resolve(REPO_ROOT, envStr(env, 'NOC_CREDENTIALS_ENC') || path.join('mcp-server', 'config', 'credentials.enc'));
+  // SSH host-key pins are copied into each org context's writable .noc like the credential store: the
+  // sandbox masks mcp-server/config, so the MCP default path is missing and tofu mode cannot record new keys.
+  cfg.paneKnownHostsFile = path.resolve(REPO_ROOT, envStr(env, 'NOC_KNOWN_HOSTS_FILE') || path.join('mcp-server', 'config', 'known_hosts.json'));
   cfg.panePassphrase = envStr(env, 'NOC_MCP_PASSPHRASE') || '';
   // The per-member connections (Sonar token, MyMate login, Google refresh token) sit beside the device
   // store but are a different file: one person's connections follow that person into their own pane,
@@ -1523,6 +1526,7 @@ function applyBatchSandboxGuestPaths(out, cfg) {
   }
   out.NOC_MCP_CONFIG = path.join(g.homeGuest, '.noc', 'server.json');
   out.NOC_CREDENTIALS_ENC = path.join(g.homeGuest, '.noc', 'credentials.enc');
+  out.NOC_KNOWN_HOSTS_FILE = path.join(g.homeGuest, '.noc', 'known_hosts.json');
   if (cfg.panePassphrase) out.NOC_MCP_PASSPHRASE = cfg.panePassphrase;
   out.HOME = g.homeGuest;
   out.USER = cfg.batchSandboxUser || out.USER;
@@ -1773,6 +1777,7 @@ async function applyBatchSandbox(spec, cfg) {
   prepareBatchSharedPaths(cfg);
   await prepareBatchOrgContext(home, homeGuest, {
     credentialsFile: cfg.paneCredentialsFile, passphrase: cfg.panePassphrase,
+    knownHostsFile: cfg.paneKnownHostsFile,
     uid: cfg.batchSandboxUid, gid: cfg.batchSandboxGid,
     log: (m, o) => log(m, o),
   });
@@ -5588,6 +5593,7 @@ function startServer() {
       // Resolved from the roster at each session, so a lead's change lands the next time that pane opens.
       memberScope: (handle, role) => paneScopeFor(handle, role, { repoRoot: REPO_ROOT, env: process.env, writeMode: CFG.paneOrgWriteMode }),
       credentialsFile: CFG.paneCredentialsFile,
+      knownHostsFile: CFG.paneKnownHostsFile,
       passphrase: CFG.panePassphrase,
       // A tech's or lead's own pane gets their connected Sonar token and MyMate login instead of the
       // team's; the shared account tab passes no handle here, so it keeps the organization's values.

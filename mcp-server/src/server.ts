@@ -57,6 +57,13 @@ const RunDiagnosticsSchema = z.object(runDiagnosticsShape);
 const RunExactDeviceDiagnosticSchema = z.object(runExactDeviceDiagnosticsShape);
 const ExactIpInventorySchema = z.object(toolSchemas['lookup-device-by-exact-ip']).strict();
 
+// ssh2 reports a refused hostVerifier with this message. It fires during the SSH handshake, before
+// any password is sent, so it must not be counted as an authentication failure or retried per profile.
+const HOST_KEY_ERROR_RE = /host denied \(verification failed\)|host key (?:verification failed|changed|mismatch)/i;
+function isHostKeyError(message: string): boolean {
+  return HOST_KEY_ERROR_RE.test(message);
+}
+
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
 interface ToolDefinition {
@@ -1094,8 +1101,19 @@ export class NocMcpServer {
       return { content: [{ type: 'text', text: outputText }] };
     } catch (e) {
       try { await client.disconnect(); } catch { /* best effort cleanup; do not retry credentials */ }
-      this.auditWith(args, { timestamp: new Date().toISOString(), device: deviceId, command, category: 'auth', outcome: 'auth_failed', redactions: 0, durationMs: Date.now() - startedAt, metadata: { credentialMode: 'exact-device', attempts: 1 } });
-      return { content: [{ type: 'text', text: 'Exact-device diagnostic failed; one bound credential was attempted and no fallback was tried. Reason: ' + (e instanceof Error ? e.message : 'unknown') }], isError: true };
+      const msg = this.errText(e);
+      const hostKey = isHostKeyError(msg);
+      this.auditWith(args, {
+        timestamp: new Date().toISOString(), device: deviceId, command,
+        category: hostKey ? 'hostkey' : 'auth',
+        outcome: hostKey ? 'blocked' : 'auth_failed',
+        redactions: 0, durationMs: Date.now() - startedAt,
+        metadata: { credentialMode: 'exact-device', attempts: 1, ...(hostKey ? { reason: msg.slice(0, 160) } : {}) },
+      });
+      const text = hostKey
+        ? `Exact-device diagnostic blocked by SSH host-key verification for ${host}: ${msg}. No credential was tried; this is not an authentication failure.`
+        : 'Exact-device diagnostic failed; one bound credential was attempted and no fallback was tried. Reason: ' + (e instanceof Error ? e.message : 'unknown');
+      return { content: [{ type: 'text', text }], isError: true };
     }
   }
 
@@ -1237,17 +1255,26 @@ export class NocMcpServer {
         // Timeouts/refused/unreachable mean the path failed, not the password;
         // conflating them sent a whole night of debugging after credentials.
         const msg = this.errText(e, credential);
-        const transport = /timed out|timeout|ehostunreach|econnrefused|econnreset|handshake|network|socket|enotfound|eai_again|ehostdown|enetunreach/i.test(msg);
+        const hostKey = isHostKeyError(msg);
+        const transport = !hostKey && /timed out|timeout|ehostunreach|econnrefused|econnreset|handshake|network|socket|enotfound|eai_again|ehostdown|enetunreach/i.test(msg);
         this.auditWith(args, {
           timestamp: new Date().toISOString(),
           device: host,
           command,
-          category: transport ? 'transport' : 'auth',
-          outcome: transport ? 'transport_error' : 'auth_failed',
+          category: hostKey ? 'hostkey' : transport ? 'transport' : 'auth',
+          outcome: hostKey ? 'blocked' : transport ? 'transport_error' : 'auth_failed',
           redactions: 0,
           durationMs: 0,
           metadata: { profileIndex: i, error: msg.slice(0, 160) },
         });
+        if (hostKey) {
+          // The host key is checked before any password is sent, so every remaining profile would fail
+          // the same way. Name the real cause instead of reporting an authentication failure.
+          return {
+            content: [{ type: 'text', text: `Host key verification failed for ${host}: ${msg}. No credential was tried; this is not an authentication failure. Check the host key pin (NOC_KNOWN_HOSTS_FILE or mcp-server/config/known_hosts.json) and NOC_SSH_HOSTKEY_MODE.` }],
+            isError: true,
+          };
+        }
         continue;
       }
     }
